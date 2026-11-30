@@ -151,7 +151,19 @@ Bounds that are code, not configuration (the cluster is billed): events 1..200 p
 
 ## Access
 
-As in the demo-builder skill: the per-launch token in `launchpad_url` (sensitive), a `Secure; HttpOnly` cookie, 401 for everything but `/healthz`, header `X-LIGHTNING` on state changes, `/internal/*` with the worker token and never via CloudFront. There is no `/shutdown`. JSON bodies refuse unknown fields and trailing data, except that `/internal/heartbeat` ignores unknown fields (so a worker of a newer version can run beside an older control during a rolling deploy); its counts are bounded either way.
+As in the demo-builder skill:
+
+* The per-launch token in `launchpad_url` (sensitive).
+* A `Secure; HttpOnly` cookie.
+* 401 for everything but `/healthz`.
+* Header `X-LIGHTNING` on state changes.
+* `/internal/*` with the worker token, and never via CloudFront.
+* There is no `/shutdown`.
+
+JSON bodies:
+
+* They refuse unknown fields and trailing data.
+* Exception: `/internal/heartbeat` ignores unknown fields, so a worker of a newer version can run beside an older control during a rolling deploy. Its counts are bounded either way.
 
 ## AWS permissions of the tasks (a deliberate exception)
 
