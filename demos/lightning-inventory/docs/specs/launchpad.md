@@ -169,6 +169,8 @@ The execution role (image pull, secrets) is separate and unchanged from the othe
 
 No task holds an administrator role except the status account's `CloudClusterAdmin` (see "Accepted risks"). Terraform's own provider credentials (the launching user's Cloud API key) create the table.
 
+Service accounts, their roles and keys:
+
 | Service account | Role bindings | Keys | Held by |
 |---|---|---|---|
 | provisioner | `EnvironmentAdmin` on the demo's environment | Kafka (cluster-scoped), Schema Registry | **Terraform only**: used to create the topic and the schema. Not in Secrets Manager, not in any task |
@@ -177,12 +179,28 @@ No task holds an administrator role except the status account's `CloudClusterAdm
 | status | `CloudClusterAdmin` on the cluster | Global | control task (the table's status) |
 | control | `MetricsViewer` on the cluster | Cloud | control task (the Metrics API) |
 
-`tf/tests` and `contract_test.go` check the split (a single `EnvironmentAdmin`, on the provisioner; each key owned by its role's account; the provisioner's keys referenced nowhere but Terraform).
+`tf/tests` and `contract_test.go` check the split:
+
+* A single `EnvironmentAdmin`, on the provisioner.
+* Each key owned by its role's account.
+* The provisioner's keys referenced nowhere but Terraform.
 
 ### Accepted risks
 
-* The provisioner's `EnvironmentAdmin` is broad. It could be narrowed to `CloudClusterAdmin` on the cluster plus `ResourceOwner` on the value subject, which has not been tried against a live account; keeping the broad role on a service account whose keys only Terraform uses avoids a launch failing on an untested role. Its keys are in Terraform state like every other key, and the state lives in Launchpad's backend. The account is confined to this demo's environment, which holds nothing else, and is deleted with it.
-* The status account holds `CloudClusterAdmin` on the cluster, an administrator role, because reading a table's status answered 403 with every narrower role tried (item 6 of "Not documented"; decided by the owner after testing against a live account). Its key is a Global key, which the Lightning Tables pages accept for managing and querying tables; whether it can reach other management APIs is not documented, so treat it as an administrator's key. The app only ever GETs the status, but a holder of the key could also manage the table and query it. The control task is the only task given the key (injected from Secrets Manager into control's task definition only); the one shared secret and the shared execution role can still read it, as they can every other key. It is a separate account so the control account's Cloud key keeps only `MetricsViewer`, and the cluster holds only this demo's topic. `ResourceOwner` on the topic, the narrowest documented management role, was suggested but is not known to work.
+* **Provisioner `EnvironmentAdmin` is broad.**
+  * It could be narrowed to `CloudClusterAdmin` on the cluster plus `ResourceOwner` on the value subject. This has not been tried against a live account.
+  * Keeping the broad role avoids a launch failing on an untested role. Only Terraform uses the account's keys.
+  * Its keys are in Terraform state like every other key. The state lives in Launchpad's backend.
+  * The account is confined to this demo's environment, which holds nothing else, and is deleted with it.
+* **Status account holds `CloudClusterAdmin` on the cluster, an administrator role.**
+  * Why: reading a table's status answered 403 with every narrower role tried (item 6 of "Not documented"). The owner decided this after testing against a live account.
+  * Its key is a Global key, which the Lightning Tables pages accept for managing and querying tables.
+  * Whether it can reach other management APIs is not documented, so treat it as an administrator's key.
+  * The app only ever GETs the status. A holder of the key could also manage the table and query it.
+  * The control task is the only task given the key (injected from Secrets Manager into control's task definition only).
+  * The one shared secret and the shared execution role can still read it, as they can every other key.
+  * It is a separate account so the control account's Cloud key keeps only `MetricsViewer`. The cluster holds only this demo's topic.
+  * `ResourceOwner` on the topic, the narrowest documented management role, was suggested but is not known to work.
 * The query account reads every subject of the registry.
 
 ## Launchpad contract
