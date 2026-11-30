@@ -1,18 +1,20 @@
 # Visual design: Graphite
 
-The visual design of Launchpad and of every demo it launches. Its purpose is one
-user experience: a person who signs in to Launchpad, opens a demo, and goes back
-should feel they never left the product. Same colours, type, spacing, status
-language and controls, and the same top bar.
+This is the visual design of Launchpad and of every demo it launches. Its purpose
+is one user experience. A person who signs in to Launchpad, opens a demo, and
+goes back should feel they never left the product. That means:
 
-This is the contract for the front end of `demos/launchpad` and of every demo.
-[`libs/design/graphite.css`](../../../../libs/design/graphite.css) implements it.
-When this document and that file disagree about a value, the file wins, and this
-document should be corrected.
+* the same colours, type, spacing, status language and controls
+* the same top bar
+
+This document is the contract for the front end of `demos/launchpad` and of every
+demo. [`libs/design/graphite.css`](../../../../libs/design/graphite.css)
+implements it. When this document and that file disagree about a value, the file
+wins, and this document should be corrected.
 
 ## Decision
 
-Graphite was chosen from three candidates that were compared on the same screens.
+Graphite was chosen from three candidates, compared on the same screens:
 
 | | Chosen | Why |
 |---|---|---|
@@ -21,7 +23,7 @@ Graphite was chosen from three candidates that were compared on the same screens
 | Midnight (Geist, dark-first, cyan) | no | Most distinctive, but the most work, and light mode is its weaker theme. |
 
 Consequence: Launchpad is the app that changes most. It was indigo, rounded and
-shadowed, and becomes flat, square-cornered and denser.
+shadowed. It becomes flat, square-cornered and denser.
 
 ## Principles
 
@@ -41,6 +43,8 @@ shadowed, and becomes flat, square-cornered and denser.
 
 ## Using it
 
+How an app adopts Graphite:
+
 | | |
 |---|---|
 | Canonical file | `libs/design/graphite.css` |
@@ -53,7 +57,7 @@ shadowed, and becomes flat, square-cornered and denser.
 | Theme | Follows the operating system. `data-theme="light"` or `"dark"` on `<html>` forces one, for screenshots and tests. There is no in-app toggle. |
 
 The stylesheet styles bare elements (`button`, `input`, `table.data`, `h1` to
-`h4`, `code`) with zero specificity, so a class in the app always wins and no
+`h4`, `code`) with zero specificity. A class in the app always wins, so no
 `!important` is needed.
 
 ## Colour
