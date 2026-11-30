@@ -64,19 +64,28 @@ Step 6 details:
 
 ## Shutdown
 
-Terraform owns the topics, and the app switched Tableflow on, so the app switches
-it off. Before Launchpad runs `terraform destroy` it calls the demo's shutdown
-hook (`launchpad_shutdown`, see Launchpad's design doc):
+Terraform owns the topics. The app switched Tableflow on, so the app switches
+it off. Before `terraform destroy`, Launchpad calls the demo's shutdown hook
+(`launchpad_shutdown`, see Launchpad's design doc):
 
 ```
 POST https://<cloudfront domain>/shutdown
 Authorization: Bearer <access token>
 ```
 
-The token is the access token. The cookie does not work here, and neither does the
-token in the address. The app stops its setup, the simulator and the monitor, then
-disables Tableflow on each topic (`DELETE /tableflow/v1/tableflow-topics/<topic>`,
-which leaves the Kafka topic alone; a topic without Tableflow counts as done).
+Authentication:
+
+* The token is the access token.
+* The cookie does not work here, and neither does the token in the address.
+
+On shutdown, the app:
+
+1. Stops its setup, the simulator and the monitor.
+2. Disables Tableflow on each topic
+   (`DELETE /tableflow/v1/tableflow-topics/<topic>`). This leaves the Kafka
+   topic alone. A topic without Tableflow counts as done.
+
+Answers to the call:
 
 | Answer | Meaning |
 |---|---|
@@ -84,15 +93,20 @@ which leaves the Kafka topic alone; a topic without Tableflow counts as done).
 | `500` with `{"error": "..."}` | The app tried and failed, or its setup would not stop. Launchpad does not destroy, and shows the message |
 | `401` | Wrong token |
 
-It is `500` and not `502` on purpose: CloudFront and the load balancer answer 502,
-503 and 504 when the app is not there, and Launchpad destroys the demo anyway then.
-The call can be repeated, so a failed teardown can be retried, and it answers within
-50 seconds, inside the 60 that CloudFront waits for an origin. After a shutdown the app
-does not start the demo again, and the process is expected to be destroyed next.
+Behaviour:
+
+* The answer is `500` and not `502` on purpose. CloudFront and the load
+  balancer answer 502, 503 and 504 when the app is not there. Launchpad
+  destroys the demo anyway then.
+* The call can be repeated, so a failed teardown can be retried.
+* The call answers within 50 seconds, inside the 60 that CloudFront waits for
+  an origin.
+* After a shutdown the app does not start the demo again. The process is
+  expected to be destroyed next.
 
 ## Contract between Terraform and `pims-server`
 
-Environment of `pims-server` (secrets come from Secrets Manager):
+Environment of `pims-server`. Secrets come from Secrets Manager. The table lists each variable, whether it is a secret and its meaning:
 
 | Variable | Secret | Meaning |
 |---|---|---|
@@ -111,27 +125,45 @@ Environment of `pims-server` (secrets come from Secrets Manager):
 
 ## Access
 
-The UI can run SQL in a session that holds the Tableflow credentials, so it is not
-open. Everything people and Launchpad send to the demo goes over HTTPS: a CloudFront
-distribution answers on its own `*.cloudfront.net` name and certificate (so the demo
-needs no domain), redirects HTTP to HTTPS, caches nothing, and passes everything on to
-the app. It reaches the application load balancer through a VPC origin, so the load
-balancer is internal, has no address on the internet, and lets in only the security group
-CloudFront puts in the VPC. The one hop that is plain HTTP, from CloudFront to the load
-balancer, stays inside the VPC. Nothing can reach the task but the load balancer.
+The UI can run SQL in a session that holds the Tableflow credentials, so it is
+not open.
 
-Terraform makes a random access token, and `launchpad_url` is
-`https://<domain>.cloudfront.net/?access=<token>`. The server sets a `Secure`,
-`HttpOnly` cookie from it (it knows the viewer used HTTPS from the
-`CloudFront-Forwarded-Proto` header) and redirects to a URL without the token. Anything
-else gets 401, except `/healthz`, which is for the load balancer, and `POST /shutdown`,
-which wants the token as a bearer token. There is no IP allow list: CloudFront would
-need a WAF web ACL in `us-east-1` for that.
+Transport:
+
+* Everything people and Launchpad send to the demo goes over HTTPS.
+* A CloudFront distribution answers on its own `*.cloudfront.net` name and
+  certificate, so the demo needs no domain.
+* CloudFront redirects HTTP to HTTPS, caches nothing, and passes everything on
+  to the app.
+* CloudFront reaches the application load balancer through a VPC origin. The
+  load balancer is internal and has no address on the internet. It lets in
+  only the security group CloudFront puts in the VPC.
+* The one plain-HTTP hop, from CloudFront to the load balancer, stays inside
+  the VPC.
+* Nothing can reach the task but the load balancer.
+
+Token and cookie:
+
+* Terraform makes a random access token. `launchpad_url` is
+  `https://<domain>.cloudfront.net/?access=<token>`.
+* The server sets a `Secure`, `HttpOnly` cookie from the token. It knows the
+  viewer used HTTPS from the `CloudFront-Forwarded-Proto` header.
+* The server then redirects to a URL without the token.
+* Anything else gets 401, with two exceptions: `/healthz`, which is for the
+  load balancer, and `POST /shutdown`, which wants the token as a bearer token.
+* There is no IP allow list. CloudFront would need a WAF web ACL in
+  `us-east-1` for that.
 
 ## Images
 
 `.github/workflows/pims-images.yml` builds three images and publishes them to
-the GitHub Container Registry as `ghcr.io/<owner>/pims-server`, `pims-connect`
-and `pims-duckdb`, tagged with the commit SHA and `latest`. Packages start
-private. Make them public once (Package settings → Change visibility), or give
-Terraform `registry_credentials_secret_arn`.
+the GitHub Container Registry. Each is tagged with the commit SHA and `latest`.
+
+* `ghcr.io/<owner>/pims-server`
+* `ghcr.io/<owner>/pims-connect`
+* `ghcr.io/<owner>/pims-duckdb`
+
+Packages start private. Do one of these:
+
+* Make them public once (Package settings → Change visibility).
+* Give Terraform `registry_credentials_secret_arn`.
