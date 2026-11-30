@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -18,12 +19,22 @@ func TestQueries(t *testing.T) {
 	if got != "SELECT sku, location_id, quantity FROM `t` WHERE sku = 'SKU-1' AND location_id IN ('LOC-1', 'LOC-2')" {
 		t.Fatal(got)
 	}
-	locs := make([]string, LocationsPerQuery)
+	locs := make([]string, 39)
 	for i := range locs {
-		locs[i] = "L" + strings.Repeat("x", i%3)
+		locs[i] = fmt.Sprintf("L%d", i)
 	}
-	if got := LocationsQuery("t", "S", locs); strings.Count(got, "'") != 2+2*LocationsPerQuery || strings.Contains(got, " OR ") || strings.Count(got, "IN (") != 1 {
-		t.Fatal("one IN list of LocationsPerQuery values:", got)
+	got = LocationsQuery("t", "S", locs)
+	if n := strings.Count(got, "location_id IN ("); n != 3 || !strings.Contains(got, "AND (location_id IN ('L0', ") || !strings.HasSuffix(got, "'L38'))") {
+		t.Fatal(got)
+	}
+	if !strings.Contains(got, "'L18') OR location_id IN ('L19'") || !strings.Contains(got, "'L37') OR location_id IN ('L38'") {
+		t.Fatal("lists of 19", got)
+	}
+	if strings.Contains(LocationsQuery("t", "S", locs[:19]), "OR") {
+		t.Fatal("nineteen locations are one list")
+	}
+	if got := LocationsQuery("t", "S", locs[:20]); strings.Count(got, "location_id IN (") != 2 {
+		t.Fatal("twenty locations are two lists", got)
 	}
 	if !ValidTopic("inventory_positions") || ValidTopic("a-b") || ValidTopic("`x") {
 		t.Fatal("topic validation")

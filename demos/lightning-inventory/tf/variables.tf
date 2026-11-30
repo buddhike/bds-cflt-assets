@@ -114,7 +114,7 @@ variable "producer_memory" {
 }
 
 variable "query_cpu" {
-  description = "Fargate CPU units of a query task. 1000 queries per second with answers of up to 200 rows is mostly TLS and JSON, so it gets a whole vCPU."
+  description = "Fargate CPU units of a query task. 1000 queries per second with answers of up to 2000 rows is mostly TLS and JSON, so it gets a whole vCPU."
   type        = number
   default     = 1024
 }
