@@ -67,6 +67,8 @@ stated.
 
 ### Surfaces and lines
 
+Tokens for surfaces and lines:
+
 | Token | Light | Dark | Use |
 |---|---|---|---|
 | `--bg` | `#f3f4f2` | `#121211` | The page |
@@ -79,6 +81,8 @@ stated.
 
 ### Text
 
+Tokens for text:
+
 | Token | Light | Dark | Use |
 |---|---|---|---|
 | `--text` | `#11120f` | `#f0efec` | Primary |
@@ -86,6 +90,8 @@ stated.
 | `--text-3` | `#5f625b` | `#96958c` | Muted: hints, timestamps, metadata. Still 4.5:1 |
 
 ### Accent
+
+Tokens for the accent:
 
 | Token | Light | Dark | Use |
 |---|---|---|---|
@@ -95,6 +101,8 @@ stated.
 | `--accent-ink` | `#1556ad` | `#7bb4f7` | Accent used **as text**: links, "busy" status |
 
 ### Status
+
+Tokens for status, and what each means:
 
 | Token | Light | Dark | Means |
 |---|---|---|---|
@@ -108,7 +116,7 @@ something to do.
 
 ### Data series
 
-`--s1` to `--s5`, in this order, for charts and any categorical colouring:
+Use `--s1` to `--s5`, in this order, for charts and any categorical colouring:
 
 | | Light | Dark |
 |---|---|---|
@@ -118,24 +126,31 @@ something to do.
 | `--s4` purple | `#8250c8` | `#b48df0` |
 | `--s5` gold | `#b88400` | `#e5b93a` |
 
-Each is at least 3:1 on `--surface`. Use at most five series in one chart. Always
-add a legend or a direct label: colour alone does not name a series.
+* Each is at least 3:1 on `--surface`.
+* Use at most five series in one chart.
+* Always add a legend or a direct label: colour alone does not name a series.
 
 ### Code and logs
 
-`--code-bg`, `--code-text`, `--code-muted`, `--code-keyword`, `--code-type`,
-`--code-builtin`, `--code-ident`, `--code-string`, `--code-number`, `--code-warn`,
-`--code-error`. They follow the
-theme (a light panel in light mode, a dark one in dark mode), and every one is
-4.5:1 on `--code-bg`. SQL editors, logs and any other code use only these.
+The code tokens are `--code-bg`, `--code-text`, `--code-muted`, `--code-keyword`,
+`--code-type`, `--code-builtin`, `--code-ident`, `--code-string`, `--code-number`,
+`--code-warn` and `--code-error`.
+
+* They follow the theme: a light panel in light mode, a dark one in dark mode.
+* Every one is 4.5:1 on `--code-bg`.
+* SQL editors, logs and any other code use only these.
 
 ## Typography
+
+The fonts:
 
 | | |
 |---|---|
 | Interface | **IBM Plex Sans** (variable, 100 to 700). Fallback: the system UI font |
 | Code and live data | **IBM Plex Mono** (400, 500, 600) |
 | Numbers that change | `font-variant-numeric: tabular-nums` (`.num`), so a figure does not jitter |
+
+The type scale:
 
 | Role | Token | Comfortable | Compact (`.dense`) | Weight | Use |
 |---|---|---|---|---|---|
@@ -148,10 +163,13 @@ theme (a light panel in light mode, a dark one in dark mode), and every one is
 | Label | `--fs-label`, `.label` | 11px | 11px | 600, uppercase, +0.08em | KPI labels, group headings |
 | Mono | `--fs-mono`, `.mono` | 12.5px | 12.5px | 400 | Logs, SQL, ids, commits |
 
-Headings use a tracking of -0.012em. Body text uses none. Do not set
-`font-size` in `px` in app CSS: use a token or an `em` relative to one.
+* Headings use a tracking of -0.012em. Body text uses none.
+* Do not set `font-size` in `px` in app CSS. Use a token or an `em` relative to
+  one.
 
 ## Shape and density
+
+The radius tokens:
 
 | Token | Value | Use |
 |---|---|---|
@@ -162,6 +180,8 @@ Headings use a tracking of -0.012em. Body text uses none. Do not set
 
 There are no shadows, gradients or translucent surfaces. Overlays (a menu, a
 tooltip) use `--surface` with `--border-strong` and nothing else.
+
+The two densities:
 
 | Density | `--ctl-h` | `--pad-card` | `--fs-body` | Used by |
 |---|---|---|---|---|
