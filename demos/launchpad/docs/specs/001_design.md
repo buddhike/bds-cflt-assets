@@ -415,12 +415,15 @@ Secrets reach Terraform only as process environment (`TF_VAR_*`, and
 
 ## Demo interface
 
-A demo directory has `tf/` and may have `demo.json` with `name`,
-`description` and `tags`. The tags name the Confluent Cloud products the demo
-shows. The dashboard lists them on the demo's card; at most 8 are kept, 40
-characters each, and anything that is not a list of strings is ignored.
+A demo directory has `tf/`. It may also have `demo.json` with `name`,
+`description` and `tags`.
 
-Launchpad passes (as `TF_VAR_*`):
+* The tags name the Confluent Cloud products the demo shows.
+* The dashboard lists them on the demo's card.
+* At most 8 tags are kept, 40 characters each.
+* Anything that is not a list of strings is ignored.
+
+Launchpad passes these variables, as `TF_VAR_*`:
 
 | Variable | Type | Required | Value |
 |---|---|---|---|
@@ -430,26 +433,40 @@ Launchpad passes (as `TF_VAR_*`):
 | `launchpad_ref` | string | no | the commit SHA the demo was downloaded at (the `ref` of the run). A demo that publishes an image per commit can use it as the image tag, so an update deploys the images of the commit it applies |
 | `confluent_cloud_api_key`, `confluent_cloud_api_secret` | string, sensitive | no | the launching user's saved key. A demo that declares them needs one |
 
-The demo must declare the output `launchpad_url` (string, the URL the user
-opens, empty if there is none), and may declare `launchpad_shutdown` (see
-[Shutdown hook](#shutdown-hook)). It must not declare a `backend`: Launchpad
-supplies an S3 backend at `demos/<id>/terraform.tfstate`.
+Outputs and backend:
+
+* The demo must declare the output `launchpad_url`: a string, the URL the user
+  opens, empty if there is none.
+* The demo may declare `launchpad_shutdown` (see
+  [Shutdown hook](#shutdown-hook)).
+* The demo must not declare a `backend`. Launchpad supplies an S3 backend at
+  `demos/<id>/terraform.tfstate`.
 
 ### Shutdown hook
 
 A demo can have things outside its Terraform that must be undone before Terraform
-can delete what it made. PIMS, for one, switches Tableflow on for the topics
-that Terraform owns, and Terraform cannot delete a topic that has it. Such a demo
-declares the optional output `launchpad_shutdown`, a sensitive JSON string:
+can delete what it made. For example, PIMS switches Tableflow on for the topics
+that Terraform owns, and Terraform cannot delete a topic that has it.
+
+Such a demo declares the optional output `launchpad_shutdown`, a sensitive JSON
+string:
 
 ```json
 {"url": "https://<demo>/shutdown", "token": "<secret>"}
 ```
 
-Before `terraform destroy` the runner reads the output (after `init`, from the
-state in S3) and sends `POST <url>` with `Authorization: Bearer <token>`. The `url`
-must be `https`: the token travels with the request, and a demo whose output says
-otherwise is not called. The request has no redirects and 65 seconds.
+Before `terraform destroy`, the runner:
+
+1. Reads the output, after `init`, from the state in S3.
+2. Sends `POST <url>` with `Authorization: Bearer <token>`.
+
+Constraints on the request:
+
+* The `url` must be `https`. The token travels with the request, so a demo whose
+  output says otherwise is not called.
+* The request has no redirects and 65 seconds.
+
+What the runner does with each answer:
 
 | The demo answers | The runner |
 |---|---|
@@ -458,20 +475,30 @@ otherwise is not called. The request has no redirects and 65 seconds.
 | anything else, such as a 500 with `{"error": "..."}` | does not destroy. The run ends `teardown_failed` with the demo's message, and the person retries the teardown |
 | an unusable output | logs why and destroys |
 
-So a demo says "I tried and failed" with a status other than 502, 503 and 504,
-and the call must be safe to repeat. A teardown resumed in a later slice does not
-ask again. The token is hidden in the run's log and in the error.
+Rules for the demo:
+
+* To say "I tried and failed", answer with a status other than 502, 503 and 504.
+* The call must be safe to repeat.
+* A teardown resumed in a later slice does not ask again.
+* The token is hidden in the run's log and in the error.
 
 ## Observability
 
 Both Lambdas emit CloudWatch Embedded Metric Format lines in the `Launchpad`
-namespace (`SignInStarted`, `SignInFailed`, `UserRegistered`,
-`DemoLaunchRequested`, `DemoLaunchSucceeded`, `DemoLaunchFailed`,
-`DemoUpdateRequested`, `DemoUpdateSucceeded`, `DemoUpdateFailed`, `DemoTeardownRequested`, `TerraformSeconds`). The CloudFormation template
-creates one dashboard with those, plus Lambda, HTTP API, DynamoDB, SNS text messages and
-CloudFront health.
+namespace. The metrics are:
+
+* `SignInStarted`, `SignInFailed`, `UserRegistered`
+* `DemoLaunchRequested`, `DemoLaunchSucceeded`, `DemoLaunchFailed`
+* `DemoUpdateRequested`, `DemoUpdateSucceeded`, `DemoUpdateFailed`
+* `DemoTeardownRequested`
+* `TerraformSeconds`
+
+The CloudFormation template creates one dashboard with those metrics. It also
+shows Lambda, HTTP API, DynamoDB, SNS text message and CloudFront health.
 
 ## Build order
+
+The build proceeds in this order:
 
 1. Backend foundations: config, table access, metrics, tests.
 2. Auth and users.
