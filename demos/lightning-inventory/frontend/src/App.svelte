@@ -181,7 +181,7 @@
         </p>
         {#if latencyError}<Notice tone="warn" title="Charts.">{latencyError}</Notice>{/if}
         <Chart title="By SKU: all locations of one SKU" series={latency?.by_sku} windowMinutes={minutes} now={latencyNow} />
-        <Chart title="By locations: one SKU at 1 to 2000 locations" series={latency?.by_locations} windowMinutes={minutes} now={latencyNow} />
+        <Chart title="By locations: one SKU at 20 locations" series={latency?.by_locations} windowMinutes={minutes} now={latencyNow} />
 
         <section class="panel">
           <div class="panel-head">

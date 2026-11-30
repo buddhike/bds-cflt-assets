@@ -24,8 +24,9 @@ const (
 	MaxInFlight = 512
 	// QueryTimeout ends a query that has not answered.
 	QueryTimeout = 30 * time.Second
-	// MaxLocationsPerQuery is the most locations in one by_locations query.
-	MaxLocationsPerQuery = 2000
+	// LocationsPerQuery is how many locations every by_locations query names: the most an IN
+	// list takes.
+	LocationsPerQuery = lightning.LocationsPerQuery
 )
 
 // QueryFunc runs one SQL statement and returns how many rows came back.
@@ -164,7 +165,7 @@ func (q *Querier) fire(ctx context.Context, s *catalog.Sampler) {
 	scenario, sql := protocol.ScenarioBySKU, lightning.SKUQuery(q.Topic, sku)
 	if s.SetSize(2) == 1 {
 		scenario = protocol.ScenarioByLocations
-		sql = lightning.LocationsQuery(q.Topic, sku, s.LocationSet(s.SetSize(MaxLocationsPerQuery)))
+		sql = lightning.LocationsQuery(q.Topic, sku, s.LocationSet(LocationsPerQuery))
 	}
 	select {
 	case q.sem <- struct{}{}:

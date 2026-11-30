@@ -6,7 +6,7 @@ Confluent Cloud **Lightning Table** on the topic makes the positions queryable w
 demo asks the table two questions, at a rate you set, and charts how long each takes:
 
 * **By SKU**: the inventory of all locations for one SKU.
-* **By locations**: one SKU at a set of 1 to 2000 locations.
+* **By locations**: one SKU at a set of 20 locations.
 
 It is a [Launchpad](../launchpad/README.md) demo: launch it from Launchpad and open the link.
 How it fits together, what was verified in Confluent's documentation and what was not is in

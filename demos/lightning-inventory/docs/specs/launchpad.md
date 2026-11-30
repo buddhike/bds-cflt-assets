@@ -11,7 +11,7 @@ Demonstrate the query capabilities and performance of Confluent Cloud Lightning 
 A retailer streams real-time inventory positions to a Kafka topic. A record has `sku`, `location_id` and `quantity` (the latest quantity at that location). The API they build on the Lightning Table answers two questions, and the demo measures each:
 
 1. **By SKU** (`by_sku`): the inventory of all locations for one `sku`.
-2. **By locations** (`by_locations`): the inventory of one SKU at a given set of locations, 1 to 2000 `location_id`s. See "Interpretation of the second scenario".
+2. **By locations** (`by_locations`): the inventory of one SKU at a given set of 20 `location_id`s. See "Interpretation of the second scenario".
 
 ## Verified facts about Lightning Tables
 
@@ -41,7 +41,7 @@ Sources are Confluent's documentation pages under `https://docs.confluent.io/clo
 
 1. **How a key schema's fields appear as columns**, and whether `WHERE sku = ...` on a key field or a value field uses an index or scans. The docs list "key lookups" without saying how a composite or raw key is addressed. The demo therefore keeps `sku`, `location_id` and `quantity` as ordinary **value** columns and uses a **raw string key** (`<sku>|<location_id>`), and queries filter on the value columns. Whether the by-SKU query is index-accelerated is exactly what the latency graph will show. If Confluent documents a way to address a composite key (or a secondary index), the query text in `internal/lightning/queries.go` is the one place to change.
 2. **Whether enabling a table backfills records already in the topic.** The UI therefore only allows loading the catalogue when the table is ACTIVE.
-3. **The numeric rate limit**, the **maximum SQL length** (a 2000-location `IN` list is about 22 KB), and the size of an `IN` list. **Found against a live table: a list of about 500 locations was refused with 400 `QE_UNSUPPORTED_SUBQUERY` ("Subquery expressions are not supported"), so `by_locations` splits its locations into `IN` lists of at most 20 joined with `OR` (`inListMax` in `queries.go`). The limit of 20 values per `IN` list is the owner's reading of the documentation, not yet found in the verified table above; whether the split fixes it is to be confirmed on the next run.** Errors are counted per scenario, so a limit shows as an error rate.
+3. **The numeric rate limit**, the **maximum SQL length** and the size of an `IN` list. **Found against a live table: an `IN` list of about 500 locations, and 28 lists of 20 joined with `OR`, were both refused with 400 `QE_UNSUPPORTED_SUBQUERY` ("Subquery expressions are not supported"). The owner's reading of the documentation is that an `IN` list takes at most 20 values and that `OR` cannot raise the total, so every `by_locations` query names exactly 20 locations in one `IN` list (`LocationsPerQuery` in `queries.go`). This limit is not yet in the verified table above; to be confirmed on the next run.** Errors are counted per scenario, so a limit shows as an error rate.
 4. How long enabling and deleting take (documented only as "several minutes").
 5. **Whether the provider waits for the table to be ACTIVE** before `terraform apply` returns. The resource has create and delete timeouts, which suggests it waits, but nothing says so. The control task reads the phase and the UI gates the loads on ACTIVE either way.
 6. **Which role reads a table's status** (the list `GET /rtce/v1/rtce-topics`; the by-name read is refused). The documents list the roles that manage and that query, not that view. **Found against a live account: `CloudClusterAdmin` on the cluster, with the list call.** `DeveloperRead` on the topic and on every topic of the cluster answered 403 (with a Cloud key, then a Global key). The control task reads it with a **Global** key of a separate `status` service account that has `CloudClusterAdmin` on the cluster; if the read answers 403 the UI shows the error and never opens the gate. See the first-launch checklist.
@@ -93,15 +93,15 @@ One image, one binary. `LIGHTNING_ROLE` is `control`, `producer` or `query`.
 
 ### Interpretation of the second scenario
 
-The brief says "a given set of locations (1 or more)", up to 2000. Read literally (every SKU at those locations) one location holds about 5,000 rows and 2000 locations the whole 10-million-row table, which the API would return only as an asynchronous download. So `by_locations` is **one SKU at a set of 1..2000 locations** (size uniform): `WHERE sku = '…' AND location_id IN (…)`. This reads as an inventory check ("how much of this item do these stores have"). If the owner wants the literal reading, change `internal/lightning/queries.go` and expect 202 responses, which the client counts as errors (it does not poll them).
+The brief says "a given set of locations (1 or more)", up to 2000. Read literally (every SKU at those locations) one location holds about 5,000 rows and 2000 locations the whole 10-million-row table, which the API would return only as an asynchronous download. So `by_locations` is **one SKU at a set of 20 locations** (the most an `IN` list takes; see item 3 of "Not documented"): `WHERE sku = '…' AND location_id IN (…)`. This reads as an inventory check ("how much of this item do these stores have"). If the owner wants the literal reading, change `internal/lightning/queries.go` and expect 202 responses, which the client counts as errors (it does not poll them).
 
 ## Queries and what is measured
 
 ```sql
 -- by_sku
 SELECT sku, location_id, quantity FROM `inventory_positions` WHERE sku = 'SKU-0000042'
--- by_locations (k uniform in 1..2000, distinct locations)
-SELECT sku, location_id, quantity FROM `inventory_positions` WHERE sku = 'SKU-0000042' AND (location_id IN ('LOC-0007', … up to 20 values) OR location_id IN (…))
+-- by_locations (20 distinct locations)
+SELECT sku, location_id, quantity FROM `inventory_positions` WHERE sku = 'SKU-0000042' AND location_id IN ('LOC-0007', … 20 values)
 ```
 
 * **Latency is client-side**: from the moment the query worker starts the HTTP request to the moment the whole response body has been read, in a task in the same AWS region as the cluster. Only HTTP 200 responses count as latency samples. 429, other 4xx/5xx, network errors and 202 (asynchronous result, not followed) count as `Errors`; a query the worker could not start because its in-flight cap (512 per task) was full counts as `Dropped`. Pacing is open-loop, so a slow table does not slow the load down.
@@ -147,7 +147,7 @@ Launchpad runs `terraform destroy`: the workers, the table, a 60 s pause, the to
 | `LIGHTNING_STATUS_API_KEY`, `LIGHTNING_STATUS_API_SECRET` (secret) | x | | | The table's status. Global key of the status service account (`CloudClusterAdmin` on the cluster): the app only GETs |
 | `LIGHTNING_CLOUD_API_KEY`, `LIGHTNING_CLOUD_API_SECRET` (secret) | x | | | Metrics API. Cloud key of the control service account (`MetricsViewer`): read-only |
 
-Bounds that are code, not configuration (the cluster is billed): events 1..200 per second (default 10), queries 1..1000 per second (default 50), seed rate 25,000 per second, locations per query 1..2000, 512 queries in flight per task. The browser sets only the two rates, and whether each load runs.
+Bounds that are code, not configuration (the cluster is billed): events 1..200 per second (default 10), queries 1..1000 per second (default 50), seed rate 25,000 per second, locations per query 20, 512 queries in flight per task. The browser sets only the two rates, and whether each load runs.
 
 ## Access
 
@@ -214,7 +214,7 @@ An update is `terraform apply` over the live demo. **The table is in Terraform n
 3. Global key (query service account, `DeveloperRead` on the topic and the subjects) authenticates to `sql.<region>.aws.confluent.cloud` for a Standard cluster (the two doc pages disagree).
 4. The table reaches ACTIVE and answers `by_sku` (200, rows).
 5. Whether the table has the loaded data (backfill question) and how the by-sku query behaves at 10 million rows.
-6. A 2000-location `IN` query is accepted (size) and its latency.
+6. A 20-location `IN` query is accepted and its latency.
 7. Rate at which 429 starts.
 8. Teardown: `terraform destroy` finishes with no human: the table goes, then (after the 60 s pause) the topic deletes without complaint.
 9. The producers' key (`DeveloperWrite` on the topic only) can produce, with the cluster-scoped key.

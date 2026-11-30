@@ -22,39 +22,26 @@ func SKUQuery(topic, sku string) string {
 	return fmt.Sprintf("SELECT sku, location_id, quantity FROM `%s` WHERE sku = '%s'", topic, sku)
 }
 
-// inListMax is the most values in one IN list: the table accepts up to 20 (the owner's
-// reading of the documentation). A longer list is refused with 400 QE_UNSUPPORTED_SUBQUERY
-// (seen against a live table with about 500 locations), so a set is split into lists of at
-// most 20 joined with OR, which is the same predicate.
-const inListMax = 20
+// LocationsPerQuery is the number of locations in every by_locations query. The table takes
+// at most 20 values in an IN list (the owner's reading of the documentation), and a longer list,
+// or lists joined with OR, is refused with 400 QE_UNSUPPORTED_SUBQUERY (seen against a live
+// table), so the whole statement holds exactly this many.
+const LocationsPerQuery = 20
 
-// LocationsQuery is scenario by_locations: one SKU at a set of locations (at least one). The
-// values come from the catalogue's own generator, never from the browser, so they are not
-// escaped.
+// LocationsQuery is scenario by_locations: one SKU at a set of locations (at most
+// LocationsPerQuery, in one IN list). The values come from the catalogue's own generator,
+// never from the browser, so they are not escaped.
 func LocationsQuery(topic, sku string, locations []string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "SELECT sku, location_id, quantity FROM `%s` WHERE sku = '%s' AND ", topic, sku)
-	groups := (len(locations) + inListMax - 1) / inListMax
-	if groups > 1 {
-		b.WriteByte('(')
-	}
-	for g := 0; g < groups; g++ {
-		if g > 0 {
-			b.WriteString(" OR ")
+	fmt.Fprintf(&b, "SELECT sku, location_id, quantity FROM `%s` WHERE sku = '%s' AND location_id IN (", topic, sku)
+	for i, l := range locations {
+		if i > 0 {
+			b.WriteString(", ")
 		}
-		b.WriteString("location_id IN (")
-		for i, l := range locations[g*inListMax : min((g+1)*inListMax, len(locations))] {
-			if i > 0 {
-				b.WriteString(", ")
-			}
-			b.WriteByte('\'')
-			b.WriteString(l)
-			b.WriteByte('\'')
-		}
-		b.WriteByte(')')
+		b.WriteByte('\'')
+		b.WriteString(l)
+		b.WriteByte('\'')
 	}
-	if groups > 1 {
-		b.WriteByte(')')
-	}
+	b.WriteByte(')')
 	return b.String()
 }
