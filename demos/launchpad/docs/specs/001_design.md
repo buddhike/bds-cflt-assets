@@ -363,15 +363,16 @@ to a demo that people have running.
 
 1. `POST /api/demos/{id}/teardown` needs the person who launched the demo, or the
    admin. It is allowed from `running`, `launch_failed`, `update_failed` and
-   `teardown_failed` (otherwise `409 not_tearable`).
-2. It sets `status=tearing_down` with a fresh `runId`. The `ref` is **not**
-   changed, so the destroy uses the code that was last applied. A demo that needs
-   Confluent Cloud is destroyed with the key of the person who launched it, or
-   else the key of the person tearing it down.
+   `teardown_failed`. Otherwise the answer is `409 not_tearable`.
+2. It sets `status=tearing_down` with a fresh `runId`.
+   * The `ref` is **not** changed, so the destroy uses the code that was last
+     applied.
+   * A demo that needs Confluent Cloud is destroyed with the key of the person
+     who launched it, or else the key of the person tearing it down.
 3. Before it destroys anything, the runner asks a demo that wants it to shut
    itself down (see [Shutdown hook](#shutdown-hook)).
-4. On success the runner deletes the `STATE` item and the demo is not deployed
-   again. On failure the status is `teardown_failed`.
+4. On success, the runner deletes the `STATE` item and the demo is not deployed
+   again. On failure, the status is `teardown_failed`.
 
 ### State machine
 
@@ -384,25 +385,30 @@ Transitions are conditional writes, so two clicks cannot start two runs:
 * the runner moves `launching` to `running` or `launch_failed`, `updating` to
   `running` or `update_failed`, and `tearing_down` to absent or `teardown_failed`
 
-`runId` is a fresh id per request. A runner whose `runId` no longer matches
-the item exits, so a stale invocation never changes a newer run.
+`runId` is a fresh id per request. A runner whose `runId` no longer matches the
+item exits, so a stale invocation never changes a newer run.
 
 ## Runner
 
+Steps of a run:
+
 1. Load the `STATE` item and check `runId`.
 2. Download Terraform (once per container) and verify its SHA-256.
-3. Download the demo source at the `ref` recorded when the run was requested (the
-   commit SHA of `DemosRepoRef` at that time), so teardown uses the code that was
-   applied. A launch, a retry and an update each record a new one.
-4. Check the interface below, write the backend file, `terraform init`.
-5. For a teardown that is not a resumed slice, call the demo's shutdown hook
-   if it has one. Then `apply -auto-approve` or `destroy -auto-approve`, with a deadline. At the
-   deadline Terraform gets SIGINT and 90 s to stop. If it has not finished
-   the runner re-invokes itself with `resumes + 1`, up to 8 times.
-6. After an interrupted run the state lock may be stale. The runner clears it
-   with `force-unlock`, which is safe because the `runId` proves no other run
-   of this demo is active.
-7. On success `launchpad_url` is read with `terraform output`.
+3. Download the demo source at the `ref` recorded when the run was requested. That
+   `ref` is the commit SHA of `DemosRepoRef` at that time, so teardown uses the
+   code that was applied. A launch, a retry and an update each record a new one.
+4. Check the interface below, write the backend file, run `terraform init`.
+5. Run Terraform:
+   * For a teardown that is not a resumed slice, first call the demo's shutdown
+     hook if it has one.
+   * Then run `apply -auto-approve` or `destroy -auto-approve`, with a deadline.
+   * At the deadline, Terraform gets SIGINT and 90 s to stop.
+   * If it has not finished, the runner re-invokes itself with `resumes + 1`, up
+     to 8 times.
+6. After an interrupted run, the state lock may be stale. The runner clears it
+   with `force-unlock`. This is safe because the `runId` proves no other run of
+   this demo is active.
+7. On success, read `launchpad_url` with `terraform output`.
 
 Secrets reach Terraform only as process environment (`TF_VAR_*`, and
 `CONFLUENT_CLOUD_API_KEY`/`_SECRET`). The log tail is scrubbed of them.
