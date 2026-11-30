@@ -1,6 +1,6 @@
 <script>
-  // One usage figure over time, one point per new Confluent data point. The history is kept
-  // in the browser (it starts when the page opens). Series colour is the shared token --s1.
+  // One usage figure over time, one point per minute, as the server read them from the Metrics
+  // API (the last hour). Series colour is the shared token --s1.
   let { title, unit, points, format, token = '--s1' } = $props()
 
   const W = 640

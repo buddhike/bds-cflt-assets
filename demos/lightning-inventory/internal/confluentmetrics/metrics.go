@@ -6,12 +6,14 @@ package confluentmetrics
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"time"
 
 	"lightninginv/internal/protocol"
@@ -27,6 +29,12 @@ const (
 // ErrRateLimited is a 429 from the Metrics API.
 var ErrRateLimited = errors.New("the Metrics API rate-limited the request (429)")
 
+// Point is one 1-minute value of a metric: T is the start of the minute, unix seconds.
+type Point struct {
+	T int64   `json:"t"`
+	V float64 `json:"v"`
+}
+
 // Usage is what the table used over the last hour.
 type Usage struct {
 	// CCUMinutes and ScannedBytes are sums over the last hour.
@@ -34,6 +42,12 @@ type Usage struct {
 	ScannedBytes float64 `json:"scanned_bytes"`
 	// StorageBytes is the latest sample.
 	StorageBytes float64 `json:"storage_bytes"`
+	// The same three metrics minute by minute over the last hour, oldest first: what the
+	// table used in each minute (storage: its size at that minute). A minute the API did not
+	// report is absent, not zero.
+	CCUSeries     []Point `json:"ccu_series"`
+	ScannedSeries []Point `json:"scanned_series"`
+	StorageSeries []Point `json:"storage_series"`
 	// AsOf is the timestamp of the newest data point, unix seconds; 0 when there is none.
 	AsOf int64 `json:"as_of"`
 }
@@ -109,7 +123,9 @@ func (c *Client) Usage(ctx context.Context, now time.Time) (Usage, error) {
 		if err != nil {
 			return Usage{}, err
 		}
-		var latest int64
+		// Per minute: the counters add up the points of a minute (one per topic when the API
+		// leaves the topic out); for the gauge the last one wins.
+		perMinute := map[int64]float64{}
 		for _, p := range pts {
 			if p.Topic != "" && p.Topic != c.Topic {
 				continue
@@ -118,19 +134,39 @@ func (c *Client) Usage(ctx context.Context, now time.Time) (Usage, error) {
 			if err != nil {
 				continue
 			}
-			switch m {
-			case CCUMinutes:
-				u.CCUMinutes += p.Value
-			case ScannedBytes:
-				u.ScannedBytes += p.Value
-			case StorageBytes:
-				if ts.Unix() >= latest {
-					u.StorageBytes = p.Value
-				}
+			minute := ts.Truncate(time.Minute).Unix()
+			if m == StorageBytes {
+				perMinute[minute] = p.Value
+			} else {
+				perMinute[minute] += p.Value
 			}
-			latest = max(latest, ts.Unix())
 			u.AsOf = max(u.AsOf, ts.Unix())
+		}
+		series := make([]Point, 0, len(perMinute))
+		for t, v := range perMinute {
+			series = append(series, Point{T: t, V: v})
+		}
+		slices.SortFunc(series, func(a, b Point) int { return cmp.Compare(a.T, b.T) })
+		switch m {
+		case CCUMinutes:
+			u.CCUSeries = series
+			u.CCUMinutes = sum(series)
+		case ScannedBytes:
+			u.ScannedSeries = series
+			u.ScannedBytes = sum(series)
+		case StorageBytes:
+			u.StorageSeries = series
+			if n := len(series); n > 0 {
+				u.StorageBytes = series[n-1].V
+			}
 		}
 	}
 	return u, nil
+}
+
+func sum(pts []Point) (t float64) {
+	for _, p := range pts {
+		t += p.V
+	}
+	return t
 }

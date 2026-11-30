@@ -238,6 +238,7 @@ Each query task publishes every second:
 * **Confluent's own metrics** (compute CCU minutes, bytes scanned, storage bytes for this table):
   * Fetched from the Metrics API once a minute at 1-minute granularity.
   * Shown **separately** in a "Reported by Confluent" panel.
+  * The tiles show the sum over the last hour. The charts plot each 1-minute value, not the sum, so they follow the workload instead of ramping up over an hour.
   * They are usage, not latency, and arrive minutes late.
 
 ## Setup, in order

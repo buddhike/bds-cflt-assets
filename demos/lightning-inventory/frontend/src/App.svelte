@@ -17,27 +17,9 @@
   let minutes = $state(5)
   let metricsOpen = $state(false)
 
-  // Usage history, kept here: one point per new Confluent data point, at most an hour.
-  let usageHistory = $state({ ccu: [], scanned: [], storage: [] })
-  let lastAsOf = 0
-  function recordUsage(u) {
-    if (!u || !u.as_of) return
-    const h = usageHistory
-    if (u.as_of <= lastAsOf) return
-    lastAsOf = u.as_of
-    const keep = (a, v) =>
-      (Number.isFinite(v) ? [...a, { t: u.as_of, v }] : a).filter((p) => p.t > u.as_of - 3600)
-    usageHistory = {
-      ccu: keep(h.ccu, u.ccu_minutes),
-      scanned: keep(h.scanned, u.scanned_bytes),
-      storage: keep(h.storage, u.storage_bytes),
-    }
-  }
-
   async function refresh() {
     try {
       state = await GetState()
-      recordUsage(state.usage)
       error = ''
     } catch (err) {
       error = String(err)
@@ -120,7 +102,7 @@
         </button>
       </nav>
       <aside id="metrics-drawer" class="drawer" aria-label="Metrics" hidden={!metricsOpen}>
-        <MetricsPanel usage={state.usage} history={usageHistory} />
+        <MetricsPanel usage={state.usage} />
       </aside>
       <aside class="controls" aria-label="Controls">
         {#if error}<Notice tone="danger" alert>{error}</Notice>{/if}

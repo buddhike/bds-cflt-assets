@@ -3,7 +3,7 @@
   import UsageChart from './UsageChart.svelte'
   import { n, bytes, when } from './format.js'
 
-  let { usage, history } = $props()
+  let { usage } = $props()
 </script>
 
 <div class="head">
@@ -16,10 +16,10 @@
   <div class="kpi"><span class="kpi-label">Scanned by queries</span><span class="kpi-value">{bytes(usage.scanned_bytes)}</span><span class="kpi-sub">bytes scanned</span></div>
   <div class="kpi"><span class="kpi-label">Table size</span><span class="kpi-value">{bytes(usage.storage_bytes)}</span><span class="kpi-sub">storage</span></div>
 </div>
-<UsageChart title="Compute over time" unit="CCU minutes, last hour" points={history.ccu} format={(v) => n(v, v < 10 ? 2 : 1)} />
-<UsageChart title="Scanned bytes over time" unit="scanned, last hour" points={history.scanned} format={bytes} token="--s2" />
-<UsageChart title="Storage over time" unit="table size" points={history.storage} format={bytes} token="--s3" />
-<span class="hint">Usage, not latency. Each chart starts when this page opens. Latest data point: {when(usage.as_of)}. Confluent publishes these minutes late.</span>
+<UsageChart title="Compute per minute" unit="CCU minutes in each minute" points={usage.ccu_series ?? []} format={(v) => n(v, v < 10 ? 2 : 1)} />
+<UsageChart title="Scanned per minute" unit="scanned in each minute" points={usage.scanned_series ?? []} format={bytes} token="--s2" />
+<UsageChart title="Table size per minute" unit="table size at each minute" points={usage.storage_series ?? []} format={bytes} token="--s3" />
+<span class="hint">Usage, not latency. Each point is one minute, not a running total: the compute chart follows the workload. Latest data point: {when(usage.as_of)}. Confluent publishes these minutes late.</span>
 
 <style>
   .head { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .9rem; }
