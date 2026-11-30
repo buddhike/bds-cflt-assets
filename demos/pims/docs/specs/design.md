@@ -171,22 +171,28 @@ The server is the control plane. It also hosts the two long-running behaviours.
 ## Simulation
 
 The simulator plays a busy outpatient clinic: patients register, book,
-cancel, turn up, miss appointments, walk in and are discharged. Its purpose is
-to produce a steady, believable stream of inserts and updates across all three
-tables, so there is always something for Tableflow to replicate.
+cancel, turn up, miss appointments, walk in and are discharged. It produces a
+steady, believable stream of inserts and updates across all three tables. That
+gives Tableflow something to replicate at all times.
 
 ### Operator control
 
-The simulator starts during setup at 2 events per second. The operator can
-change the rate while it runs, between 0.2 and 200 events per second, and stop
-and start it. Each event is one write, or one transaction when it touches two
-tables, against MySQL.
+* The simulator starts during setup at 2 events per second.
+* The operator can change the rate while it runs, between 0.2 and 200 events
+  per second.
+* The operator can stop and start it.
+* Each event is one write against MySQL, or one transaction when it touches two
+  tables.
 
 ### Events
 
 Each tick the simulator chooses one event. Weights depend on the state of the
-clinic, so work that has become due is handled promptly and registrations
-dominate while there are few patients (fewer than 25).
+clinic:
+
+* Work that has become due is handled promptly.
+* Registrations dominate while there are few patients (fewer than 25).
+
+The events:
 
 | Event | Table writes | When it is possible |
 |---|---|---|
@@ -199,9 +205,9 @@ dominate while there are few patients (fewer than 25).
 | No-show | update appointment to `NO_SHOW` | An appointment is over 30 minutes late |
 | Cancel appointment | update appointment to `CANCELLED` | A future appointment exists |
 
-An appointment moves through `SCHEDULED`, then `CHECKED_IN`, then `COMPLETED`,
-or ends early as `CANCELLED` or `NO_SHOW`. Check-in and completion change the
-visit and its appointment in a single database transaction, so the two stay
+An appointment moves through `SCHEDULED`, then `CHECKED_IN`, then `COMPLETED`.
+It can end early as `CANCELLED` or `NO_SHOW`. Check-in and completion change the
+visit and its appointment in a single database transaction. The two stay
 consistent in MySQL and arrive together in the change stream.
 
 ```mermaid
@@ -216,34 +222,44 @@ stateDiagram-v2
     NO_SHOW --> [*]
 ```
 
-Because rows are updated as well as inserted, the topics carry several records
-per key and the Iceberg tables are kept to the latest one, which is the
-behaviour Tableflow's upsert mode exists for.
+Rows are updated as well as inserted, so the topics carry several records per
+key. The Iceberg tables keep the latest one. This is what Tableflow's upsert
+mode exists for.
 
 ### The clinic clock
 
-Business times come from a simulated clinic clock, not the wall clock. The
-clock advances two minutes for each event and the clinic is open 08:00 to
-17:00 UTC on weekdays. Nights and weekends are skipped. At typical rates a
-simulated day passes in a few minutes, so booked appointments soon fall due
-and the whole lifecycle plays out within a demo.
+Business times come from a simulated clinic clock, not the wall clock.
 
-Appointments are booked up to two weeks ahead, favouring the next few days as
-real clinics do, on 15-minute slots that finish before closing time. Timestamps
-are kept apart on purpose. `scheduled_at` and `check_in_at` are clinic time,
-while every table's `created_at` and `updated_at` are `DATETIME(3)` set by
-MySQL in UTC when the row is written.
+* The clock advances two minutes for each event.
+* The clinic is open 08:00 to 17:00 UTC on weekdays. Nights and weekends are
+  skipped.
+* At typical rates a simulated day passes in a few minutes. Booked
+  appointments soon fall due and the whole lifecycle plays out within a demo.
+
+Appointments:
+
+* Booked up to two weeks ahead, favouring the next few days as real clinics do.
+* On 15-minute slots that finish before closing time.
+
+Timestamps are kept apart on purpose:
+
+* `scheduled_at` and `check_in_at` are clinic time.
+* Every table's `created_at` and `updated_at` are `DATETIME(3)`, set by MySQL
+  in UTC when the row is written.
 
 ### Realism and domain rules
 
-Data comes from a seeded generator, so a run is reproducible. Patients get
-names, dates of birth, contact details and sequential medical record numbers.
-Nine providers across general practice, paediatrics, cardiology, dermatology,
-orthopaedics and immunisation take appointments, each with department-specific
-reasons and durations. A separate emergency provider sees emergency walk-ins,
-and completed visits record an ICD-10 diagnosis code.
+Data comes from a seeded generator, so a run is reproducible.
 
-The simulator keeps its own in-memory model of the clinic and enforces these
+* Patients get names, dates of birth, contact details and sequential medical
+  record numbers.
+* Nine providers take appointments, across general practice, paediatrics,
+  cardiology, dermatology, orthopaedics and immunisation. Each has
+  department-specific reasons and durations.
+* A separate emergency provider sees emergency walk-ins.
+* Completed visits record an ICD-10 diagnosis code.
+
+The simulator keeps its own in-memory model of the clinic. It enforces these
 rules before it writes anything:
 
 - A patient has at most one appointment on a given day.
@@ -255,18 +271,28 @@ rules before it writes anything:
 - A no-show is an appointment that is over 30 minutes late.
 
 The unique keys in the MySQL schema repeat the first two rules as a backstop.
-If a write still collides, the simulator counts a conflict, drops the stale
-appointment from its model and carries on.
+If a write still collides, the simulator:
+
+1. Counts a conflict.
+2. Drops the stale appointment from its model.
+3. Carries on.
 
 ### Resuming and failing
 
-When the simulator starts it reads the database to rebuild its model: patients,
-booked slots, appointments awaiting check-in, open visits and the highest
-medical record number. The clock starts at the later of now and the latest
-business time already recorded, so it never runs backwards across restarts and
-a restarted server carries on from the data that is there. If the database keeps
-failing, for example because MySQL was stopped, the simulator stops after 20
-consecutive errors instead of spinning.
+On start, the simulator reads the database to rebuild its model:
+
+* Patients.
+* Booked slots.
+* Appointments awaiting check-in.
+* Open visits.
+* The highest medical record number.
+
+The clock starts at the later of now and the latest business time already
+recorded. It never runs backwards across restarts. A restarted server carries
+on from the data that is there.
+
+If the database keeps failing, for example because MySQL was stopped, the
+simulator stops after 20 consecutive errors instead of spinning.
 
 ## Observability
 
