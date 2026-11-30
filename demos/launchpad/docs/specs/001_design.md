@@ -1,21 +1,23 @@
 # Launchpad design
 
-Implements the original overview, which is no longer in the repository. This is
-the contract the segments of the build follow.
+Launchpad implements the original overview, which is no longer in the
+repository. This document is the contract the segments of the build follow.
 
 ## Decisions that interpret the overview
 
+Each row is one decision, with the reason for it.
+
 | Topic | Decision | Why |
 |---|---|---|
-| Deployment tool | Terraform. The CloudFormation wording in the overview (lines 8-10) is superseded by lines 20-22. | The later lines are specific and the PIMS demo is Terraform. |
+| Deployment tool | Terraform. The CloudFormation wording in the overview (lines 8-10) is superseded by lines 20-22. | The later lines are specific, and the PIMS demo is Terraform. |
 | Where demos live | `DemosPath` stack parameter, default `demos`. A demo is a direct sub directory that has a `tf/` directory. | PIMS lives in `demos/pims`. Set `DemosPath=launchpad-demos` to follow the overview literally. |
 | One instance per demo | A demo has one deployment. | Terraform state is per demo, not per user. |
 | Who signs in | One person, the owner (`SuperUserEmail`). The overview's registration and review list are not built. | The code goes to one phone number, so only its holder can sign in. |
-| Sign in | The owner types their phone number. If it matches the number in a Secrets Manager secret, a one-time code is texted to it through SNS. The page is always told that a code was sent. | SES mail from a `confluent.io` address was dropped by the recipient's DMARC policy, `p=reject`. The overview's emailed OTP and `@confluent.io` registration are superseded. |
+| Sign in | The owner types their phone number. If it matches the number in a Secrets Manager secret, a one-time code is texted to it through SNS. The page is always told that a code was sent. | The recipient's DMARC policy, `p=reject`, dropped SES mail from a `confluent.io` address. This supersedes the overview's emailed OTP and `@confluent.io` registration. |
 | Credentials store | KMS encrypted blob in DynamoDB. | The overview says DynamoDB for storage. KMS keeps the secret off the page and out of backups in plain text. |
 | Language | Go, on the `provided.al2023` runtime (x86_64), as three programs: `api`, `runner` and `sitedeployer`. | The overview says the functions are written in Python. That was changed on request. One static binary per function starts fast, and the runner needs no interpreter next to Terraform. |
-| Terraform compute | Lambda, container-less. The binary is downloaded to `/tmp`, checksum pinned. A run that hits the Lambda time limit is interrupted and resumed by a new invocation. | The overview says Lambda for compute. Terraform is idempotent, so resuming is safe. |
-| Updating a demo | A running demo is updated in place, with a new `terraform apply` of the commit that is now at the tip of `DemosRepoRef`. It is not torn down first. | Destroying and launching again loses whatever the demo holds that is not in its Terraform, and takes much longer. Terraform's own plan already works out what to change. |
+| Terraform compute | Lambda, container-less. The binary is downloaded to `/tmp`, checksum pinned. A new invocation resumes a run that hits the Lambda time limit and was interrupted. | The overview says Lambda for compute. Terraform is idempotent, so resuming is safe. |
+| Updating a demo | A new `terraform apply` updates a running demo in place. It applies the commit now at the tip of `DemosRepoRef`. The demo is not torn down first. | Destroying and launching again loses whatever the demo holds outside its Terraform, and takes much longer. Terraform's own plan already works out what to change. |
 | Front end hosting | S3 + CloudFront. `/api/*` goes to an HTTP API. | Serverless, one origin, so no CORS. |
 
 ## Architecture
@@ -31,14 +33,18 @@ Browser ── CloudFront ──┬── S3 (React build)
                                                                                      └── terraform → the demo's resources
 ```
 
-Everything Launchpad creates carries the tag `launchpad:managed=true`.
-Everything a demo creates carries `launchpad:managed=true` and
-`launchpad:demo=<id>`.
+Tags:
+
+* Everything Launchpad creates carries `launchpad:managed=true`.
+* Everything a demo creates carries `launchpad:managed=true` and
+  `launchpad:demo=<id>`.
 
 ## Code
 
-One Go module in `backend/`. A program in `cmd/` only reads its environment and
-hands events to a package in `internal/`.
+Launchpad is one Go module in `backend/`. A program in `cmd/` only reads its
+environment and hands events to a package in `internal/`.
+
+The programs:
 
 | Program | Package | Does |
 |---|---|---|
@@ -46,18 +52,24 @@ hands events to a package in `internal/`.
 | `cmd/runner` | `runner` | Applies or destroys one demo, in slices of at most one invocation |
 | `cmd/sitedeployer` | `site` | The `SiteContent` custom resource: copies the React build to the site bucket and empties the bucket on delete |
 
-The rest of `internal/` is what they share: `auth`, `sms`, `users`,
-`credentials`, `catalog`, `runs`, `github`, `source`, `terraform`, `demoif`
-(the demo interface check), `db`, `metrics` and `config`. `services` holds the
-AWS clients and settings, each behind a small interface so tests can replace it.
+The rest of `internal/` is what the programs share:
 
-`db` takes conditions and updates as Go values (`db.Equal`, `db.OneOf`, the
-`Add` of a `db.Update`) rather than expression strings. `db.Dynamo` turns them into DynamoDB
-expressions and `db.Memory` evaluates them directly, so the logic that depends
-on conditional writes (one run at a time, the 5 guesses of a code) is tested
-without a database. The tests of `db`, and every other package's tests, also run
-against a real DynamoDB when `LAUNCHPAD_DYNAMODB_ENDPOINT` names one, for example
-DynamoDB Local. That is what keeps `db.Memory` honest.
+* `auth`, `sms`, `users`, `credentials`, `catalog`, `runs`, `github`, `source`,
+  `terraform`, `db`, `metrics` and `config`.
+* `demoif`: the demo interface check.
+* `services`: the AWS clients and settings, each behind a small interface so
+  tests can replace it.
+
+`db` takes conditions and updates as Go values, not expression strings:
+
+* The values are `db.Equal`, `db.OneOf` and the `Add` of a `db.Update`.
+* `db.Dynamo` turns them into DynamoDB expressions.
+* `db.Memory` evaluates them directly. Logic that depends on conditional writes
+  (one run at a time, the 5 guesses of a code) is therefore tested without a
+  database.
+* The tests of `db`, and every other package's tests, also run against a real
+  DynamoDB when `LAUNCHPAD_DYNAMODB_ENDPOINT` names one, for example DynamoDB
+  Local. That keeps `db.Memory` honest.
 
 ## DynamoDB (single table `pk`/`sk`)
 
