@@ -156,7 +156,7 @@ the stored fields, it carries two flags:
 ## Demo lifecycle
 
 A demo is deployed at most once at a time. Its deployment is the `DEMO#<id>` /
-`STATE` item, and `status` says where it is in the lifecycle:
+`STATE` item. The `status` attribute says where the demo is in the lifecycle:
 
 ```mermaid
 stateDiagram-v2
@@ -181,6 +181,8 @@ stateDiagram-v2
     tearing_down --> NotDeployed: destroy succeeded (STATE deleted)
 ```
 
+The statuses, what each means and what the user can do:
+
 | Status | Meaning | What the user can do |
 |---|---|---|
 | absent | Nothing is deployed. The demo is in the catalog only | Launch |
@@ -195,36 +197,46 @@ stateDiagram-v2
 ### Launch
 
 1. `POST /api/demos/{id}/launch` reads the demo from the cached catalog. It
-   refuses a demo that does not follow the interface (`invalid_demo`) and, for a
-   demo that needs Confluent Cloud, a user with no saved key
-   (`credentials_required`).
+   refuses:
+   * a demo that does not follow the interface (`invalid_demo`)
+   * a user with no saved key, for a demo that needs Confluent Cloud
+     (`credentials_required`)
 2. It writes the `STATE` item with `status=launching`, a fresh `runId`, and
    `ref` and `path` copied from the catalog entry. The write succeeds only if
-   the item is absent or `launch_failed`, otherwise the answer is `409
+   the item is absent or `launch_failed`. Otherwise the answer is `409
    not_launchable`.
-3. It starts the runner asynchronously. If the runner cannot be started the item
+3. It starts the runner asynchronously. If the runner cannot start, the item
    goes straight to `launch_failed` and the answer is `502 runner_unavailable`.
 4. The runner applies the demo (see [Runner](#runner)). It ends the run with
    `running` and the `launchpad_url`, or with `launch_failed` and an error.
 
 ### Retry a failed launch
 
-A retry is a new launch, not a continuation. It starts again from step 1, with a
-new `runId`, `resumes` back at 0 and the error cleared. Terraform state is kept in
-S3, so the apply carries on from what the failed run created.
+A retry is a new launch, not a continuation.
 
-Each catalog entry also carries `latest`: whether its `ref` was the tip of `main`
-when the repository was last read. The demo list shows the short `ref` and this
-flag, so it can be up to `CacheSeconds` out of date. When `DemosRepoRef` is not
-`main`, a refresh makes one more call to resolve `main`; if that fails, `latest`
-is false and the refresh still succeeds.
+* It starts again from step 1, with a new `runId`, `resumes` back at 0 and the
+  error cleared.
+* Terraform state is kept in S3, so the apply carries on from what the failed
+  run created.
+
+Each catalog entry also carries `latest`:
+
+* `latest` says whether the entry's `ref` was the tip of `main` when the
+  repository was last read.
+* The demo list shows the short `ref` and this flag, so it can be up to
+  `CacheSeconds` out of date.
+* When `DemosRepoRef` is not `main`, a refresh makes one more call to resolve
+  `main`. If that fails, `latest` is false and the refresh still succeeds.
 
 A retry runs the commit `ref` of the **cached** catalog entry, not the tip of
-`DemosRepoRef`. The cache is re-read when a demo listing finds it older than 10
-minutes (`CacheSeconds`) or when an admin calls `POST /api/demos/refresh`. The
-launch call itself never refreshes it. To run a fix just pushed to GitHub, refresh
-the catalog and then retry. The `ref` is fixed for the whole run, including its
-resumed slices, so one run never changes version part way through.
+`DemosRepoRef`.
+
+* The cache is re-read when a demo listing finds it older than 10 minutes
+  (`CacheSeconds`), or when an admin calls `POST /api/demos/refresh`.
+* The launch call itself never refreshes it.
+* To run a fix just pushed to GitHub, refresh the catalog and then retry.
+* The `ref` is fixed for the whole run, including its resumed slices. One run
+  never changes version part way through.
 
 ### Update
 
