@@ -192,9 +192,9 @@ Spacing is in multiples of 4px. Use `rem` or `em` for gaps and padding.
 
 ## Status language
 
-One vocabulary for every screen. A status is a `.pill` with a tone class and a
-word. Launchpad's lifecycle states map as follows, and demos use the same tones
-for the same meanings.
+One vocabulary serves every screen. A status is a `.pill` with a tone class and a
+word. Demos use the same tones as Launchpad's lifecycle states, for the same
+meanings:
 
 | Meaning | Pill | Example words |
 |---|---|---|
@@ -208,8 +208,10 @@ An in-progress word ends in an ellipsis. A failed word says what failed.
 
 ## Components
 
-Classes are defined in `graphite.css`. Use them as they are; do not restyle them
+Classes are defined in `graphite.css`. Use them as they are. Do not restyle them
 per app.
+
+The components, their classes and their rules:
 
 | Component | Class or element | Rules |
 |---|---|---|
@@ -233,8 +235,8 @@ per app.
 
 ### Inline confirmation
 
-A destructive action is confirmed in place, not in a dialog: the button is replaced
-by the question, a `.danger` button and a Cancel.
+A destructive action is confirmed in place, not in a dialog. The button is
+replaced by the question, a `.danger` button and a Cancel.
 
 ```
 Delete everything this demo created?  [Tear down]  [Cancel]
@@ -242,9 +244,10 @@ Delete everything this demo created?  [Tear down]  [Cancel]
 
 ### Icons
 
-Inline SVG, 16px, `class="icon"` (1.5px stroke, round caps, `currentColor`). A
-button with an icon and a word puts the icon first, except for "opens in a new
-tab", which puts it last.
+* Icons are inline SVG, 16px, `class="icon"` (1.5px stroke, round caps,
+  `currentColor`).
+* A button with an icon and a word puts the icon first.
+* The exception is "opens in a new tab", which puts the icon last.
 
 ## Layout
 
@@ -253,16 +256,17 @@ tab", which puts it last.
 Every screen has the same top bar (`.topbar`), at least 3rem tall, on `--surface`
 with a bottom border, in this order:
 
-1. `.brand`: the Launchpad mark (`.logo`), then the name. In a demo the name is
-   `Launchpad / <demo name>`, with `/` as `.sep`. A demo that can also run outside
-   Launchpad (PIMS on the desktop) shows the prefix only when Launchpad launched it.
+1. `.brand`: the Launchpad mark (`.logo`), then the name.
+   * In a demo the name is `Launchpad / <demo name>`, with `/` as `.sep`.
+   * A demo that can also run outside Launchpad (PIMS on the desktop) shows the
+     prefix only when Launchpad launched it.
 2. `.tabs` (Launchpad's sections, or a demo's views). The current one has
    `aria-current` and a 2px accent underline.
 3. A status (`.pill`) when the demo has one.
 4. `.who` at the far right: the signed-in person, or the demo's main actions.
 
 The Launchpad mark is shared. A demo does not draw its own logo in the interface.
-Its colours come from `.logo` in the stylesheet, so it follows the theme:
+The mark's colours come from `.logo` in the stylesheet, so it follows the theme:
 
 ```html
 <svg class="logo" viewBox="0 0 32 32" aria-hidden="true">
