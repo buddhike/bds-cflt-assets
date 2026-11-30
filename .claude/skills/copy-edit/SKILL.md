@@ -28,6 +28,7 @@ Docs are the primary way we understand the software stored in this repository.
 - Keep every technical fact, number and constraint. Tightening must not drop information.
 - Do not duplicate what the code already says. Link to it.
 - Prefer a table when items share the same attributes.
+- Always use mermaid graphs for diagrams
 
 ## Examples
 
