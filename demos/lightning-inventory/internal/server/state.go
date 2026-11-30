@@ -115,6 +115,7 @@ func (s *Service) State() State {
 			protocol.ScenarioBySKU: lightning.SKUQuery(s.o.Topic, catalog.SKU(42)),
 			protocol.ScenarioByLocations: lightning.LocationsQuery(s.o.Topic, catalog.SKU(42),
 				[]string{catalog.Location(7), catalog.Location(123), catalog.Location(1999)}),
+			protocol.ScenarioByKey: lightning.KeyQuery(s.o.Topic, catalog.SKU(42), catalog.Location(7)),
 		},
 		Demo: s.o.DemoName, Region: s.o.Region, Topic: s.o.Topic, Namespace: s.o.Namespace,
 		Table:         TableView{Phase: string(s.table.phase), Message: s.table.message, Error: s.table.err},

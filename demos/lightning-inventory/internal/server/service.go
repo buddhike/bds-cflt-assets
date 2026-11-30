@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -175,7 +176,7 @@ func (s *Service) Heartbeat(hb protocol.Heartbeat) (protocol.Plan, error) {
 	b.produced += hb.Produced
 	b.produceErrs += hb.ProduceErrors
 	for sc, st := range hb.Queries {
-		if sc != protocol.ScenarioBySKU && sc != protocol.ScenarioByLocations {
+		if !slices.Contains(protocol.Scenarios, sc) {
 			continue
 		}
 		if b.queries == nil {

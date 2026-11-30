@@ -354,7 +354,7 @@ func TestQuerierMeasuresAndBounds(t *testing.T) {
 	defer srv.Close()
 	cat, _ := catalog.New(10)
 	var calls atomic.Int64
-	var sawBy, sawLoc atomic.Int64
+	var sawBy, sawLoc, sawKey atomic.Int64
 	q := &Querier{
 		Ctl: NewControl(srv.URL, "tok"), Rec: cw.NewRecorder(), Pub: &fakePub{secs: map[string][]*cw.Second{}},
 		Topic: "inventory_positions", Catalog: cat, MissRatio: 0.1, Seed: 7,
@@ -362,6 +362,8 @@ func TestQuerierMeasuresAndBounds(t *testing.T) {
 			n := calls.Add(1) // the number is taken here: concurrent queries must not share one
 			if strings.Contains(sql, "IN (") {
 				sawLoc.Add(1)
+			} else if strings.Contains(sql, "location_id = ") {
+				sawKey.Add(1)
 			} else {
 				sawBy.Add(1)
 			}
@@ -379,8 +381,8 @@ func TestQuerierMeasuresAndBounds(t *testing.T) {
 	if n := calls.Load(); n < 100 || n > 3500 {
 		t.Fatalf("%d queries: want a few thousand at most (bound 1000/s)", n)
 	}
-	if sawBy.Load() == 0 || sawLoc.Load() == 0 {
-		t.Fatal("both scenarios must run")
+	if sawBy.Load() == 0 || sawLoc.Load() == 0 || sawKey.Load() == 0 {
+		t.Fatal("all three scenarios must run")
 	}
 	pub := q.Pub.(*fakePub)
 	var lat, errs int64

@@ -242,3 +242,10 @@ func TestTableStatusStopsAfterMaxPages(t *testing.T) {
 		t.Fatalf("err %v after %d pages", err, n)
 	}
 }
+
+func TestKeyQuery(t *testing.T) {
+	want := "SELECT sku, location_id, quantity FROM `t` WHERE sku = 'SKU-1' AND location_id = 'LOC-2'"
+	if got := KeyQuery("t", "SKU-1", "LOC-2"); got != want {
+		t.Fatalf("got %q", got)
+	}
+}

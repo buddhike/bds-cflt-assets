@@ -20,7 +20,7 @@ It is a [Launchpad](../launchpad/README.md) demo. Launch it from Launchpad and o
 2. **Load catalogue** produces the whole population once, in about 7 minutes: 1 million SKUs at 2,000 locations, each SKU stocked at about 10 of them, some 10 million positions.
 3. **Inventory events**: set events per second (1 to 200, default 10) and **Start**. They update random positions of the catalogue.
 4. **Queries**: set queries per second (1 to 1000, default 50) and **Start**.
-   - The rate is split evenly between the two scenarios.
+   - The rate is split evenly between the three scenarios.
    - The charts show p50, p95 and p99 per second for 5, 15 or 60 minutes.
    - A few percent of queries ask for SKUs that do not exist.
 5. **Reported by Confluent** shows the table's compute, scanned bytes and storage from the Metrics API. It is usage, not latency, and arrives minutes late.

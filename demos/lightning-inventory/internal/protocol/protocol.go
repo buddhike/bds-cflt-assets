@@ -7,10 +7,11 @@ package protocol
 const (
 	ScenarioBySKU       = "by_sku"
 	ScenarioByLocations = "by_locations"
+	ScenarioByKey       = "by_key"
 )
 
 // Scenarios in display order.
-var Scenarios = []string{ScenarioBySKU, ScenarioByLocations}
+var Scenarios = []string{ScenarioBySKU, ScenarioByLocations, ScenarioByKey}
 
 // QueryStats are the counts since the last heartbeat for one scenario.
 type QueryStats struct {

@@ -85,7 +85,7 @@
     return `${n(v, i ? 1 : 0)} ${u[i]}`
   }
   const when = (s) => (s ? new Date(s * 1000).toLocaleTimeString() : 'no data yet')
-  const scenarioNames = { by_sku: 'By SKU', by_locations: 'By locations' }
+  const scenarioNames = { by_sku: 'By SKU', by_locations: 'By locations', by_key: 'By key' }
 </script>
 
 <div class="shell">
@@ -193,6 +193,7 @@
         {#if latencyError}<Notice tone="warn" title="Charts.">{latencyError}</Notice>{/if}
         <Chart title="By SKU: all locations of one SKU" series={latency?.by_sku} windowMinutes={minutes} now={latencyNow} />
         <Chart title="By locations: one SKU at 1 to 50 locations" series={latency?.by_locations} windowMinutes={minutes} now={latencyNow} />
+        <Chart title="By key: one SKU at one location (primary key look-up)" series={latency?.by_key} windowMinutes={minutes} now={latencyNow} />
 
         <section class="panel">
           <div class="panel-head">

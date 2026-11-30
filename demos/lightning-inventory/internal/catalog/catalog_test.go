@@ -1,6 +1,9 @@
 package catalog
 
-import "testing"
+import (
+	"fmt"
+	"testing"
+)
 
 func TestIdsAndKey(t *testing.T) {
 	if SKU(42) != "SKU-0000042" || Location(7) != "LOC-0007" || Key(SKU(42), Location(7)) != "SKU-0000042|LOC-0007" {
@@ -92,5 +95,32 @@ func TestSampler(t *testing.T) {
 	sku, loc, q := s.Event()
 	if sku == "" || loc == "" || q < 0 || q > MaxQuantity {
 		t.Fatal("bad event")
+	}
+}
+
+func TestQueryKey(t *testing.T) {
+	c, _ := New(10)
+	s := NewSampler(c, 0.2, 1)
+	miss := 0
+	for n := 0; n < 5000; n++ {
+		sku, loc, ok := s.QueryKey()
+		if !ok {
+			miss++
+			continue
+		}
+		var i int
+		fmt.Sscanf(sku, "SKU-%d", &i)
+		found := false
+		for j := 0; j < c.Count(i); j++ {
+			if Location(c.LocationAt(i, j)) == loc {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("%s at %s is not in the catalogue", sku, loc)
+		}
+	}
+	if miss < 800 || miss > 1200 {
+		t.Fatalf("%d misses of 5000", miss)
 	}
 }

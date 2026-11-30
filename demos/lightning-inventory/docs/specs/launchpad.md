@@ -18,6 +18,7 @@ The API they build on the Lightning Table answers two questions. The demo measur
 
 1. **By SKU** (`by_sku`): the inventory of all locations for one `sku`.
 2. **By locations** (`by_locations`): the inventory of one SKU at a given set of 1 to 50 `location_id`s. See "Interpretation of the second scenario".
+3. **By key** (`by_key`): a primary key look-up, the one position (`quantity`) of one `sku` at one `location_id`. At most one row.
 
 ## Verified facts about Lightning Tables
 
@@ -107,7 +108,7 @@ Browser ─HTTPS─► CloudFront ─VPC origin─► internal ALB :80 ─► EC
                                                                 ▲  poll /internal/heartbeat (worker token, via the ALB)
                               ┌─────────────────────────────────┴───────────────┐
         ECS service "producer" (1..N tasks)                         ECS service "query" (1..N tasks)
-        live events + catalogue seeding                             by_sku and by_locations load
+        live events + catalogue seeding                             by_sku, by_locations and by_key load
         ── produce (Avro value, raw key) ─► topic                   ── POST /query/v1 ─► Lightning Table
                                                                     ── PutMetricData (1 s, Values/Counts) ─► CloudWatch
 Confluent Cloud: environment, Standard cluster (AWS), topic `inventory_positions` (6 partitions, compact), Avro schema,
@@ -198,6 +199,8 @@ One image, one binary. `LIGHTNING_ROLE` is `control`, `producer` or `query`.
 ```sql
 -- by_sku
 SELECT sku, location_id, quantity FROM `inventory_positions` WHERE sku = 'SKU-0000042'
+-- by_key (a position of the catalogue; a few percent use a SKU that does not exist)
+SELECT sku, location_id, quantity FROM `inventory_positions` WHERE sku = 'SKU-0000042' AND location_id = 'LOC-0007'
 -- by_locations (k uniform in 1..50, distinct locations)
 SELECT sku, location_id, quantity FROM `inventory_positions` WHERE sku = 'SKU-0000042' AND (location_id IN ('LOC-0007', … up to 19 values) OR location_id IN (…))
 ```
@@ -217,7 +220,7 @@ Each query task publishes every second:
 | Item | Value |
 |---|---|
 | Namespace | `LightningInventory/<demo name>` (one per deployment) |
-| Dimension | `Scenario` = `by_sku` or `by_locations` |
+| Dimension | `Scenario` = `by_sku`, `by_locations` or `by_key` |
 | `Latency` (Milliseconds) | `Values`/`Counts`, latencies rounded to a 5 % log scale (so at most 150 distinct values), `StorageResolution = 1` |
 | `Errors`, `Dropped` (Count) | Published when non-zero |
 

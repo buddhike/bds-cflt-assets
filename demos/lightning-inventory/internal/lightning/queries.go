@@ -22,6 +22,12 @@ func SKUQuery(topic, sku string) string {
 	return fmt.Sprintf("SELECT sku, location_id, quantity FROM `%s` WHERE sku = '%s'", topic, sku)
 }
 
+// KeyQuery is scenario by_key: the primary key look-up of one position, by SKU and location.
+// The values come from the catalogue's own generator, never from the browser.
+func KeyQuery(topic, sku, location string) string {
+	return fmt.Sprintf("SELECT sku, location_id, quantity FROM `%s` WHERE sku = '%s' AND location_id = '%s'", topic, sku, location)
+}
+
 // inListMax is the most values in one IN list. Calcite rewrites a list of 20 values into a
 // subquery, which the table refuses with 400 QE_UNSUPPORTED_SUBQUERY (seen against a live
 // table), so a set is split into lists of at most 19 joined with OR, which is the same

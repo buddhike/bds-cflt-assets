@@ -142,7 +142,7 @@ type Series struct {
 }
 
 // maxPages bounds the GetMetricData pages one Read follows. 5 minutes is 300 points of 6
-// statistics for 2 scenarios; an hour is 3600, about 43,000 points: 1 page holds 100,800.
+// statistics for 3 scenarios; an hour is 3600, about 65,000 points: 1 page holds 100,800.
 const maxPages = 20
 
 // Reader reads the series back.

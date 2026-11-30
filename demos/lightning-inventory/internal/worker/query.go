@@ -158,13 +158,20 @@ func (q *Querier) Run(ctx context.Context) {
 	q.flush(context.Background())
 }
 
-// fire starts one query: by_sku or by_locations with equal probability.
+// fire starts one query: by_sku, by_locations or by_key, with equal probability.
 func (q *Querier) fire(ctx context.Context, s *catalog.Sampler) {
-	sku, _ := s.QuerySKU()
-	scenario, sql := protocol.ScenarioBySKU, lightning.SKUQuery(q.Topic, sku)
-	if s.SetSize(2) == 1 {
+	var scenario, sql string
+	switch s.SetSize(3) {
+	case 1:
+		sku, _ := s.QuerySKU()
+		scenario, sql = protocol.ScenarioBySKU, lightning.SKUQuery(q.Topic, sku)
+	case 2:
+		sku, _ := s.QuerySKU()
 		scenario = protocol.ScenarioByLocations
 		sql = lightning.LocationsQuery(q.Topic, sku, s.LocationSet(s.SetSize(MaxLocationsPerQuery)))
+	default:
+		sku, loc, _ := s.QueryKey()
+		scenario, sql = protocol.ScenarioByKey, lightning.KeyQuery(q.Topic, sku, loc)
 	}
 	select {
 	case q.sem <- struct{}{}:

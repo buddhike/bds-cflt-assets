@@ -123,6 +123,16 @@ func (s *Sampler) QuerySKU() (sku string, exists bool) {
 	return SKU(s.rnd.IntN(SKUs)), true
 }
 
+// QueryKey returns the sku and location of a primary key look-up: a position in the
+// catalogue, or, with probability missRatio, one of a SKU that is not (SKU-1000000 and above).
+func (s *Sampler) QueryKey() (sku, location string, exists bool) {
+	if s.rnd.Float64() < s.missRatio {
+		return SKU(SKUs + s.rnd.IntN(SKUs)), Location(s.rnd.IntN(Locations)), false
+	}
+	i := s.rnd.IntN(SKUs)
+	return SKU(i), Location(s.c.LocationAt(i, s.rnd.IntN(s.c.Count(i)))), true
+}
+
 // LocationSet returns n distinct location ids chosen at random (n is clamped to
 // 1..Locations).
 func (s *Sampler) LocationSet(n int) []string {

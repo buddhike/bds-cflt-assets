@@ -25,7 +25,7 @@ async function http(method, path, body) {
 /** Everything the page shows apart from the charts. */
 export const GetState = () => http('GET', '/api/state')
 
-/** The latency series of both scenarios for the last 5, 15 or 60 minutes, at 1 s. */
+/** The latency series of every scenario for the last 5, 15 or 60 minutes, at 1 s. */
 export const GetLatency = (minutes) => http('GET', `/api/latency?minutes=${encodeURIComponent(minutes)}`)
 
 /** Starts or stops the live events, and/or sets their rate. Resolves to the new state. */
