@@ -15,15 +15,16 @@ Browser ─HTTPS─► CloudFront ─VPC origin─► internal ALB :80 ──►
                        Debezium ─► Confluent Cloud Kafka ─► Tableflow (Iceberg)
 ```
 
-* The four containers share a network namespace, so they reach each other on
-  `127.0.0.1`. Only 8080 is reachable from the load balancer.
-* `pims-server` is one Go binary with the React build embedded. The same
-  binary, started as `pims-server duckdb-agent`, is the DuckDB container's
-  entry point.
+* The four containers share a network namespace and reach each other on
+  `127.0.0.1`. The load balancer reaches only port 8080.
+* `pims-server` is one Go binary with the React build embedded.
+* The same binary, started as `pims-server duckdb-agent`, is the DuckDB
+  container's entry point.
 * MySQL lives on the task's ephemeral storage. The demo's data is lost if the
-  task is replaced. Debezium state is keyed by the **task id** (the "MySQL
-  generation"), so a replaced task snapshots again under a
-  new connector name instead of resuming offsets that no longer exist.
+  task is replaced.
+* Debezium state is keyed by the **task id** (the "MySQL generation"). A
+  replaced task snapshots again under a new connector name. It does not resume
+  offsets that no longer exist.
 
 ## Setup, in order
 
@@ -33,21 +34,33 @@ Terraform (run by Launchpad):
    topics. Network, load balancer, secrets, cluster, task definition.
 2. ECS service. Terraform waits until the load balancer sees `/healthz`.
 
-Terraform does not enable Tableflow. A topic needs a schema first, and Debezium
-registers a schema only when it sends the topic's first record, which is the
-app's doing. The app enables Tableflow itself.
+Terraform does not enable Tableflow:
 
-`pims-server` at start-up runs the setup steps. There is no Docker and no
-Terraform step. It waits for MySQL,
-Connect and the DuckDB agent, installs the schema, registers the Debezium
-connector, starts the simulator and waits for the `<topic>-value` subjects in
-Schema Registry. It then enables Tableflow on each topic through the Confluent
-Cloud API (`POST /tableflow/v1/tableflow-topics`, as Iceberg tables in managed
-storage, signed in with the Tableflow API key that Terraform made). A topic that
-already has Tableflow is left alone, and a refusal is tried again for a while,
-because a schema registered a moment ago can still be unknown to Tableflow.
-Last it starts the Tableflow metrics monitor and lets the query window attach
-the Tableflow catalog.
+* A topic needs a schema first.
+* Debezium registers a schema only when it sends the topic's first record. That
+  is the app's doing.
+* The app therefore enables Tableflow itself.
+
+At start-up, `pims-server` runs the setup steps. There is no Docker and no
+Terraform step.
+
+1. Wait for MySQL, Connect and the DuckDB agent.
+2. Install the schema.
+3. Register the Debezium connector.
+4. Start the simulator.
+5. Wait for the `<topic>-value` subjects in Schema Registry.
+6. Enable Tableflow on each topic through the Confluent Cloud API
+   (`POST /tableflow/v1/tableflow-topics`). Topics become Iceberg tables in
+   managed storage. The call signs in with the Tableflow API key that Terraform
+   made.
+7. Start the Tableflow metrics monitor.
+8. Let the query window attach the Tableflow catalog.
+
+Step 6 details:
+
+* A topic that already has Tableflow is left alone.
+* A refusal is retried for a while. A schema registered a moment ago can still
+  be unknown to Tableflow.
 
 ## Shutdown
 
