@@ -197,7 +197,7 @@ func (q *Querier) run(ctx context.Context, scenario, sql string) {
 		o := Classify(err)
 		q.outcomes[o].Add(1)
 		if o == OutcomeClientError || o == OutcomeServerError || o == OutcomeOther {
-			m := fmt.Sprintf("%s, statement of %d bytes: %v", scenario, len(sql), err)
+			m := fmt.Sprintf("%s, statement %q: %v", scenario, sql, err)
 			q.sample.Store(&m)
 		}
 		q.Rec.Error(scenario, end)
