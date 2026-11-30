@@ -1094,3 +1094,31 @@ func TestClientClosedAtStopIsNotAProduceError(t *testing.T) {
 		t.Fatalf("ErrClientClosed counted as %d produce errors", hb.ProduceErrors)
 	}
 }
+
+func TestPickOnlyChoosesTheScenariosOfThePlan(t *testing.T) {
+	cat, _ := catalog.New(10)
+	s := catalog.NewSampler(cat, 0, 1)
+	seen := map[string]int{}
+	for i := 0; i < 500; i++ {
+		seen[pick(protocol.Plan{Run: true, Scenarios: []string{protocol.ScenarioByKey, protocol.ScenarioBySKU, "bogus"}}, s)]++
+	}
+	if len(seen) != 2 || seen[protocol.ScenarioByKey] == 0 || seen[protocol.ScenarioBySKU] == 0 {
+		t.Fatalf("%v", seen)
+	}
+	if got := pick(protocol.Plan{Run: true}, s); got == "" {
+		t.Fatal("an empty list must mean all scenarios")
+	}
+}
+
+func TestPickWithUnknownOrNoPlan(t *testing.T) {
+	cat, _ := catalog.New(10)
+	s := catalog.NewSampler(cat, 0, 1)
+	if got := pick(protocol.Plan{Run: true, Scenarios: []string{"bogus"}}, s); got != "" {
+		t.Fatalf("all-unknown plan picked %q", got)
+	}
+	// A stale plan is the zero plan: the pacer's rate is 0, and fire itself does nothing.
+	q := &Querier{}
+	q.init()
+	q.fire(context.Background(), protocol.Plan{}, s) // no Query/Rec: it must return before using them
+	q.fire(context.Background(), protocol.Plan{Run: true, Scenarios: []string{"bogus"}}, s)
+}

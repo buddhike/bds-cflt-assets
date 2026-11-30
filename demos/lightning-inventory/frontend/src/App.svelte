@@ -150,11 +150,19 @@
           </div>
           <div class="table-box">
             <table class="data">
-              <thead><tr><th>Scenario</th><th class="r">Per second</th><th class="r">Avg rows</th><th class="r">Errors</th></tr></thead>
+              <thead><tr><th>Scenario</th><th></th><th class="r">Per second</th><th class="r">Avg rows</th><th class="r">Errors</th></tr></thead>
               <tbody>
                 {#each Object.keys(scenarioNames) as sc}
                   <tr>
                     <td>{scenarioNames[sc]}</td>
+                    <td>
+                      <button
+                        class="sm"
+                        class:danger={state.queries.by_scenario[sc]?.running}
+                        disabled={busy || (!state.queries.by_scenario[sc]?.running && !active)}
+                        onclick={() => changeQueries({ scenarios: { [sc]: !state.queries.by_scenario[sc]?.running } })}
+                      >{state.queries.by_scenario[sc]?.running ? 'Stop' : 'Start'}</button>
+                    </td>
                     <td class="r">{n(state.queries.by_scenario[sc]?.ok_per_sec, 1)}</td>
                     <td class="r">{n(state.queries.by_scenario[sc]?.avg_rows, 1)}</td>
                     <td class="r">{n((state.queries.by_scenario[sc]?.errors_per_sec ?? 0) + (state.queries.by_scenario[sc]?.dropped_per_sec ?? 0), 1)}</td>
@@ -163,7 +171,7 @@
               </tbody>
             </table>
           </div>
-          <span class="hint">The rate is the total, half of the queries per scenario. A few percent ask for SKUs that do not exist.</span>
+          <span class="hint">The rate is the total, shared equally by the scenarios that run. Start and stop each scenario on its row, or all of them with the button above. A few percent ask for SKUs that do not exist.</span>
         </LoadPanel>
       </aside>
 

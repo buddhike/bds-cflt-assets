@@ -31,7 +31,7 @@ export const GetLatency = (minutes) => http('GET', `/api/latency?minutes=${encod
 /** Starts or stops the live events, and/or sets their rate. Resolves to the new state. */
 export const ChangeEvents = (change) => http('POST', '/api/events', change)
 
-/** Starts or stops the queries, and/or sets their rate. Resolves to the new state. */
+/** Starts or stops all the queries ({running}) or single scenarios ({scenarios: {by_sku: true}}), and/or sets their total rate. Resolves to the new state. */
 export const ChangeQueries = (change) => http('POST', '/api/queries', change)
 
 /** Loads the whole catalogue into the topic, once. */

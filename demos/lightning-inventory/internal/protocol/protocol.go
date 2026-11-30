@@ -133,6 +133,9 @@ type Plan struct {
 	Run bool `json:"run"`
 	// Rate is this worker's share, per second, of the rate the operator set.
 	Rate float64 `json:"rate"`
+	// Scenarios are the query scenarios to run, for a query worker. Rate is shared equally
+	// among them. Empty with Run set is a plan from a server that predates scenarios: all of them.
+	Scenarios []string `json:"scenarios,omitempty"`
 	// Workers is how many workers of this role control counts.
 	Workers int `json:"workers"`
 

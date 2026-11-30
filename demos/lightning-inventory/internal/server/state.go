@@ -24,6 +24,8 @@ type Bounds struct {
 
 // ScenarioRates are the last seconds' rates of one scenario.
 type ScenarioRates struct {
+	// Running is whether the scenario is switched on (not whether queries are being answered).
+	Running       bool    `json:"running"`
 	OKPerSec      float64 `json:"ok_per_sec"`
 	ErrorsPerSec  float64 `json:"errors_per_sec"`
 	DroppedPerSec float64 `json:"dropped_per_sec"`
@@ -127,7 +129,7 @@ func (s *Service) State() State {
 	}
 	for _, sc := range protocol.Scenarios {
 		r := qs[sc]
-		v := ScenarioRates{OKPerSec: per(r.OK), ErrorsPerSec: per(r.Errors), DroppedPerSec: per(r.Dropped)}
+		v := ScenarioRates{Running: s.queries.scenarios[sc], OKPerSec: per(r.OK), ErrorsPerSec: per(r.Errors), DroppedPerSec: per(r.Dropped)}
 		if r.OK > 0 {
 			v.AvgRows = float64(r.Rows) / float64(r.OK)
 		}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -147,25 +148,51 @@ func (q *Querier) Run(ctx context.Context) {
 	go q.outcomeLoop(ctx)
 
 	s := catalog.NewSampler(q.Catalog, q.MissRatio, q.Seed)
+	// The plan is read once per tick, so the decision to fire and the scenarios it fires
+	// from are the same plan: a stopped scenario cannot fire after a newer plan arrives.
+	var pl protocol.Plan
 	Pace(ctx, func() float64 {
-		pl := q.Ctl.Plan()
+		pl = q.Ctl.Plan()
 		if !pl.Run {
 			return 0
 		}
 		return min(pl.Rate, MaxQueriesPerSec)
-	}, func() { q.fire(ctx, s) })
+	}, func() { q.fire(ctx, pl, s) })
 	q.wg.Wait()
 	q.flush(context.Background())
 }
 
-// fire starts one query: by_sku, by_locations or by_key, with equal probability.
-func (q *Querier) fire(ctx context.Context, s *catalog.Sampler) {
+// pick chooses one of the scenarios the plan runs, with equal probability, or "" when it
+// names none that is known. An empty list (a server that predates scenarios) means all.
+func pick(pl protocol.Plan, s *catalog.Sampler) string {
+	on := protocol.Scenarios
+	if len(pl.Scenarios) > 0 {
+		on = nil
+		for _, sc := range protocol.Scenarios {
+			if slices.Contains(pl.Scenarios, sc) {
+				on = append(on, sc)
+			}
+		}
+	}
+	if len(on) == 0 {
+		return ""
+	}
+	return on[s.SetSize(len(on))-1]
+}
+
+// fire starts one query of one of the scenarios of pl, the plan the pacer decided on.
+func (q *Querier) fire(ctx context.Context, pl protocol.Plan, s *catalog.Sampler) {
+	if !pl.Run {
+		return
+	}
 	var scenario, sql string
-	switch s.SetSize(3) {
-	case 1:
+	switch pick(pl, s) {
+	case "":
+		return
+	case protocol.ScenarioBySKU:
 		sku, _ := s.QuerySKU()
 		scenario, sql = protocol.ScenarioBySKU, lightning.SKUQuery(q.Topic, sku)
-	case 2:
+	case protocol.ScenarioByLocations:
 		sku, _ := s.QuerySKU()
 		scenario = protocol.ScenarioByLocations
 		sql = lightning.LocationsQuery(q.Topic, sku, s.LocationSet(s.SetSize(MaxLocationsPerQuery)))

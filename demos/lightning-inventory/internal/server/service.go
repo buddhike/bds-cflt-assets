@@ -63,6 +63,13 @@ type load struct {
 	rate    int
 }
 
+// queryLoad is the queries: a rate in total and the scenarios that run. running of the
+// embedded load is true when at least one scenario runs.
+type queryLoad struct {
+	load
+	scenarios map[string]bool
+}
+
 type workerInfo struct {
 	role string
 	seen time.Time
@@ -85,7 +92,7 @@ type Service struct {
 
 	mu      sync.Mutex
 	events  load
-	queries load
+	queries queryLoad
 	workers map[string]*workerInfo
 	buckets map[int64]*bucket
 	seed    struct {
@@ -133,7 +140,7 @@ func New(o Options) *Service {
 	svc := &Service{
 		o:        o,
 		events:   load{rate: worker.DefaultEventsPerSec},
-		queries:  load{rate: worker.DefaultQueriesPerSec},
+		queries:  queryLoad{load: load{rate: worker.DefaultQueriesPerSec}, scenarios: map[string]bool{}},
 		workers:  map[string]*workerInfo{},
 		buckets:  map[int64]*bucket{},
 		latCache: map[time.Duration]latEntry{},
@@ -222,7 +229,13 @@ func (s *Service) Heartbeat(hb protocol.Heartbeat) (protocol.Plan, error) {
 		return plan, nil
 	default:
 		n := len(s.aliveLocked("query", now))
-		return protocol.Plan{Run: s.queries.running, Rate: float64(s.queries.rate) / float64(max(n, 1)), Workers: n}, nil
+		var on []string
+		for _, sc := range protocol.Scenarios {
+			if s.queries.scenarios[sc] {
+				on = append(on, sc)
+			}
+		}
+		return protocol.Plan{Run: len(on) > 0, Scenarios: on, Rate: float64(s.queries.rate) / float64(max(n, 1)), Workers: n}, nil
 	}
 }
 
@@ -286,20 +299,34 @@ func (s *Service) seedProducersLocked() int {
 }
 
 // LoadChange is what the browser may ask of a load: run or stop it, and its rate.
+//
+// For the queries, Running starts or stops every scenario ("start all", "stop all") and
+// Scenarios starts or stops single ones by name (applied after Running). The events have no
+// scenarios.
 type LoadChange struct {
-	Running *bool `json:"running"`
-	Rate    *int  `json:"rate"`
+	Running   *bool           `json:"running"`
+	Rate      *int            `json:"rate"`
+	Scenarios map[string]bool `json:"scenarios,omitempty"`
 }
 
-func (s *Service) change(l *load, c LoadChange, maxRate int, needTable bool) error {
-	if c.Rate != nil && (*c.Rate < 1 || *c.Rate > maxRate) {
+// checkRate refuses a rate outside 1..maxRate.
+func checkRate(rate *int, maxRate int) error {
+	if rate != nil && (*rate < 1 || *rate > maxRate) {
 		return fmt.Errorf("%w: the rate must be from 1 to %d per second", ErrInvalid, maxRate)
+	}
+	return nil
+}
+
+// change applies a change to the events (the only load that has no table requirement).
+func (s *Service) change(l *load, c LoadChange, maxRate int) error {
+	if len(c.Scenarios) > 0 {
+		return fmt.Errorf("%w: this load has no scenarios", ErrInvalid)
+	}
+	if err := checkRate(c.Rate, maxRate); err != nil {
+		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if c.Running != nil && *c.Running && needTable && s.table.phase != lightning.PhaseActive {
-		return fmt.Errorf("%w: the Lightning Table is not active yet", ErrConflict)
-	}
 	if c.Rate != nil {
 		l.rate = *c.Rate
 	}
@@ -311,12 +338,59 @@ func (s *Service) change(l *load, c LoadChange, maxRate int, needTable bool) err
 
 // ChangeEvents starts, stops or re-rates the live events (1..200 per second).
 func (s *Service) ChangeEvents(c LoadChange) error {
-	return s.change(&s.events, c, worker.MaxEventsPerSec, false)
+	return s.change(&s.events, c, worker.MaxEventsPerSec)
 }
 
-// ChangeQueries starts, stops or re-rates the queries (1..1000 per second, in total).
+// ChangeQueries starts, stops or re-rates the queries (1..1000 per second, in total, shared
+// equally by the scenarios that run). Each scenario starts and stops on its own.
 func (s *Service) ChangeQueries(c LoadChange) error {
-	return s.change(&s.queries, c, worker.MaxQueriesPerSec, true)
+	if err := checkRate(c.Rate, worker.MaxQueriesPerSec); err != nil {
+		return err
+	}
+	if len(c.Scenarios) > len(protocol.Scenarios) {
+		return fmt.Errorf("%w: too many scenarios", ErrInvalid)
+	}
+	names := make([]string, 0, len(c.Scenarios))
+	for sc := range c.Scenarios {
+		names = append(names, sc)
+	}
+	sort.Strings(names)
+	for _, sc := range names {
+		if !slices.Contains(protocol.Scenarios, sc) {
+			return fmt.Errorf("%w: unknown scenario %q", ErrInvalid, sc)
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := map[string]bool{}
+	for sc, on := range s.queries.scenarios {
+		next[sc] = on
+	}
+	if c.Running != nil {
+		for _, sc := range protocol.Scenarios {
+			next[sc] = *c.Running
+		}
+	}
+	for sc, on := range c.Scenarios {
+		next[sc] = on
+	}
+	anyOn := false
+	for _, on := range next {
+		anyOn = anyOn || on
+	}
+	// Only a start needs the table: stopping is always allowed.
+	starts := false
+	for sc, on := range next {
+		starts = starts || (on && !s.queries.scenarios[sc])
+	}
+	if starts && s.table.phase != lightning.PhaseActive {
+		return fmt.Errorf("%w: the Lightning Table is not active yet", ErrConflict)
+	}
+	if c.Rate != nil {
+		s.queries.rate = *c.Rate
+	}
+	s.queries.scenarios, s.queries.running = next, anyOn
+	return nil
 }
 
 // StartSeed begins the one-off load of the catalogue.

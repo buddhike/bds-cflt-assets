@@ -879,3 +879,94 @@ func (blockingUsage) Usage(ctx context.Context, _ time.Time) (confluentmetrics.U
 	<-ctx.Done()
 	return confluentmetrics.Usage{}, ctx.Err()
 }
+
+func TestQueryScenariosStartAndStopIndependently(t *testing.T) {
+	s, _, _, _ := newSvc(t)
+	on, off := true, false
+	if err := s.ChangeQueries(LoadChange{Scenarios: map[string]bool{"by_key": true}}); !errors.Is(err, ErrConflict) {
+		t.Fatal("a scenario started with no active table:", err)
+	}
+	s.setTable(lightning.PhaseActive, "", "")
+	if err := s.ChangeQueries(LoadChange{Scenarios: map[string]bool{"nope": true}}); !errors.Is(err, ErrInvalid) {
+		t.Fatal("unknown scenario accepted:", err)
+	}
+	if err := s.ChangeEvents(LoadChange{Scenarios: map[string]bool{"by_key": true}}); !errors.Is(err, ErrInvalid) {
+		t.Fatal("events accepted scenarios:", err)
+	}
+	if err := s.ChangeQueries(LoadChange{Scenarios: map[string]bool{"by_key": true}}); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := s.Heartbeat(hb("q1", "query"))
+	if !p.Run || len(p.Scenarios) != 1 || p.Scenarios[0] != "by_key" {
+		t.Fatalf("%+v", p)
+	}
+	st := s.State()
+	if !st.Queries.Running || !st.Queries.ByScenario["by_key"].Running || st.Queries.ByScenario["by_sku"].Running {
+		t.Fatalf("%+v", st.Queries)
+	}
+	// start all, then stop one
+	if err := s.ChangeQueries(LoadChange{Running: &on}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ChangeQueries(LoadChange{Scenarios: map[string]bool{"by_sku": false}}); err != nil {
+		t.Fatal(err)
+	}
+	p, _ = s.Heartbeat(hb("q1", "query"))
+	if len(p.Scenarios) != 2 || p.Scenarios[0] != "by_locations" || p.Scenarios[1] != "by_key" {
+		t.Fatalf("%+v", p)
+	}
+	// stopping the last ones stops the load; stopping needs no active table
+	s.setTable(lightning.PhaseProvisioning, "", "")
+	if err := s.ChangeQueries(LoadChange{Running: &off}); err != nil {
+		t.Fatal(err)
+	}
+	p, _ = s.Heartbeat(hb("q1", "query"))
+	if p.Run || len(p.Scenarios) != 0 || s.State().Queries.Running {
+		t.Fatalf("%+v", p)
+	}
+}
+
+func TestRejectedQueryChangeLeavesStateUnchanged(t *testing.T) {
+	s, _, _, _ := newSvc(t)
+	s.setTable(lightning.PhaseActive, "", "")
+	on := true
+	err := s.ChangeQueries(LoadChange{Running: &on, Scenarios: map[string]bool{"zzz": true, "aaa": true}})
+	if !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), `"aaa"`) {
+		t.Fatal("want the first unknown name in sorted order:", err)
+	}
+	r := 99
+	if err := s.ChangeQueries(LoadChange{Running: &on, Rate: &r, Scenarios: map[string]bool{"a": true, "b": true, "c": true, "d": true}}); !errors.Is(err, ErrInvalid) {
+		t.Fatal("too many scenarios accepted:", err)
+	}
+	if st := s.State(); st.Queries.Running || st.Queries.Rate != 50 || st.Queries.ByScenario["by_sku"].Running {
+		t.Fatalf("a rejected request changed the state: %+v", st.Queries)
+	}
+}
+
+func TestStoppingTheLastScenarioStopsTheLoad(t *testing.T) {
+	s, _, _, _ := newSvc(t)
+	s.setTable(lightning.PhaseActive, "", "")
+	if err := s.ChangeQueries(LoadChange{Scenarios: map[string]bool{"by_sku": true, "by_key": true}}); err != nil {
+		t.Fatal(err)
+	}
+	_ = s.ChangeQueries(LoadChange{Scenarios: map[string]bool{"by_sku": false}})
+	if !s.State().Queries.Running {
+		t.Fatal("one scenario still runs")
+	}
+	_ = s.ChangeQueries(LoadChange{Scenarios: map[string]bool{"by_key": false}})
+	if s.State().Queries.Running {
+		t.Fatal("no scenario runs but the load is running")
+	}
+}
+
+func TestQueriesBodyWithNonBoolScenarioIsRefused(t *testing.T) {
+	s, _, _, _ := newSvc(t)
+	h := newHandler(t, s)
+	hdr := cookieHdr()
+	hdr["X-LIGHTNING"] = "1"
+	for _, body := range []string{`{"scenarios":{"by_sku":"yes"}}`, `{"scenarios":["by_sku"]}`, `{"scenarios":{"by_sku":1}}`} {
+		if rec := do(h, "POST", "/api/queries", hdr, body); rec.Code != 400 {
+			t.Errorf("%s: %d", body, rec.Code)
+		}
+	}
+}
