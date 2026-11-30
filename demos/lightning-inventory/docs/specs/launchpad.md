@@ -120,11 +120,22 @@ SELECT sku, location_id, quantity FROM `inventory_positions` WHERE sku = 'SKU-00
 
 ## Teardown (no hook)
 
-Launchpad runs `terraform destroy`: the workers, the table, a 60 s pause, the topic and the rest, in the order above ("Decision on who enables the table"). There is no `launchpad_shutdown` output, so Launchpad does not call the app. The control task handles SIGTERM (ECS's stop) by ending its status polling and giving in-flight requests 10 s to finish; nothing needs undoing.
+* Launchpad runs `terraform destroy`: the workers, the table, a 60 s pause, the topic and the rest, in the order above ("Decision on who enables the table").
+* There is no `launchpad_shutdown` output, so Launchpad does not call the app.
+* The control task handles SIGTERM (ECS's stop) by ending its status polling and giving in-flight requests 10 s to finish.
+* Nothing needs undoing.
 
 ## Environment contract
 
-`contract_test.go` checks `tf/ecs.tf` against `internal/config` for each role. Secrets come from Secrets Manager (one secret `<name>/config`), each role gets only its own. The provisioner's keys, which Terraform uses to create the topic and the schema, are not in it. What shrank with the hook gone: control lost the Global key; the access token is held by control only and is used only by the access gate (it no longer authenticates a teardown call); the worker token is unchanged (workers still poll control).
+* `contract_test.go` checks `tf/ecs.tf` against `internal/config` for each role.
+* Secrets come from Secrets Manager (one secret `<name>/config`). Each role gets only its own.
+* The provisioner's keys, which Terraform uses to create the topic and the schema, are not in it.
+* What shrank with the hook gone:
+  * Control lost the Global key.
+  * The access token is held by control only and is used only by the access gate. It no longer authenticates a teardown call.
+  * The worker token is unchanged (workers still poll control).
+
+Variables per role (x = set, opt = optional):
 
 | Variable | control | producer | query | Notes |
 |---|:-:|:-:|:-:|---|
@@ -147,7 +158,17 @@ Launchpad runs `terraform destroy`: the workers, the table, a 60 s pause, the to
 | `LIGHTNING_STATUS_API_KEY`, `LIGHTNING_STATUS_API_SECRET` (secret) | x | | | The table's status. Global key of the status service account (`CloudClusterAdmin` on the cluster): the app only GETs |
 | `LIGHTNING_CLOUD_API_KEY`, `LIGHTNING_CLOUD_API_SECRET` (secret) | x | | | Metrics API. Cloud key of the control service account (`MetricsViewer`): read-only |
 
-Bounds that are code, not configuration (the cluster is billed): events 1..200 per second (default 10), queries 1..1000 per second (default 50), seed rate 25,000 per second, locations per query 20, 512 queries in flight per task. The browser sets only the two rates, and whether each load runs.
+Bounds that are code, not configuration (the cluster is billed):
+
+| Bound | Value |
+|---|---|
+| Events | 1..200 per second (default 10) |
+| Queries | 1..1000 per second (default 50) |
+| Seed rate | 25,000 per second |
+| Locations per query | 20 |
+| Queries in flight | 512 per task |
+
+The browser sets only the two rates, and whether each load runs.
 
 ## Access
 
