@@ -195,7 +195,7 @@ func TestTopicNamesAgree(t *testing.T) {
 
 // The browser-facing bounds are the brief's, and Terraform's partition count too.
 func TestBounds(t *testing.T) {
-	if worker.MaxEventsPerSec != 200 || worker.DefaultEventsPerSec != 10 || worker.MaxQueriesPerSec != 1000 || worker.DefaultQueriesPerSec != 50 {
+	if worker.MaxEventsPerSec != 200 || worker.DefaultEventsPerSec != 10 || worker.MaxQueriesPerSec != 1000 || worker.DefaultQueriesPerSec != 1 {
 		t.Error("rate bounds changed: update the design doc, CLAUDE.md and the brief's numbers together")
 	}
 	if worker.MaxLocationsPerQuery != 50 {

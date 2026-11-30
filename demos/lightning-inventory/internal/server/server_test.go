@@ -137,7 +137,7 @@ func TestRatesAreBoundedByTheServer(t *testing.T) {
 func TestDefaultsAndNothingAutostarts(t *testing.T) {
 	s, _, _, _ := newSvc(t)
 	st := s.State()
-	if st.Events.Running || st.Queries.Running || st.Events.Rate != 10 || st.Queries.Rate != 50 {
+	if st.Events.Running || st.Queries.Running || st.Events.Rate != 10 || st.Queries.Rate != 1 {
 		t.Fatalf("%+v", st)
 	}
 	p, err := s.Heartbeat(hb("p1", "producer"))
@@ -938,7 +938,7 @@ func TestRejectedQueryChangeLeavesStateUnchanged(t *testing.T) {
 	if err := s.ChangeQueries(LoadChange{Running: &on, Rate: &r, Scenarios: map[string]bool{"a": true, "b": true, "c": true, "d": true}}); !errors.Is(err, ErrInvalid) {
 		t.Fatal("too many scenarios accepted:", err)
 	}
-	if st := s.State(); st.Queries.Running || st.Queries.Rate != 50 || st.Queries.ByScenario["by_sku"].Running {
+	if st := s.State(); st.Queries.Running || st.Queries.Rate != 1 || st.Queries.ByScenario["by_sku"].Running {
 		t.Fatalf("a rejected request changed the state: %+v", st.Queries)
 	}
 }

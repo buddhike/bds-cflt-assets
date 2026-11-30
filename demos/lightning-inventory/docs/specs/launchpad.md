@@ -305,7 +305,7 @@ Bounds that are code, not configuration (the cluster is billed):
 | Bound | Value |
 |---|---|
 | Events | 1..200 per second (default 10) |
-| Queries | 1..1000 per second (default 50) |
+| Queries | 1..1000 per second (default 1) |
 | Seed rate | 25,000 per second |
 | Locations per query | 1..50 (`IN` lists of at most 19) |
 | Queries in flight | 512 per task |

@@ -23,7 +23,7 @@ const (
 	MaxEventsPerSec      = 200
 	DefaultEventsPerSec  = 10
 	MaxQueriesPerSec     = 1000
-	DefaultQueriesPerSec = 50
+	DefaultQueriesPerSec = 1
 	// SeedRecordsPerSec is the fixed rate, across all producer tasks, at which the one-off
 	// load of the catalogue runs.
 	SeedRecordsPerSec = 25_000
