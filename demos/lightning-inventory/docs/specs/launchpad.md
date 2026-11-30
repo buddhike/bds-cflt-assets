@@ -187,21 +187,47 @@ No task holds an administrator role except the status account's `CloudClusterAdm
 
 ## Launchpad contract
 
-Needs `aws_region`, `launchpad_tags`, both Confluent variables and `launchpad_url`. There is no `launchpad_shutdown`: Terraform owns everything. Image `ghcr.io/<owner>/lightning-inventory`, tagged with `launchpad_ref`, built by `.github/workflows/lightning-inventory-image.yml`; the same image runs all three roles. Tags in `demo.json`: `Apache Kafka`, `Lightning Tables` (in the skill's tag vocabulary). `libs/design/sync.sh` lists this demo. No request to `launchpad-dev` is open.
+* Needs `aws_region`, `launchpad_tags`, both Confluent variables and `launchpad_url`.
+* There is no `launchpad_shutdown`: Terraform owns everything.
+* Image: `ghcr.io/<owner>/lightning-inventory`, tagged with `launchpad_ref`. The same image runs all three roles.
+* Build: `.github/workflows/lightning-inventory-image.yml`.
+* Tags in `demo.json`: `Apache Kafka`, `Lightning Tables` (both in the skill's tag vocabulary).
+* `libs/design/sync.sh` lists this demo.
+* No request to `launchpad-dev` is open.
 
 ## Known limits
 
-* State is in memory: replacing the control task resets the rates, stops the loads and forgets that the catalogue was loaded (the table keeps the data).
-* The control task reads the table's status with a key whose role for that call is not documented (item 6 above). If the read is refused, the UI shows the error and the loads stay blocked. The read backs off from 10 s, doubling, to 60 s for a 401, 403 or other 4xx (right after an apply a new key or role may not have taken effect yet), to 5 minutes for other errors and straight to 5 minutes for a 429. The usage numbers back off the same way (1 min, to 10 min; 5 min after a 429).
-* A CloudWatch outage keeps the last 120 seconds per scenario for a retry and drops older ones; a publish that timed out after reaching CloudWatch is counted twice when retried.
-* One CloudWatch read serves every open page for 5 s (`/api/latency`); a range with more than 20 result pages is cut at the oldest data and flagged (`truncated`).
-* **Catalogue load epochs.** Each click of **Load catalogue** starts a load with a new epoch (control's counter, in the plan and in every producer report). Control's counter starts at its start time in seconds, so a restarted control never announces an epoch an earlier one used, and a producer follows any different non-zero epoch (0 means no load). A producer that sees a new epoch forgets the shards it finished and its error count, so a second load really produces the records again and nothing of the old load is reported under the new epoch; control ignores a report that belongs to another epoch. **Records** in the UI is the sum of the records of the shards control has accepted as done from their owner, each counted once when it first becomes done: a retried shard, a resent report (lost answer) or a shard handed to another task cannot count twice, and the progress moves a shard at a time. A shard's records are queued with a context that stays alive until the flush returns: a cancelled context fails the records still buffered in the Kafka client, so it is cancelled only to abandon a shard. A producer stops producing for a shard the moment control's plan no longer lists it (not at the next 1 s lease check), and keeps checking the lease during the flush (up to 30 s); a flush that fails counts in the UI's error count.
-* The live events still buffered when a producer task is told to stop are flushed for up to 5 s, not dropped.
+* State is in memory. Replacing the control task resets the rates, stops the loads and forgets that the catalogue was loaded. The table keeps the data.
+* The control task reads the table's status with a key whose role for that call is not documented (item 6 above).
+  * If the read is refused, the UI shows the error and the loads stay blocked.
+  * Backoff for the status read, in this order:
+
+    | Outcome | Backoff |
+    |---|---|
+    | 401, 403 or other 4xx | From 10 s, doubling, to 60 s. Right after an apply a new key or role may not have taken effect yet. |
+    | Other errors | To 5 minutes. |
+    | 429 | Straight to 5 minutes. |
+
+  * The usage numbers back off the same way (1 min, to 10 min; 5 min after a 429).
+* A CloudWatch outage keeps the last 120 seconds per scenario for a retry and drops older ones. A publish that timed out after reaching CloudWatch is counted twice when retried.
+* One CloudWatch read serves every open page for 5 s (`/api/latency`). A range with more than 20 result pages is cut at the oldest data and flagged (`truncated`).
 * A failed CloudWatch read for the charts is remembered for 3 s, so a throttled CloudWatch is not asked again by every open page.
+* The live events still buffered when a producer task is told to stop are flushed for up to 5 s, not dropped.
 * A 202 (asynchronous) query result is counted as an error and not followed.
-* CloudWatch percentiles are exact over the rounded 5 % latency buckets, and a sample appears in CloudWatch a few seconds late.
+* CloudWatch percentiles are exact over the rounded 5 % latency buckets. A sample appears in CloudWatch a few seconds late.
 * Scaling is CPU-driven and has a floor of one task per worker service.
 * Not verified against a live Confluent Cloud: everything in "Not documented", the Global key on a Standard cluster, and the real table behaviour. They are the first things to check on a first launch (below).
+* **Catalogue load epochs.** Each click of **Load catalogue** starts a load with a new epoch (control's counter, in the plan and in every producer report).
+  * Control's counter starts at its start time in seconds, so a restarted control never announces an epoch an earlier one used.
+  * A producer follows any different non-zero epoch (0 means no load).
+  * A producer that sees a new epoch forgets the shards it finished and its error count. A second load really produces the records again, and nothing of the old load is reported under the new epoch.
+  * Control ignores a report that belongs to another epoch.
+  * **Records** in the UI is the sum of the records of the shards control has accepted as done from their owner. Each shard is counted once, when it first becomes done.
+  * A retried shard, a resent report (lost answer) or a shard handed to another task cannot count twice. The progress moves a shard at a time.
+  * A shard's records are queued with a context that stays alive until the flush returns. A cancelled context fails the records still buffered in the Kafka client, so it is cancelled only to abandon a shard.
+  * A producer stops producing for a shard the moment control's plan no longer lists it (not at the next 1 s lease check).
+  * A producer keeps checking the lease during the flush (up to 30 s).
+  * A flush that fails counts in the UI's error count.
 
 ## Effect of an update on a running demo
 
