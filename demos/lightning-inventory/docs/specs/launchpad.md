@@ -50,14 +50,33 @@ Sources are Confluent's documentation pages under `https://docs.confluent.io/clo
 
 ## Decision on who enables the table
 
-**Terraform enables it** (`confluent_rtce_topic`; decided by the owner on 2026-11-27, superseding the earlier decision that the app enables it and a `launchpad_shutdown` hook disables it). Consequences:
+**Terraform enables it** (`confluent_rtce_topic`). The owner decided this on 2026-11-27. It supersedes the earlier decision that the app enables the table and a `launchpad_shutdown` hook disables it. Consequences:
 
-* `terraform destroy` removes the table in order, and `terraform plan` shows it. Per the demo-builder skill (section 5), a demo whose Terraform owns everything has **no hook**: no `launchpad_shutdown` output, no `POST /shutdown`.
-* The app never writes to Confluent's control plane. The control task only **reads** the table's status (`GET`), to show the phase and to gate the loads on ACTIVE (Terraform may return before ACTIVE: not documented).
-* The table is created with the provider's own credentials (the launching user's Cloud API key). The app has no call that enables, disables or edits a table, and holds no administrator role but the status account's `CloudClusterAdmin`. That role is one of those that may manage a table, so the status key could do it: only the code refrains, and `contract_test.go` keeps the client GET-only (see "Confluent permissions").
-* `contract_test.go` requires `confluent_rtce_topic` in `tf/` and fails on a `launchpad_shutdown` output, a `/shutdown` route, or an Enable or Disable in `internal/lightning`.
-* **Order.** Create: schema, topic, table, then the worker services (they wait for it; Terraform may or may not wait for ACTIVE). Destroy, the exact reverse: worker services stop (no load while the table goes), the table, a 60 s pause (`time_sleep.topic_settle`, because a topic that still backs a table may refuse to be deleted and nothing documents whether the table's delete has finished when the provider returns), then the topic, the schema, the service accounts' keys and roles. The control service has no dependency on the table: it stays up and shows DELETING.
-* **Nothing the app creates blocks `terraform destroy`.** The app's only side effects are records in the topic (deleted with it), CloudWatch metric data (a namespace, not a resource, so nothing to delete), log lines (in a log group Terraform owns) and in-memory state. It creates no Confluent, AWS or other resource. Teardown therefore needs no human and no call to the app, and it works when the app is already gone.
+* `terraform destroy` removes the table in order, and `terraform plan` shows it.
+* Per the demo-builder skill (section 5), a demo whose Terraform owns everything has **no hook**: no `launchpad_shutdown` output, no `POST /shutdown`.
+* The app never writes to Confluent's control plane.
+  * The control task only **reads** the table's status (`GET`).
+  * It shows the phase and gates the loads on ACTIVE, because Terraform may return before ACTIVE (not documented).
+* The table is created with the provider's own credentials (the launching user's Cloud API key).
+  * The app has no call that enables, disables or edits a table.
+  * It holds no administrator role but the status account's `CloudClusterAdmin`.
+  * That role is one of those that may manage a table, so the status key could do it. Only the code refrains.
+  * `contract_test.go` keeps the client GET-only (see "Confluent permissions").
+* `contract_test.go` requires `confluent_rtce_topic` in `tf/`. It fails on a `launchpad_shutdown` output, a `/shutdown` route, or an Enable or Disable in `internal/lightning`.
+* **Order.**
+  * Create: schema, topic, table, then the worker services. They wait for the table (Terraform may or may not wait for ACTIVE).
+  * Destroy, the exact reverse:
+    1. Worker services stop (no load while the table goes).
+    2. The table.
+    3. A 60 s pause (`time_sleep.topic_settle`). A topic that still backs a table may refuse to be deleted, and nothing documents whether the table's delete has finished when the provider returns.
+    4. The topic.
+    5. The schema.
+    6. The service accounts' keys and roles.
+  * The control service has no dependency on the table. It stays up and shows DELETING.
+* **Nothing the app creates blocks `terraform destroy`.**
+  * The app's only side effects are records in the topic (deleted with it), CloudWatch metric data (a namespace, not a resource, so nothing to delete), log lines (in a log group Terraform owns) and in-memory state.
+  * It creates no Confluent, AWS or other resource.
+  * Teardown therefore needs no human and no call to the app. It works when the app is already gone.
 
 ## What runs where
 
