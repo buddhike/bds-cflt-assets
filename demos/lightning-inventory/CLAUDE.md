@@ -30,7 +30,7 @@ One image, one binary, `LIGHTNING_ROLE` = `control` | `producer` | `query`; thre
 - `internal/catalog`: the population as a pure function (1M SKUs x 2000 locations, each SKU at 1..2n-1 locations). **Do not change it on a running demo**: the keys already loaded would no longer match (`catalog_test.go` pins values).
 - `internal/lightning`: query endpoint client and the rtce-topics client, which only GETs the list of tables for the status (its key holds `CloudClusterAdmin`, so the client must stay GET-only), the one place the query SQL is written (`queries.go`).
 - `internal/cw`: latency histogram (5 % log buckets, <= 150 values), `Recorder`, `Publisher` (PutMetricData, `StorageResolution=1`, Values/Counts; 5 s per call, whole seconds per call, returns what it could not send), `Reader` (GetMetricData p50/p95/p99/SampleCount at Period 1).
-- `internal/confluentmetrics`: the Metrics API (`io.confluent.rtce/...`), shown apart from the latency charts.
+- `internal/confluentmetrics`: the Metrics API (`io.confluent.rtce/...`), shown apart from the latency charts, in the Metrics drawer opened from the left rail.
 - `internal/protocol`: heartbeat/plan types. `internal/contract`: the cross-language tests.
 - `frontend/`: Svelte 5. `src/api.js` is the only module that calls the backend. `src/graphite.css` is a copy of `libs/design/graphite.css`: never edit it.
 - `tf/`: Confluent (`confluent.tf`), AWS (`network.tf`, `cloudfront.tf`, `secrets.tf`, `ecs.tf`), `inventory-value.avsc`.

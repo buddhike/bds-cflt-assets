@@ -5,7 +5,8 @@
   import Notice from './Notice.svelte'
   import LoadPanel from './LoadPanel.svelte'
   import Chart from './Chart.svelte'
-  import UsageChart from './UsageChart.svelte'
+  import MetricsPanel from './MetricsPanel.svelte'
+  import { n } from './format.js'
 
   let state = $state(null)
   let latency = $state(null)
@@ -14,6 +15,7 @@
   let error = $state('')
   let busy = $state(false)
   let minutes = $state(5)
+  let metricsOpen = $state(false)
 
   // Usage history, kept here: one point per new Confluent data point, at most an hour.
   let usageHistory = $state({ ccu: [], scanned: [], storage: [] })
@@ -93,17 +95,6 @@
   const active = $derived(phase === 'ACTIVE')
   const cat = $derived(state?.catalogue)
   const queriesBlock = $derived(active ? '' : 'Needs the Lightning Table to be active.')
-  const n = (v, d = 0) => (v ?? 0).toLocaleString(undefined, { maximumFractionDigits: d, minimumFractionDigits: d })
-  const bytes = (v) => {
-    const u = ['B', 'KB', 'MB', 'GB', 'TB']
-    let i = 0
-    while (v >= 1024 && i < u.length - 1) {
-      v /= 1024
-      i++
-    }
-    return `${n(v, i ? 1 : 0)} ${u[i]}`
-  }
-  const when = (s) => (s ? new Date(s * 1000).toLocaleTimeString() : 'no data yet')
   const scenarioNames = { by_sku: 'By SKU', by_locations: 'By locations', by_key: 'By key' }
 </script>
 
@@ -122,7 +113,16 @@
     </main>
   {:else}
     <div class="workbench">
-      <aside class="controls">
+      <nav class="rail" aria-label="Panels">
+        <button aria-expanded={metricsOpen} aria-controls="metrics-drawer" class:active={metricsOpen} onclick={() => (metricsOpen = !metricsOpen)}>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20V4" /><path d="M4 20h16" /><path d="M8 15l4-5 3 3 5-7" /></svg>
+          <span>Metrics</span>
+        </button>
+      </nav>
+      <aside id="metrics-drawer" class="drawer" aria-label="Metrics" hidden={!metricsOpen}>
+        <MetricsPanel usage={state.usage} history={usageHistory} />
+      </aside>
+      <aside class="controls" aria-label="Controls">
         {#if error}<Notice tone="danger" alert>{error}</Notice>{/if}
         {#if state.table.error}<Notice tone="warn" title="Lightning Table.">{state.table.error}</Notice>{/if}
         {#if phase === 'FAILED'}<Notice tone="danger" title="The Lightning Table failed.">{state.table.message || 'No reason was given.'}</Notice>{/if}
@@ -221,23 +221,6 @@
         <Chart title="By SKU: all locations of one SKU" series={latency?.by_sku} windowMinutes={minutes} now={latencyNow} />
         <Chart title="By locations: one SKU at 1 to 50 locations" series={latency?.by_locations} windowMinutes={minutes} now={latencyNow} />
         <Chart title="By key: one SKU at one location (primary key look-up)" series={latency?.by_key} windowMinutes={minutes} now={latencyNow} />
-
-        <section class="panel">
-          <div class="panel-head">
-            <h3>Reported by Confluent</h3>
-            <span class="tag">Metrics API, last hour</span>
-          </div>
-          {#if state.usage.error}<Notice tone="warn">Not available: {state.usage.error}</Notice>{/if}
-          <div class="kpis">
-            <div class="kpi"><span class="kpi-label">Compute</span><span class="kpi-value">{n(state.usage.ccu_minutes, 1)}</span><span class="kpi-sub">CCU minutes</span></div>
-            <div class="kpi"><span class="kpi-label">Scanned by queries</span><span class="kpi-value">{bytes(state.usage.scanned_bytes)}</span><span class="kpi-sub">bytes scanned</span></div>
-            <div class="kpi"><span class="kpi-label">Table size</span><span class="kpi-value">{bytes(state.usage.storage_bytes)}</span><span class="kpi-sub">storage</span></div>
-          </div>
-          <UsageChart title="Compute over time" unit="CCU minutes, last hour" points={usageHistory.ccu} format={(v) => n(v, v < 10 ? 2 : 1)} />
-          <UsageChart title="Scanned bytes over time" unit="scanned, last hour" points={usageHistory.scanned} format={bytes} token="--s2" />
-          <UsageChart title="Storage over time" unit="table size" points={usageHistory.storage} format={bytes} token="--s3" />
-          <span class="hint">Usage, not latency. Each chart starts when this page opens. Latest data point: {when(state.usage.as_of)}. Confluent publishes these minutes late.</span>
-        </section>
       </main>
     </div>
     <footer class="statusbar">
@@ -252,6 +235,8 @@
   .shell { display: flex; flex-direction: column; height: 100%; }
   .shell > .topbar { flex: none; position: static; }
   .workbench { flex: 1; min-height: 0; display: flex; }
+  .drawer[hidden] { display: none; }
+  .drawer { width: 26rem; max-width: 45vw; flex: none; overflow-y: auto; padding: .8rem; display: grid; gap: .6rem; align-content: start; background: var(--surface); border-right: 1px solid var(--border); }
   .controls { width: 26rem; flex: none; overflow-y: auto; padding: .8rem; display: grid; gap: .8rem; align-content: start; border-right: 1px solid var(--border); }
   .charts { flex: 1; min-width: 0; overflow-y: auto; padding: .6rem .8rem; display: grid; gap: .5rem; align-content: start; }
   .charts > p { margin: 0; }
@@ -259,10 +244,12 @@
   .sample pre { margin: .1rem 0 0; padding: .35rem .5rem; overflow-x: auto; white-space: pre; background: var(--code-bg); color: var(--code-text); border-radius: var(--r-sm); font-size: 11.5px; }
   .bar { height: .5rem; border-radius: var(--r-pill); background: var(--surface-2); overflow: hidden; }
   .fill { height: 100%; background: var(--accent); transition: width .5s; }
-  .kpi-label { font-size: var(--fs-small); color: var(--text-2); }
   .shell > .statusbar { flex: none; }
   @media (max-width: 60rem) {
     .workbench { flex-direction: column; overflow-y: auto; }
+    .rail { flex-direction: row; width: auto; border-right: 0; }
+    .drawer[hidden] { display: none; }
+  .drawer { width: auto; max-width: none; overflow: visible; }
     .controls { width: auto; border-right: 0; overflow: visible; }
     .charts { overflow: visible; }
   }
