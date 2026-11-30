@@ -241,78 +241,121 @@ A retry runs the commit `ref` of the **cached** catalog entry, not the tip of
 ### Update
 
 A demo is updated when anything in its directory has changed in the repository
-after it was launched. The repository is shared by every demo, so its commit
-`ref` changes with every push and says nothing about one demo. Each catalog entry
-therefore also has a `version`, Git's id of the demo's directory at that `ref`
-(from the tree listing the refresh already reads), which changes when, and only
-when, something at or below the directory does. The `STATE` item keeps the
-`ref` and `version` that were applied. When the `version` of the catalog entry
-differs from the state's, the page says an update is available. A state or
-catalog entry without a `version`, from before versions were kept, is compared by
-`ref` instead. A demo that is deployed stays on the version it was launched or
-last updated at until somebody asks for an update.
+after it was launched.
+
+The repository is shared by every demo. Its commit `ref` changes with every push
+and says nothing about one demo. Each catalog entry therefore also has a
+`version`:
+
+* `version` is Git's id of the demo's directory at that `ref`. It comes from the
+  tree listing the refresh already reads.
+* It changes when, and only when, something at or below the directory does.
+* The `STATE` item keeps the `ref` and `version` that were applied.
+* When the catalog entry's `version` differs from the state's, the page says an
+  update is available.
+* A state or catalog entry without a `version`, from before versions were kept,
+  is compared by `ref` instead.
+* A deployed demo stays on the version it was launched or last updated at until
+  somebody asks for an update.
+
+Steps of an update:
 
 1. `POST /api/demos/{id}/update` needs the person who launched the demo, or the
-   admin, as teardown does (otherwise `403`). It answers `404` when the demo is not
-   deployed, and `409 not_updatable` unless it is `running` or `update_failed`.
-2. It first re-reads the repository, as `POST /api/demos/refresh` does, so a
-   commit pushed a moment ago is found without waiting for `CacheSeconds`. If
-   the repository cannot be read the answer is GitHub's own failure (`502`, with its
-   message) and the demo is untouched. The launch call does not do this, and still uses the
-   cached catalog.
-3. It refuses a demo that is no longer in the repository (`409 demo_removed`:
-   tear it down) and one that no longer follows the interface (`invalid_demo`). It
-   refuses a `running` demo whose `version` is already the new one (`409
-   up_to_date`), so a click that has nothing to apply does not start a run. An
-   `update_failed` demo can always be retried, even at the same `ref`.
+   admin, as teardown does (otherwise `403`). It answers `404` when the demo is
+   not deployed. It answers `409 not_updatable` unless the demo is `running` or
+   `update_failed`.
+2. It first re-reads the repository, as `POST /api/demos/refresh` does. A commit
+   pushed a moment ago is found without waiting for `CacheSeconds`.
+   * If the repository cannot be read, the answer is GitHub's own failure (`502`,
+     with its message) and the demo is untouched.
+   * The launch call does not re-read the repository. It still uses the cached
+     catalog.
+3. It refuses these cases:
+   * A demo that is no longer in the repository: `409 demo_removed`. Tear it
+     down.
+   * A demo that no longer follows the interface: `invalid_demo`.
+   * A `running` demo whose `version` is already the new one: `409 up_to_date`.
+     A click that has nothing to apply does not start a run.
+
+   An `update_failed` demo can always be retried, even at the same `ref`.
 4. A demo that needs Confluent Cloud, at the old commit or the new one, is
-   applied with the key of the person who launched it, and with no one else's:
-   an update creates and changes things, and another person's key would be
-   pointed at resources in an account that is not theirs. If the launcher has no
-   saved key the answer is `409 credentials_required`, and the launcher saves
-   one and tries again. (A teardown, which only deletes, also accepts the key of
-   whoever asks, so that a demo can always be removed.) A `credsOwner` already
-   recorded is not enough: the key may have been deleted since. An admin who
-   updates another person's demo therefore spends that person's saved key, as
-   a teardown does.
-5. It sets `status=updating` with a fresh `runId`, and copies `ref`, `version`
-   and `path` from the new catalog entry. `needsConfluent` becomes true if the old
-   code or the new code needs a key, and stays true after that. `launchedBy` and `url` are left as
-   they are, and `error` and the log are cleared. The write succeeds only from
-   `running` or `update_failed`, otherwise the answer is `409 not_updatable`.
-6. The runner applies the new commit (see [Runner](#runner)). The outcome is
-   `running` with the `launchpad_url` the demo now prints (the old address stays
-   if it prints none), or `update_failed` with an error. A failed update keeps
-   the old `url`, since the demo is probably still there. The shutdown hook is
-   **not** called: it is for destroying.
+   applied with the key of the person who launched it, and with no one else's.
+   * An update creates and changes things. Another person's key would be pointed
+     at resources in an account that is not theirs.
+   * If the launcher has no saved key, the answer is `409 credentials_required`.
+     The launcher saves one and tries again.
+   * A teardown only deletes. It also accepts the key of whoever asks, so that a
+     demo can always be removed.
+   * A `credsOwner` already recorded is not enough, because the key may have been
+     deleted since.
+   * An admin who updates another person's demo therefore spends that person's
+     saved key, as a teardown does.
+5. It sets `status=updating` with a fresh `runId`. It copies `ref`, `version` and
+   `path` from the new catalog entry.
+   * `needsConfluent` becomes true if the old code or the new code needs a key,
+     and stays true after that.
+   * `launchedBy` and `url` are left as they are.
+   * `error` and the log are cleared.
+   * The write succeeds only from `running` or `update_failed`. Otherwise the
+     answer is `409 not_updatable`.
+6. The runner applies the new commit (see [Runner](#runner)). The outcome is one
+   of:
+   * `running`, with the `launchpad_url` the demo now prints. The old address
+     stays if the demo prints none.
+   * `update_failed`, with an error. A failed update keeps the old `url`, since
+     the demo is probably still there.
 
-The request also stores the code the demo was at (`prevRef`, `prevVersion`,
-`prevPath`, `prevNeedsConfluent`). An update that fails **before** Terraform
-applies anything, because the runner could not start, the commit does not
-download, does not follow the interface or fails `terraform init`, puts the state
-back at that code. Nothing was changed, so the demo is still what it was, and
-the commit that broke the update does not become the code a teardown tries
-to use. `update_failed` with the old `ref` and a `ref` in the catalog that is
-newer says an update is available. A failure after the apply has begun, in this
-slice or an earlier one, leaves the new `ref`, because Terraform may have changed
-some of it.
+   The shutdown hook is **not** called: it is for destroying.
 
-Retrying a failed update is a new update, so it uses the commit at the tip of
-`DemosRepoRef` at that time, which may be newer than the one that failed. As with
-a retry of a failed launch, Terraform state is in S3 and the apply carries on from
-there. A teardown after an update that failed while applying destroys with the
-`ref` of that update, the last code that was applied, in whole or in part. A
-broken commit that fails only once Terraform has begun (a plan error, for
-example) can therefore stop a teardown too: push a fix and update, then tear down.
+#### Failure before Terraform applies anything
 
-Two things are accepted as they are, because Launchpad has one signed-in owner.
-The request names no commit, so it applies whatever is at the tip of
-`DemosRepoRef` when it is handled, which is the branch's own review rule to
-control, as for a launch. And any launcher's update forces the repository to be
-re-read, as an admin's refresh does, at a cost of a few GitHub calls.
+The request also stores the code the demo was at: `prevRef`, `prevVersion`,
+`prevPath` and `prevNeedsConfluent`.
 
-Terraform decides what an update does, so a demo author makes the change safe:
-a change to a resource that cannot be changed in place makes Terraform destroy
+An update can fail **before** Terraform applies anything because:
+
+* the runner could not start
+* the commit does not download
+* the commit does not follow the interface
+* `terraform init` fails
+
+In that case the state goes back to the previous code.
+
+* Nothing was changed, so the demo is still what it was.
+* The commit that broke the update does not become the code a teardown tries to
+  use.
+* `update_failed` with the old `ref`, and a newer `ref` in the catalog, says an
+  update is available.
+
+A failure after the apply has begun, in this slice or an earlier one, leaves the
+new `ref`. Terraform may have changed some of it.
+
+#### Retry a failed update
+
+* A retry is a new update. It uses the commit at the tip of `DemosRepoRef` at
+  that time, which may be newer than the one that failed.
+* As with a retry of a failed launch, Terraform state is in S3 and the apply
+  carries on from there.
+* A teardown after an update that failed while applying destroys with the `ref`
+  of that update, the last code that was applied, in whole or in part.
+* A broken commit that fails only once Terraform has begun (a plan error, for
+  example) can therefore stop a teardown too. Push a fix and update, then tear
+  down.
+
+#### Accepted as they are
+
+Two things are accepted, because Launchpad has one signed-in owner:
+
+* The request names no commit. It applies whatever is at the tip of
+  `DemosRepoRef` when it is handled. The branch's own review rule controls that,
+  as for a launch.
+* Any launcher's update forces the repository to be re-read, as an admin's
+  refresh does, at a cost of a few GitHub calls.
+
+#### Safe updates
+
+Terraform decides what an update does, so a demo author makes the change safe.
+A change to a resource that cannot be changed in place makes Terraform destroy
 and create it. Check `terraform plan` for such changes before merging a change
 to a demo that people have running.
 
