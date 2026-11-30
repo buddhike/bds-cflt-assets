@@ -5,6 +5,7 @@
   import Notice from './Notice.svelte'
   import LoadPanel from './LoadPanel.svelte'
   import Chart from './Chart.svelte'
+  import UsageChart from './UsageChart.svelte'
 
   let state = $state(null)
   let latency = $state(null)
@@ -14,9 +15,27 @@
   let busy = $state(false)
   let minutes = $state(5)
 
+  // Usage history, kept here: one point per new Confluent data point, at most an hour.
+  let usageHistory = $state({ ccu: [], scanned: [], storage: [] })
+  let lastAsOf = 0
+  function recordUsage(u) {
+    if (!u || !u.as_of) return
+    const h = usageHistory
+    if (u.as_of <= lastAsOf) return
+    lastAsOf = u.as_of
+    const keep = (a, v) =>
+      (Number.isFinite(v) ? [...a, { t: u.as_of, v }] : a).filter((p) => p.t > u.as_of - 3600)
+    usageHistory = {
+      ccu: keep(h.ccu, u.ccu_minutes),
+      scanned: keep(h.scanned, u.scanned_bytes),
+      storage: keep(h.storage, u.storage_bytes),
+    }
+  }
+
   async function refresh() {
     try {
       state = await GetState()
+      recordUsage(state.usage)
       error = ''
     } catch (err) {
       error = String(err)
@@ -214,7 +233,10 @@
             <div class="kpi"><span class="kpi-label">Scanned by queries</span><span class="kpi-value">{bytes(state.usage.scanned_bytes)}</span><span class="kpi-sub">bytes scanned</span></div>
             <div class="kpi"><span class="kpi-label">Table size</span><span class="kpi-value">{bytes(state.usage.storage_bytes)}</span><span class="kpi-sub">storage</span></div>
           </div>
-          <span class="hint">Usage, not latency. Latest data point: {when(state.usage.as_of)}. Confluent publishes these minutes late.</span>
+          <UsageChart title="Compute over time" unit="CCU minutes, last hour" points={usageHistory.ccu} format={(v) => n(v, v < 10 ? 2 : 1)} />
+          <UsageChart title="Scanned bytes over time" unit="scanned, last hour" points={usageHistory.scanned} format={bytes} token="--s2" />
+          <UsageChart title="Storage over time" unit="table size" points={usageHistory.storage} format={bytes} token="--s3" />
+          <span class="hint">Usage, not latency. Each chart starts when this page opens. Latest data point: {when(state.usage.as_of)}. Confluent publishes these minutes late.</span>
         </section>
       </main>
     </div>
