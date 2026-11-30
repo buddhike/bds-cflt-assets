@@ -1,6 +1,10 @@
 # Lightning inventory as a Launchpad demo
 
-Status: **built, not yet run in the cloud.** Terraform owns the Lightning Table and everything else: there is no shutdown hook (owner's decision, 2026-11-27). Everything about Confluent Cloud Lightning Tables below was read from Confluent's documentation on 2026-11-27 (sources in "Verified facts"). What the documentation does not say is listed under "Not documented", and the demo does not assume an answer to it.
+Status: **built, not yet run in the cloud.**
+
+* Terraform owns the Lightning Table and everything else. There is no shutdown hook (owner's decision, 2026-11-27).
+* Everything below about Confluent Cloud Lightning Tables was read from Confluent's documentation on 2026-11-27 (sources in "Verified facts").
+* What the documentation does not say is listed under "Not documented". The demo does not assume an answer to it.
 
 The demo is a [Launchpad](../../../launchpad/README.md) demo. Launchpad runs `tf/`, which creates the Confluent Cloud resources and deploys the app into ECS behind CloudFront.
 
@@ -8,7 +12,9 @@ The demo is a [Launchpad](../../../launchpad/README.md) demo. Launchpad runs `tf
 
 Demonstrate the query capabilities and performance of Confluent Cloud Lightning Tables.
 
-A retailer streams real-time inventory positions to a Kafka topic. A record has `sku`, `location_id` and `quantity` (the latest quantity at that location). The API they build on the Lightning Table answers two questions, and the demo measures each:
+A retailer streams real-time inventory positions to a Kafka topic. A record has `sku`, `location_id` and `quantity` (the latest quantity at that location).
+
+The API they build on the Lightning Table answers two questions. The demo measures each:
 
 1. **By SKU** (`by_sku`): the inventory of all locations for one `sku`.
 2. **By locations** (`by_locations`): the inventory of one SKU at a given set of 20 `location_id`s. See "Interpretation of the second scenario".
