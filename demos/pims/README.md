@@ -6,33 +6,44 @@ Debezium and Confluent Cloud Tableflow.
 
 ## Run it with Launchpad
 
-PIMS runs in AWS as a [Launchpad](../launchpad/README.md) demo. Launch it from
-Launchpad, which deploys `tf/` with your Confluent Cloud key, and open the link
-it shows. The UI runs in the browser.
+PIMS runs in AWS as a [Launchpad](../launchpad/README.md) demo.
+
+1. Launch it from Launchpad. Launchpad deploys `tf/` with your Confluent Cloud key.
+2. Open the link Launchpad shows. The UI runs in the browser.
 
 One ECS Fargate task runs four containers behind an Application Load Balancer:
-the Go server (simulator, UI and API in one binary), MySQL, Kafka Connect with
-Debezium, and DuckDB with a small agent that runs the SQL window's queries. How
-the parts fit, and the order Terraform and the server set things up in, is in
-[docs/specs/launchpad.md](docs/specs/launchpad.md).
 
-* The images are built by `.github/workflows/pims-images.yml` and published to
-  `ghcr.io/<owner>/pims-server`, `pims-duckdb` and `pims-connect`. GitHub creates
-  packages as private, so make each one public once, or give Terraform a
-  registry secret (`registry_credentials_secret_arn`).
-* The workflow tags every push with its bare commit SHA (no `sha-` prefix), its
-  branch name, and `latest` on the default branch. Launchpad passes the commit it downloaded the demo at (`launchpad_ref`),
-  and Terraform uses it as the image tag, so a launch or an update runs the images
-  of exactly that commit. To launch an unmerged branch, point the stack's
-  `DemosRef` at it. Set `image_tag` to use another tag.
-* The link is HTTPS, on a `*.cloudfront.net` name, and carries a random access
-  token. CloudFront reaches an internal load balancer through a VPC origin. There
-  is no IP allow list.
-* MySQL's data is on the task's own storage, so it is lost if the task is
-  replaced. Tear the demo down from Launchpad, not from the UI.
+| Container | Role |
+|---|---|
+| Go server | Simulator, UI and API in one binary |
+| MySQL | The clinic's operational database |
+| Kafka Connect | Runs Debezium |
+| DuckDB | Runs the SQL window's queries, through a small agent |
 
-Before launching, check that the Terraform renders: `cd tf && terraform init
--backend=false && terraform test` uses mock providers and needs no account.
+[docs/specs/launchpad.md](docs/specs/launchpad.md) covers how the parts fit and the order Terraform and the server set things up in.
+
+**Images**
+
+- `.github/workflows/pims-images.yml` builds them and publishes `ghcr.io/<owner>/pims-server`, `pims-duckdb` and `pims-connect`.
+- GitHub creates packages as private. Make each one public once, or give Terraform a registry secret (`registry_credentials_secret_arn`).
+- Every push is tagged with its bare commit SHA (no `sha-` prefix) and its branch name. The default branch also gets `latest`.
+- Launchpad passes the commit it downloaded the demo at (`launchpad_ref`). Terraform uses it as the image tag.
+- A launch or an update therefore runs the images of exactly that commit.
+- To launch an unmerged branch, point the stack's `DemosRef` at it.
+- Set `image_tag` to use another tag.
+
+**Access and storage**
+
+- The link is HTTPS, on a `*.cloudfront.net` name, and carries a random access token.
+- CloudFront reaches an internal load balancer through a VPC origin. There is no IP allow list.
+- MySQL's data is on the task's own storage, so it is lost if the task is replaced.
+- Tear the demo down from Launchpad, not from the UI.
+
+**Check the Terraform before launching.** This uses mock providers and needs no account:
+
+```sh
+cd tf && terraform init -backend=false && terraform test
+```
 
 ## How the clinic works
 
