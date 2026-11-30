@@ -2,6 +2,8 @@
 
 ## Project layout
 
+Each path and its role:
+
 | Path | What it does |
 |---|---|
 | `cmd/server`, `internal/server` | The Launchpad server: HTTP API, SSE events, access gate and wiring of the pipeline |
@@ -20,9 +22,9 @@
 
 ## Releasing
 
-PIMS is not released as a binary. `.github/workflows/pims-images.yml` publishes
-the container images on every push, and Launchpad deploys the images of the
-commit it downloaded.
+- PIMS is not released as a binary.
+- `.github/workflows/pims-images.yml` publishes the container images on every push.
+- Launchpad deploys the images of the commit it downloaded.
 
 ## Tests
 
@@ -38,5 +40,4 @@ PIMS_TEST_MYSQL_ROOT_PASSWORD=testroot PIMS_TEST_MYSQL_PORT=33307 go test ./inte
 cd frontend && npx tsc --noEmit                      # type-check the UI
 ```
 
-The DuckDB tests use the local Docker daemon and the `pims-duckdb` image when they
-are available and skip otherwise.
+The DuckDB tests need the local Docker daemon and the `pims-duckdb` image. They skip when either is missing.
