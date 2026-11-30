@@ -205,17 +205,39 @@ Needs `aws_region`, `launchpad_tags`, both Confluent variables and `launchpad_ur
 
 ## Effect of an update on a running demo
 
-An update is `terraform apply` over the live demo. **The table is in Terraform now, so `terraform plan` shows it**, and a change that replaces the topic replaces the table: `partitions` (a different `partitions_count` replaces the topic and loses its data; the table depends on the topic, so it is recreated empty and takes minutes to be ACTIVE again) and anything that renames the topic. `cleanup.policy` can change in place. A changed `description`, `region` or `topic_name` of the table: read the plan, since whether the provider updates these in place or replaces the table is not documented. The value schema is registered before the topic; a changed `.avsc` is a new schema version (compatible changes only). Moving an already-running demo from the earlier design (app-enabled table) to this one: the table already exists, so the first apply would fail with 409; `terraform import confluent_rtce_topic.inventory <env>/<lkc>/inventory_positions` first. No demo of the earlier design has been launched.
+An update is `terraform apply` over the live demo. **The table is in Terraform now, so `terraform plan` shows it.**
+
+A change that replaces the topic also replaces the table:
+
+* `partitions`: a different `partitions_count` replaces the topic and loses its data. The table depends on the topic, so it is recreated empty. It takes minutes to be ACTIVE again.
+* Anything that renames the topic.
+
+Other changes:
+
+| Change | Effect |
+|---|---|
+| `cleanup.policy` | Changes in place. |
+| Table `description`, `region` or `topic_name` | Read the plan. Whether the provider updates these in place or replaces the table is not documented. |
+| `.avsc` (value schema) | A new schema version, registered before the topic. Make compatible changes only. |
+
+Moving a running demo from the earlier design (app-enabled table) to this one:
+
+* The table already exists, so the first apply fails with 409.
+* Run `terraform import confluent_rtce_topic.inventory <env>/<lkc>/inventory_positions` first.
+* No demo of the earlier design has been launched.
 
 ## First launch checklist (only possible in the cloud)
 
 1. The provider creates the table (`confluent_rtce_topic`) with the launching user's Cloud key, and whether `apply` returns before the table is ACTIVE.
-2. The status account's Global key can read the table's status (the list `GET /rtce/v1/rtce-topics`) with `CloudClusterAdmin` on the cluster (confirmed on a live account for the list call, which the app now makes; the by-name read does not work; `DeveloperRead` on the topic or the cluster's topics gave 403). A 403 here blocks the gate.
+2. The status account's Global key can read the table's status (the list `GET /rtce/v1/rtce-topics`) with `CloudClusterAdmin` on the cluster. A 403 here blocks the gate.
+   * Confirmed on a live account for the list call, which the app now makes.
+   * The by-name read does not work.
+   * `DeveloperRead` on the topic or the cluster's topics gave 403.
 3. Global key (query service account, `DeveloperRead` on the topic and the subjects) authenticates to `sql.<region>.aws.confluent.cloud` for a Standard cluster (the two doc pages disagree).
 4. The table reaches ACTIVE and answers `by_sku` (200, rows).
 5. Whether the table has the loaded data (backfill question) and how the by-sku query behaves at 10 million rows.
-6. A 20-location `IN` query is accepted and its latency.
+6. A 20-location `IN` query is accepted, and its latency.
 7. Rate at which 429 starts.
-8. Teardown: `terraform destroy` finishes with no human: the table goes, then (after the 60 s pause) the topic deletes without complaint.
+8. Teardown: `terraform destroy` finishes with no human. The table goes, then (after the 60 s pause) the topic deletes without complaint.
 9. The producers' key (`DeveloperWrite` on the topic only) can produce, with the cluster-scoped key.
 10. CloudWatch shows `Latency` percentiles at 1 s for two tasks together.
