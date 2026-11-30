@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+
+	"lightninginv/internal/catalog"
 )
 
 // A Lightning Table's topic name is letters, digits and underscores, and starting with a
@@ -22,10 +24,11 @@ func SKUQuery(topic, sku string) string {
 	return fmt.Sprintf("SELECT sku, location_id, quantity FROM `%s` WHERE sku = '%s'", topic, sku)
 }
 
-// KeyQuery is scenario by_key: the primary key look-up of one position, by SKU and location.
-// The values come from the catalogue's own generator, never from the browser.
+// KeyQuery is scenario by_key: the primary key look-up of one position. It compares the
+// table's key column with the Kafka record key, built the way the simulator builds it
+// (catalog.Key). The values come from the catalogue's own generator, never from the browser.
 func KeyQuery(topic, sku, location string) string {
-	return fmt.Sprintf("SELECT sku, location_id, quantity FROM `%s` WHERE sku = '%s' AND location_id = '%s'", topic, sku, location)
+	return fmt.Sprintf("SELECT * FROM `%s` WHERE key = '%s'", topic, catalog.Key(sku, location))
 }
 
 // inListMax is the most values in one IN list. Calcite rewrites a list of 20 values into a

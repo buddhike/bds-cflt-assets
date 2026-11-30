@@ -200,7 +200,7 @@ One image, one binary. `LIGHTNING_ROLE` is `control`, `producer` or `query`.
 -- by_sku
 SELECT sku, location_id, quantity FROM `inventory_positions` WHERE sku = 'SKU-0000042'
 -- by_key (a position of the catalogue; a few percent use a SKU that does not exist)
-SELECT sku, location_id, quantity FROM `inventory_positions` WHERE sku = 'SKU-0000042' AND location_id = 'LOC-0007'
+SELECT * FROM `inventory_positions` WHERE key = 'SKU-0000042|LOC-0007'
 -- by_locations (k uniform in 1..50, distinct locations)
 SELECT sku, location_id, quantity FROM `inventory_positions` WHERE sku = 'SKU-0000042' AND (location_id IN ('LOC-0007', … up to 19 values) OR location_id IN (…))
 ```

@@ -362,7 +362,7 @@ func TestQuerierMeasuresAndBounds(t *testing.T) {
 			n := calls.Add(1) // the number is taken here: concurrent queries must not share one
 			if strings.Contains(sql, "IN (") {
 				sawLoc.Add(1)
-			} else if strings.Contains(sql, "location_id = ") {
+			} else if strings.Contains(sql, "WHERE key = ") {
 				sawKey.Add(1)
 			} else {
 				sawBy.Add(1)
