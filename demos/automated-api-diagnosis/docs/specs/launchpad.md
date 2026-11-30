@@ -1,9 +1,11 @@
 # Automated API diagnosis as a Launchpad demo
 
-The demo is a [Launchpad](../../../launchpad/README.md) demo. Launchpad runs `tf/`, which
-creates the Confluent Cloud and Flink resources and deploys the app into ECS behind
-CloudFront. It began as a Wails desktop app, which was removed once Launchpad could launch
-the web UI.
+The demo is a [Launchpad](../../../launchpad/README.md) demo.
+
+* Launchpad runs `tf/`.
+* `tf/` creates the Confluent Cloud and Flink resources.
+* `tf/` deploys the app into ECS behind CloudFront.
+* The demo began as a Wails desktop app. It was removed once Launchpad could launch the web UI.
 
 ## What runs where
 
@@ -19,18 +21,19 @@ Browser ─HTTPS─► CloudFront ─VPC origin─► internal ALB :80 ──►
                                                           api_anomaly_ai_reports ──► (AI reports tab)
 ```
 
-* The app is one Go binary with the Svelte build embedded. It holds the simulator, which
-  produces Avro gateway logs to `gateway-logs`, and two readers that follow
-  `api_unhealthy_events` and `api_anomaly_ai_reports` from their tails.
-* The app's state lives in memory: the API settings, and the last 500 monitor events and
-  200 reports (so a tab opened later catches up; the Flink job emits rows for every
-  10-second window, so the last 500 hold each API's latest state). A replaced task starts
-  from the defaults.
-* **Known limit.** The readers start at the tail of their topics and the backlog is not
-  stored. If the task is replaced, or a reader is down for a while, the monitor shows an
-  API as healthy until its next window arrives, at most ten seconds later. The AI reports
-  tab loses the reports it has not seen: a report is written once per API and status per
-  five minutes, so a missed one is not repeated at once.
+* The app is one Go binary with the Svelte build embedded. It holds:
+  * the simulator, which produces Avro gateway logs to `gateway-logs`;
+  * two readers that follow `api_unhealthy_events` and `api_anomaly_ai_reports` from their tails.
+* The app's state lives in memory:
+  * the API settings;
+  * the last 500 monitor events and 200 reports, so a tab opened later catches up.
+  * The Flink job emits rows for every 10-second window, so the last 500 hold each API's latest state.
+  * A replaced task starts from the defaults.
+* **Known limit.** The readers start at the tail of their topics. The backlog is not stored.
+  * If the task is replaced, or a reader is down for a while, the monitor shows an API as healthy.
+    This lasts until its next window arrives, at most ten seconds later.
+  * The AI reports tab loses the reports it has not seen.
+    A report is written once per API and status per five minutes, so a missed one is not repeated at once.
 
 ## Setup, in order
 
