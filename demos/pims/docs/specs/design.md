@@ -296,33 +296,46 @@ simulator stops after 20 consecutive errors instead of spinning.
 
 ## Observability
 
-PIMS gives the operator two views of the pipeline. The **freshness charts**
-show how far behind the Iceberg tables are, using Tableflow's own metrics. The
-**SQL window** shows what is in them. Alongside these, the **Logs** panel
-records every step and poll, the setup steps show progress, and the **Data
-flow** diagram animates while the simulator runs.
+PIMS gives the operator two views of the pipeline:
+
+* The **freshness charts** show how far behind the Iceberg tables are, using
+  Tableflow's own metrics.
+* The **SQL window** shows what is in them.
+
+Alongside these:
+
+* The **Logs** panel records every step and poll.
+* The setup steps show progress.
+* The **Data flow** diagram animates while the simulator runs.
 
 ### Freshness
 
 PIMS does not measure latency itself. Tableflow reports two gauges per table
 to the Confluent Cloud Metrics API, and PIMS charts them.
 
+The metrics:
+
 | Metric | What it is |
 |---|---|
 | `io.confluent.tableflow/event_freshness_latency_milliseconds` | The age of the newest record Tableflow has written to the table: from the record's timestamp to when Tableflow wrote it. It includes everything before Tableflow (the MySQL write, Debezium capture and Kafka). |
 | `io.confluent.tableflow/processing_freshness_latency_milliseconds` | Tableflow's own processing time: from picking a record up to writing it to the table. |
 
-The difference between the two is roughly the time spent before Tableflow, which
-is what to read when asking whether a delay is in the CDC path or in Tableflow.
+The difference between the two is roughly the time spent before Tableflow. Read
+it to tell whether a delay is in the CDC path or in Tableflow.
 
 #### How PIMS polls
 
 Once Tableflow is enabled, a monitor sends two queries every 60 seconds to
-`POST https://api.telemetry.confluent.cloud/v2/metrics/cloud/query`, one per
-metric, filtered to the demo's Kafka cluster (`resource.kafka.id`) and grouped
-by `metric.topic`. Each asks for the last 5 hours at one-minute granularity
-(`PT1M`), which is the longest window the API allows at that granularity, so a
-poll returns up to 360 values per table per metric.
+`POST https://api.telemetry.confluent.cloud/v2/metrics/cloud/query`.
+
+* One query per metric.
+* Filtered to the demo's Kafka cluster (`resource.kafka.id`) and grouped by
+  `metric.topic`.
+* Each asks for the last 5 hours at one-minute granularity (`PT1M`). That is
+  the longest window the API allows at that granularity.
+* A poll returns up to 360 values per table per metric.
+
+Behaviour:
 
 - The result replaces the previous one, so the charts always show the last 5
   hours. PIMS keeps nothing older. Going further back would need a coarser
@@ -330,66 +343,80 @@ poll returns up to 360 values per table per metric.
 - A poll that fails keeps the last good reading on screen and shows the error
   above it. It is not retried within the minute. The next poll reads the whole
   window again, so nothing is lost.
-- Each poll logs a `Queried Tableflow freshness metrics` line with how many
-  samples came back for each metric, the time of the newest, and any topics in
-  the answer that PIMS does not chart (`other_topics`). If a chart stays empty,
-  that line tells apart "the API returned nothing for this window" from "it
-  returned rows PIMS could not match to a table".
+- Each poll logs a `Queried Tableflow freshness metrics` line with:
+  - How many samples came back for each metric.
+  - The time of the newest sample.
+  - Any topics in the answer that PIMS does not chart (`other_topics`).
+
+  If a chart stays empty, that line tells apart two cases: "the API returned
+  nothing for this window" and "it returned rows PIMS could not match to a
+  table".
 
 #### Credentials
 
-The query uses the operator's Cloud API key, over HTTPS, passed to the monitor
-in memory and never logged. The Metrics API rejects keys scoped to a Kafka
-cluster, and a `401` or `403` is shown in the panel with a hint. PIMS creates
-no extra key for this. The demo's service account has no Metrics API access on
-purpose, because the role that grants it is organisation-scoped and would widen
-the account beyond the demo environment.
+* The query uses the operator's Cloud API key, over HTTPS. It is passed to the
+  monitor in memory and never logged.
+* The Metrics API rejects keys scoped to a Kafka cluster. A `401` or `403` is
+  shown in the panel with a hint.
+* PIMS creates no extra key for this.
+* The demo's service account has no Metrics API access on purpose. The role
+  that grants it is organisation-scoped and would widen the account beyond the
+  demo environment.
 
 #### Reading the charts
 
 - Both metrics are in **Preview** and can change before general availability.
-- Tableflow updates the gauges when it commits to a table, so each table's value
-  moves in steps and repeats between commits. Each point is the highest value
-  Tableflow reported for that table in that minute.
+- Tableflow updates the gauges when it commits to a table. Each table's value
+  moves in steps and repeats between commits.
+- Each point is the highest value Tableflow reported for that table in that
+  minute.
 - The Metrics API makes data available about three minutes after it is
-  produced, and the first values can take several minutes to appear after
-  Tableflow is enabled. Until then the charts say they are waiting.
+  produced.
+- The first values can take several minutes to appear after Tableflow is
+  enabled. Until then the charts say they are waiting.
 - The charts do not read the Iceberg tables. The SQL window does.
 
 ### Querying the Tableflow tables
 
 The **SQL** window runs the operator's own DuckDB SQL in the `duckdb`
-container, so the replicated data can be inspected and compared with MySQL.
-Once Tableflow is enabled, PIMS attaches its Iceberg REST catalog as
-`tableflow`, so the tables are `tableflow."<kafka cluster id>".patients`,
-`.appointments` and `.visits`. The window shows the exact names and starts the
-operator off with a query for one of them. `DESCRIBE` shows a table's columns.
+container. The operator can inspect the replicated data and compare it with
+MySQL.
 
-A **Tables** helper beside the editor lists each MySQL table's columns with
-their types, keys and allowed values, and inserts names into the query at the
-cursor. It describes the MySQL tables, so `DESCRIBE` is the way to see the
-Iceberg tables' own types.
+* Once Tableflow is enabled, PIMS attaches its Iceberg REST catalog as
+  `tableflow`.
+* The tables are `tableflow."<kafka cluster id>".patients`, `.appointments`
+  and `.visits`.
+* The window shows the exact names and starts the operator off with a query for
+  one of them.
+* `DESCRIBE` shows a table's columns.
+
+A **Tables** helper beside the editor:
+
+* Lists each MySQL table's columns with their types, keys and allowed values.
+* Inserts names into the query at the cursor.
+* Describes the MySQL tables, so `DESCRIBE` is the way to see the Iceberg
+  tables' own types.
 
 How it behaves:
 
 - Each run is a fresh DuckDB session. The catalog is attached again, which takes
-  a couple of seconds, and nothing a run creates is there for the next one.
+  a couple of seconds. Nothing a run creates is there for the next one.
 - Several statements can run at once. The result of the last one that returned
-  rows is shown, and the run stops at the first error.
+  rows is shown. The run stops at the first error.
 - A result shows its first 1,000 rows and says how many there were in all.
   Output over 8 MiB is refused.
-- A run is cut off after 5 minutes, inside the container too, so a runaway query
-  does not keep using it. DuckDB may use 2 GB of memory and spills to disk
-  beyond that. One query runs at a time.
+- A run is cut off after 5 minutes, inside the container too. A runaway query
+  does not keep using it.
+- DuckDB may use 2 GB of memory and spills to disk beyond that.
+- One query runs at a time.
 - **Reading a Tableflow table is slow on a high-latency network.** DuckDB reads
-  every manifest of a table before any data, even under a `LIMIT`, and each file
-  is a separate request to S3. A table with about 130 manifests and 390 data
-  files took 3 minutes over a 320 ms link, and takes a few seconds on a fast
-  one. `DESCRIBE` reads only the table's metadata and takes seconds.
-- Only SQL is accepted. A line starting with `.`, which the DuckDB shell takes
-  as one of its own commands, is rejected.
-- The session has the demo's Tableflow API key loaded in order to read the
-  catalog, so the SQL is trusted input from the operator. Do not run SQL you do
-  not trust.
-- The Tableflow credentials come from setup, so queries are refused until
-  setup's services step is done.
+  every manifest of a table before any data, even under a `LIMIT`. Each file is
+  a separate request to S3. A table with about 130 manifests and 390 data files
+  took 3 minutes over a 320 ms link. It takes a few seconds on a fast one.
+  `DESCRIBE` reads only the table's metadata and takes seconds.
+- Only SQL is accepted. A line starting with `.` is rejected. The DuckDB shell
+  takes it as one of its own commands.
+- The session has the demo's Tableflow API key loaded to read the catalog, so
+  the SQL is trusted input from the operator. Do not run SQL you do not trust.
+- The Tableflow credentials come from setup. Queries are refused until setup's
+  services step is done.
