@@ -4,26 +4,28 @@
 ## Overview
 
 PIMS is a self-contained demonstration of analytics on operational data. It
-shows a MySQL database behind a patient information system being replicated,
-as it changes, into Iceberg tables with Confluent Cloud Tableflow, and how
-fresh those tables are while it happens.
+shows two things:
 
-PIMS runs only as a Launchpad demo, in an ECS task that Launchpad deploys; see
+* A MySQL database behind a patient information system, replicated as it
+  changes into Iceberg tables with Confluent Cloud Tableflow.
+* How fresh those tables are while that happens.
+
+PIMS runs only as a Launchpad demo, in an ECS task that Launchpad deploys. See
 [launchpad.md](launchpad.md) for what runs where and how it is set up. This
 document describes the pipeline, the simulator and the UI.
 
-The demo is designed so that the operator brings almost nothing:
+The operator brings almost nothing:
 
 - **No source system.** PIMS runs its own MySQL database and fills it with a
   simulated clinic, so there is no data to load and nothing to connect to.
 - **No infrastructure to prepare.** Launchpad provisions Confluent Cloud and
   the ECS task with Terraform. The server (Go, with the React UI embedded)
   then installs the schema, configures CDC and turns Tableflow on, in the
-  right order, by itself. Setup is idempotent: after a failure or a restart it
+  right order, by itself. Setup is idempotent. After a failure or a restart it
   resumes where things are.
 - **No tools to install.** Everything runs in the ECS task, and the operator
   uses a browser.
-- **No storage to arrange.** Tableflow uses Confluent managed storage, so the
+- **No storage to arrange.** Tableflow uses Confluent managed storage. The
   operator needs no object store, bucket or cloud account beyond Confluent
   Cloud.
 - **No dashboards to build.** Freshness charts and a SQL window are part of the
@@ -31,15 +33,17 @@ The demo is designed so that the operator brings almost nothing:
 
 ### What the operator provides
 
+The operator gives Launchpad these inputs when launching the demo:
+
 | Input | Used for |
 |---|---|
 | Confluent Cloud API key and secret | Provisioning, and reading the Metrics API |
 | AWS region | Where the Kafka cluster and Tableflow storage are created |
 
-The operator gives Launchpad the key, secret and region when launching the
-demo. Tearing the demo down in Launchpad removes everything: PIMS disables
-Tableflow first, then Terraform destroys the Confluent Cloud resources and the
-ECS task.
+Tearing the demo down in Launchpad removes everything:
+
+1. PIMS disables Tableflow.
+2. Terraform destroys the Confluent Cloud resources and the ECS task.
 
 ### Architecture
 
@@ -72,23 +76,30 @@ flowchart LR
 ```
 
 The data path is `MySQL → Debezium → Kafka topics → Tableflow → Iceberg`.
-Records are Avro with schemas in Schema Registry, keyed by each table's
-primary key. Topics are compacted and every table has a primary key because
-Tableflow's native Debezium support needs both: it keeps each table in upsert
-mode, one row per key, so an update in MySQL changes a row in Iceberg and does
-not add a second one. There is no Flink or other unwrap step in between.
+
+* Records are Avro with schemas in Schema Registry, keyed by each table's
+  primary key.
+* Topics are compacted and every table has a primary key. Tableflow's native
+  Debezium support needs both.
+* Tableflow keeps each table in upsert mode, one row per key. An update in
+  MySQL changes a row in Iceberg and does not add a second one.
+* There is no Flink or other unwrap step in between.
 
 ## Components
 
-PIMS is spread over three places: containers in the ECS task, resources in
-Confluent Cloud, and the server, which runs the simulation and the
-observability.
+PIMS has three parts:
+
+* Containers in the ECS task.
+* Resources in Confluent Cloud.
+* The server, which runs the simulation and the observability.
 
 ### Task containers
 
-`mysql`, `connect` and `duckdb` run beside the server in one ECS task, and
+`mysql`, `connect` and `duckdb` run beside the server in one ECS task. They
 reach each other on `127.0.0.1`. Secrets reach the containers through ECS
 secrets, never a file in an image.
+
+The containers:
 
 | Service | What it is | Role |
 |---|---|---|
@@ -97,13 +108,14 @@ secrets, never a file in an image.
 | `duckdb` | An idle container with the DuckDB CLI | Where the SQL window runs queries over the Iceberg tables. It is started next to the others and used on demand. |
 
 Debezium state is scoped to a MySQL "generation". Recreating the MySQL volume
-gives a new connector name and schema-history topic, so offsets from an earlier
+gives a new connector name and schema-history topic. Offsets from an earlier
 database are never reused.
 
 ### Confluent Cloud
 
 Terraform, run by Launchpad, provisions everything in one environment
-dedicated to the demo, except Tableflow, which the server enables.
+dedicated to the demo, except Tableflow, which the server enables. The
+resources:
 
 | Resource | Notes |
 |---|---|
@@ -114,24 +126,29 @@ dedicated to the demo, except Tableflow, which the server enables.
 | API keys | One each for Kafka, Schema Registry and Tableflow, owned by the service account |
 | Tableflow | Enabled on each topic as an Iceberg table in managed storage |
 
-`<suffix>` is six random hex characters. Environment and service account
-names are unique within a Confluent Cloud organisation, so the suffix lets
-several operators run the demo in one account without colliding. Everything
-else the demo creates lives inside the operator's own environment and needs no
-suffix.
+`<suffix>` is six random hex characters.
 
-Tableflow is enabled apart from Terraform, because it cannot be enabled on a
-topic that has no schema, and Debezium registers a topic's schema only when it
-produces the topic's first record. Setup therefore starts CDC and the
-simulator, waits for the `<topic>-value` subjects to appear, and only then
-enables Tableflow through the Confluent Cloud API.
+* Environment and service account names are unique within a Confluent Cloud
+  organisation. The suffix lets several operators run the demo in one account
+  without colliding.
+* Everything else the demo creates lives inside the operator's own environment
+  and needs no suffix.
+
+Tableflow is enabled apart from Terraform:
+
+* It cannot be enabled on a topic that has no schema.
+* Debezium registers a topic's schema only when it produces the topic's first
+  record.
+* Setup therefore starts CDC and the simulator, waits for the `<topic>-value`
+  subjects to appear, and only then enables Tableflow through the Confluent
+  Cloud API.
 
 The Metrics API is not provisioned. It is a Confluent Cloud service that the
 app reads, using the operator's own Cloud API key.
 
 ### The PIMS server
 
-The server is the control plane and also hosts the two long-running behaviours.
+The server is the control plane. It also hosts the two long-running behaviours.
 
 - **Setup** runs these steps in order, reporting each to the UI:
   1. Check the configuration and read the Confluent Cloud resources Terraform made.
@@ -144,10 +161,12 @@ The server is the control plane and also hosts the two long-running behaviours.
   8. Start the Tableflow metrics monitor.
 - **Simulator** writes the clinic's events to MySQL. See [Simulation](#simulation).
 - **Monitor** polls Tableflow's freshness metrics. See [Observability](#observability).
-- **Secrets** are handled narrowly. Confluent Cloud credentials reach the server
-  only through the task's environment, from Secrets Manager. Connector configs reference secrets as
-  `${env:…}`, so they are never posted to, or returned by, the Connect REST
-  API. Credential values redact themselves when logged or serialised.
+- **Secrets** are handled narrowly:
+  - Confluent Cloud credentials reach the server only through the task's
+    environment, from Secrets Manager.
+  - Connector configs reference secrets as `${env:…}`. They are never posted
+    to, or returned by, the Connect REST API.
+  - Credential values redact themselves when logged or serialised.
 
 ## Simulation
 
