@@ -47,6 +47,7 @@ One image, one binary, `LIGHTNING_ROLE` = `control` | `producer` | `query`; thre
 - **Access**: nothing but `/healthz` without the access token (cookie), header `X-LIGHTNING` on state changes, `/internal/*` only with the worker token and never via CloudFront, HTTPS only through CloudFront.
 - **Secrets** only through Secrets Manager; `config.Config` redacts itself.
 - **Charts** use the Graphite tokens (`--s1`...) with a legend and an `aria-label`; no literal colours.
+- **Compact charts and sample queries**: charts are short (viewBox 640x120) with tight padding. The UI shows one sample SQL per scenario in `<pre>`, taken from `State.sample_queries`, which the server builds with `lightning.SKUQuery`/`LocationsQuery` (fixed example values), so it cannot drift from what the load generator runs.
 - Do not state anything about the Lightning Table's API, enablement or limits that is not in the design doc's verified table with its source.
 
 ## Conventions

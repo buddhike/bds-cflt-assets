@@ -4,8 +4,8 @@
   let { title, series, windowMinutes, now } = $props()
 
   const W = 640
-  const H = 210
-  const M = { l: 46, r: 10, t: 8, b: 22 }
+  const H = 120
+  const M = { l: 40, r: 8, t: 6, b: 18 }
   const lines = [
     { key: 'p50', label: 'p50', token: '--s1' },
     { key: 'p95', label: 'p95', token: '--s2' },
@@ -41,7 +41,7 @@
       })
       return { ...l, d }
     })
-    const yticks = [0, 0.25, 0.5, 0.75, 1].map((f) => ({ y: y(max * f), label: fmt(max * f) }))
+    const yticks = [0, 0.5, 1].map((f) => ({ y: y(max * f), label: fmt(max * f) }))
     const xticks = [0, 0.25, 0.5, 0.75, 1].map((f) => {
       const t = start + (end - start) * f
       return { x: x(t), label: f === 1 ? 'now' : `-${fmtAge(end - t)}` }
@@ -60,7 +60,7 @@
   const empty = $derived(!series || !series.times || series.times.length === 0)
 </script>
 
-<section class="panel chart" aria-label={`${title} latency, p50, p95 and p99 in milliseconds, last ${windowMinutes} minutes`}>
+<section class="panel chart compact" aria-label={`${title} latency, p50, p95 and p99 in milliseconds, last ${windowMinutes} minutes`}>
   <div class="panel-head">
     <h3>{title}</h3>
     <ul class="legend">
@@ -72,12 +72,12 @@
   <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`${title} latency chart`}>
     {#each view.yticks as t}
       <line class="gl" x1={M.l} x2={W - M.r} y1={t.y} y2={t.y} />
-      <text class="axis" x={M.l - 6} y={t.y + 4} text-anchor="end">{t.label}</text>
+      <text class="axis" x={M.l - 6} y={t.y + 3} text-anchor="end">{t.label}</text>
     {/each}
     {#each view.xticks as t}
-      <text class="axis" x={t.x} y={H - 6} text-anchor="middle">{t.label}</text>
+      <text class="axis" x={t.x} y={H - 4} text-anchor="middle">{t.label}</text>
     {/each}
-    <text class="axis" x="4" y="10">ms</text>
+    <text class="axis" x="4" y="9">ms</text>
     {#each view.paths as p}
       <path class="line" d={p.d} style={`stroke: var(${p.token})`} />
     {/each}
@@ -86,3 +86,9 @@
     {/if}
   </svg>
 </section>
+
+<style>
+  .compact { padding: .5rem .7rem; }
+  .compact :global(.panel-head) { margin-bottom: .2rem; }
+  .compact :global(.legend) { margin: 0; }
+</style>

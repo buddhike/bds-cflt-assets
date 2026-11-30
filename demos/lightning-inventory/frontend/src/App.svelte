@@ -179,6 +179,17 @@
         <p class="muted">
           Measured by the query tasks, from sending the request to reading the whole answer. Percentiles per second, computed by CloudWatch over all query tasks together. Samples appear a few seconds late.
         </p>
+        {#if state.sample_queries}
+          <div class="samples" aria-label="Sample queries the load generator runs">
+            {#each Object.keys(scenarioNames) as sc}
+              <div class="sample">
+                <span class="hint">{scenarioNames[sc]}</span>
+                <pre class="mono"><code>{state.sample_queries[sc]}</code></pre>
+              </div>
+            {/each}
+            <span class="hint">Example values. A by-locations query lists 1 to 2000 locations, in <code>IN</code> lists of at most 19 joined with <code>OR</code>.</span>
+          </div>
+        {/if}
         {#if latencyError}<Notice tone="warn" title="Charts.">{latencyError}</Notice>{/if}
         <Chart title="By SKU: all locations of one SKU" series={latency?.by_sku} windowMinutes={minutes} now={latencyNow} />
         <Chart title="By locations: one SKU at 1 to 2000 locations" series={latency?.by_locations} windowMinutes={minutes} now={latencyNow} />
@@ -211,8 +222,10 @@
   .shell > .topbar { flex: none; position: static; }
   .workbench { flex: 1; min-height: 0; display: flex; }
   .controls { width: 26rem; flex: none; overflow-y: auto; padding: .8rem; display: grid; gap: .8rem; align-content: start; border-right: 1px solid var(--border); }
-  .charts { flex: 1; min-width: 0; overflow-y: auto; padding: .8rem; display: grid; gap: .8rem; align-content: start; }
+  .charts { flex: 1; min-width: 0; overflow-y: auto; padding: .6rem .8rem; display: grid; gap: .5rem; align-content: start; }
   .charts > p { margin: 0; }
+  .samples { display: grid; gap: .25rem; }
+  .sample pre { margin: .1rem 0 0; padding: .35rem .5rem; overflow-x: auto; white-space: pre; background: var(--code-bg); color: var(--code-text); border-radius: var(--r-sm); font-size: 11.5px; }
   .bar { height: .5rem; border-radius: var(--r-pill); background: var(--surface-2); overflow: hidden; }
   .fill { height: 100%; background: var(--accent); transition: width .5s; }
   .kpi-label { font-size: var(--fs-small); color: var(--text-2); }

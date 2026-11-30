@@ -10,6 +10,7 @@ import (
 	"lightninginv/internal/catalog"
 	"lightninginv/internal/confluentmetrics"
 	"lightninginv/internal/cw"
+	"lightninginv/internal/lightning"
 	"lightninginv/internal/protocol"
 	"lightninginv/internal/worker"
 )
@@ -76,6 +77,9 @@ type State struct {
 	Usage         UsageView     `json:"usage"`
 	EventsBounds  Bounds        `json:"events_bounds"`
 	QueriesBounds Bounds        `json:"queries_bounds"`
+	// SampleQueries is one example of each scenario's SQL, built by the same functions the
+	// load generator uses, with fixed example values.
+	SampleQueries map[string]string `json:"sample_queries"`
 }
 
 // rateWindow is how many finished seconds the live rates average over.
@@ -107,6 +111,11 @@ func (s *Service) State() State {
 	per := func(n int64) float64 { return float64(n) / rateWindow }
 
 	st := State{
+		SampleQueries: map[string]string{
+			protocol.ScenarioBySKU: lightning.SKUQuery(s.o.Topic, catalog.SKU(42)),
+			protocol.ScenarioByLocations: lightning.LocationsQuery(s.o.Topic, catalog.SKU(42),
+				[]string{catalog.Location(7), catalog.Location(123), catalog.Location(1999)}),
+		},
 		Demo: s.o.DemoName, Region: s.o.Region, Topic: s.o.Topic, Namespace: s.o.Namespace,
 		Table:         TableView{Phase: string(s.table.phase), Message: s.table.message, Error: s.table.err},
 		Events:        LoadView{Running: s.events.running, Rate: s.events.rate, Workers: len(s.aliveLocked("producer", now)), PerSec: per(prod), ErrorsPerSec: per(prodErr)},
