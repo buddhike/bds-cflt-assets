@@ -128,14 +128,19 @@ Parts of the agent:
 
 ## Shutdown
 
-Nothing needs undoing before `terraform destroy`: Terraform owns everything the demo makes,
-and the app creates nothing. So there is no `launchpad_shutdown` output. Terraform deletes
-the Flink statements before the compute pool, and the service before the cluster.
+Nothing needs undoing before `terraform destroy`.
+
+* Terraform owns everything the demo makes, and the app creates nothing.
+* So there is no `launchpad_shutdown` output.
+* Terraform deletes the Flink statements before the compute pool.
+* Terraform deletes the service before the cluster.
 
 ## Contract between Terraform and the app
 
-Environment of the app (secrets come from Secrets Manager). `internal/server/contract_test.go`
-checks that Terraform sets exactly what the server reads.
+Secrets come from Secrets Manager. `internal/server/contract_test.go` checks that Terraform
+sets exactly what the server reads.
+
+Environment variables of the app:
 
 | Variable | Secret | Meaning |
 |---|---|---|
@@ -151,20 +156,28 @@ checks that Terraform sets exactly what the server reads.
 
 ## Access
 
-The UI controls a simulator that writes to a billed cluster, so it is not open. Everything
-goes over HTTPS: a CloudFront distribution answers on its own `*.cloudfront.net` name and
-certificate (the demo needs no domain), redirects HTTP to HTTPS, caches nothing, and passes
-everything on to the app. It reaches the load balancer through a VPC origin, so the load
-balancer is internal, with no address on the internet. The one plain HTTP hop stays inside
-the VPC. Nothing can reach the task but the load balancer.
+The UI controls a simulator that writes to a billed cluster, so it is not open.
 
-Terraform makes a random access token, and `launchpad_url` is
-`https://<domain>.cloudfront.net/?access=<token>`. The server sets a `Secure`, `HttpOnly`
-cookie from it (it knows the viewer used HTTPS from the `CloudFront-Forwarded-Proto`
-header) and redirects to a URL without the token. Anything else gets 401, except
-`/healthz`, which is for the load balancer. Requests that change something also need the
-`X-APIDIAG` header. The UI cannot ask the simulator for more than 100 events a second per
-API.
+Everything goes over HTTPS:
+
+* A CloudFront distribution answers on its own `*.cloudfront.net` name and certificate.
+  The demo needs no domain.
+* CloudFront redirects HTTP to HTTPS, caches nothing, and passes everything on to the app.
+* CloudFront reaches the load balancer through a VPC origin.
+  So the load balancer is internal, with no address on the internet.
+* The one plain HTTP hop stays inside the VPC.
+* Nothing can reach the task but the load balancer.
+
+The access token:
+
+* Terraform makes a random access token. `launchpad_url` is
+  `https://<domain>.cloudfront.net/?access=<token>`.
+* The server sets a `Secure`, `HttpOnly` cookie from it. It knows the viewer used HTTPS from
+  the `CloudFront-Forwarded-Proto` header.
+* The server then redirects to a URL without the token.
+* Anything else gets 401, except `/healthz`, which is for the load balancer.
+* Requests that change something also need the `X-APIDIAG` header.
+* The UI cannot ask the simulator for more than 100 events a second per API.
 
 ## Image
 
