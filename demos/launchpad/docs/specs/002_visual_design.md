@@ -278,23 +278,30 @@ The mark's colours come from `.logo` in the stylesheet, so it follows the theme:
 
 ### Launchpad
 
-Comfortable density. `.page` is 64rem wide, centred. A page begins with
-`.page-head` (title, one sentence, the page's one action). Demos are `.cards`.
-Sign in and "credentials needed" use `.gate`. A demo's log opens on its own
-`.page.wide` and uses `.log`.
+Launchpad uses comfortable density.
+
+* `.page` is 64rem wide, centred.
+* A page begins with `.page-head` (title, one sentence, the page's one action).
+* Demos are `.cards`.
+* Sign in and "credentials needed" use `.gate`.
+* A demo's log opens on its own `.page.wide` and uses `.log`.
 
 ### A demo
 
-Compact density. Fill the viewport and scroll inside panels, not the page: top
-bar, then the workbench, then `.statusbar`. A workbench is a `.rail` and a main
-area of `.kpis`, `.panel`s and tables. A monitor-style demo (API diagnosis) can
-use a single column of `.health` tiles under the top bar.
+A demo uses compact density.
+
+* Fill the viewport and scroll inside panels, not the page: top bar, then the
+  workbench, then `.statusbar`.
+* A workbench is a `.rail` and a main area of `.kpis`, `.panel`s and tables.
+* A monitor-style demo (API diagnosis) can use a single column of `.health` tiles
+  under the top bar.
 
 ### Narrow screens
 
-Launchpad works at 400px: the gate becomes full height, cards stack, the top bar
-wraps. Demos are desktop first, but nothing may force a horizontal page scroll.
-Only tables, code and charts scroll sideways, inside their own box.
+* Launchpad works at 400px: the gate becomes full height, cards stack, the top
+  bar wraps.
+* Demos are desktop first, but nothing may force a horizontal page scroll.
+* Only tables, code and charts scroll sideways, inside their own box.
 
 ## Data visualisation
 
@@ -311,7 +318,7 @@ Only tables, code and charts scroll sideways, inside their own box.
 
 * Contrast: text 4.5:1, input borders, focus ring and series 3:1, code colours
   4.5:1, a status colour on a tint of itself 4.5:1. `node libs/design/contrast.mjs`
-  checks all of it against the real stylesheet, in both themes, and CI runs it. A
+  checks all of it against the real stylesheet, in both themes. CI runs it. A
   token change that breaks a pair fails the build.
 * Focus: every interactive element shows a 2px accent outline. Never remove it.
 * Keyboard: everything a mouse can do, a keyboard can. Tabs and the rail are
@@ -323,7 +330,8 @@ Only tables, code and charts scroll sideways, inside their own box.
 ## What an app may add
 
 An app's own CSS adds layout (grids, the shape of its workbench) and the few
-components only that app has (PIMS's data-flow diagram, a CodeMirror theme). It:
+components only that app has (PIMS's data-flow diagram, a CodeMirror theme). The
+app's CSS:
 
 * uses only `var(--…)` for colour, font and radius, including inside SVG and any
   JavaScript that sets a colour (read the variable, do not copy the hex);
@@ -347,11 +355,11 @@ components only that app has (PIMS's data-flow diagram, a CodeMirror theme). It:
 
 * **A way back.** `Launchpad` in a demo's top bar is not a link, because a demo
   does not know Launchpad's address. Launchpad could pass it as a variable.
-* **An in-app theme switch.** There is none; the system follows the OS.
+* **An in-app theme switch.** There is none. The system follows the OS.
 
 ## Rollout
 
-All three front ends are on Graphite.
+All three front ends are on Graphite. What changed in each:
 
 | App | What changed |
 |---|---|
@@ -359,10 +367,15 @@ All three front ends are on Graphite.
 | PIMS | Its tokens were renamed to these. It uses the shared top bar, steps, KPI tiles, status bar and notices, and its SQL editor draws on the code tokens |
 | Automated API diagnosis | Had no design system (forced dark navy, Nunito, hard-coded rgba). Rebuilt from the shared cards, health tiles, pills and notices, with a light theme |
 
-The React apps carry copies of `Logo`, `Icon` and `Notice`; the Svelte app has
-`Logo.svelte` and `Notice.svelte`. They are small and carry no colour of their own,
-so a copy cannot drift in look. If a fourth app is added, copy the nearest set.
+Shared components:
 
-`.claude/skills/demo-builder/SKILL.md` tells whoever builds a demo to follow this
-document, and `.github/workflows/design-check.yml` keeps the copies and the
-contrast honest.
+* The React apps carry copies of `Logo`, `Icon` and `Notice`.
+* The Svelte app has `Logo.svelte` and `Notice.svelte`.
+* They are small and carry no colour of their own, so a copy cannot drift in look.
+* If a fourth app is added, copy the nearest set.
+
+Enforcement:
+
+* `.claude/skills/demo-builder/SKILL.md` tells whoever builds a demo to follow this
+  document.
+* `.github/workflows/design-check.yml` keeps the copies and the contrast honest.
