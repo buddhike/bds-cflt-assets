@@ -77,9 +77,42 @@ Confluent Cloud: environment, Standard cluster (AWS), topic `inventory_positions
 
 One image, one binary. `LIGHTNING_ROLE` is `control`, `producer` or `query`.
 
-* **Control** is its own service (not part of a worker) so that scaling workers never restarts the UI, there is one place that holds the rates. It holds state in memory (a replaced task starts from the defaults: loads stopped, default rates, catalogue not loaded).
-* **Workers poll the control** once a second: `POST /internal/heartbeat` with the worker token, carrying their counters, getting back whether to run and their **share** of the rate. Control counts the workers that polled in the last 5 s and tells each `total / workers`. A worker that vanishes is dropped from the count after 5 s, and a new one joins the next second, so the total stays what the operator set while autoscaling adds or removes tasks. **The cap and membership changes:** a worker that control cannot reach stops on its own after **3 s** (`StaleAfter`), and a poll gives up after **1 s** (`PollTimeout`). Control last heard the worker at some moment T; the worker's last good poll is at most `PollTimeout` after T, so it stops by T + 4 s, strictly before control stops counting it (T + 5 s, `aliveFor`) and hands its share to the others. A cut-off worker never adds to the total (a test models this). In the other direction, for up to about **a second** after a task joins or leaves, the total can be above the set rate (the new task is counted at once; the others learn their smaller share at their next poll). The per-task bounds (200 events/s, 1000 queries/s, 512 in flight) hold at all times. A rate under 1 per second per task (for example 1 event/s over 2 producers, 0.5 each) works: the pacer's credit allows one call more than a second of rate. The counts of a heartbeat that did not get through ride on the next one, for up to 30 s. **Rare double count:** a heartbeat that control received but whose reply timed out on the worker's side is counted by control and sent again with the next one, so those counts (a second of events or queries in the UI's rates) appear twice. The CloudWatch latency data is not affected (it does not go through the heartbeat). Workers reach control through the internal ALB (security group rule from the worker group only). The `/internal/` paths refuse a request that came through CloudFront.
-* **Scaling.** Each worker service has ECS service auto scaling on average CPU (target 60 %, min 1, max `producer_max_tasks` 4 and `query_max_tasks` 8), and the rate is split between tasks as above. Max rates (200 events/s, 1000 queries/s) fit one task; the scaling is there for higher bounds and for slow responses (a query in flight for 300 ms at 1000/s means 300 requests in flight). The operator cannot set the task count from the UI: the app has no ECS permissions. Change `*_min_tasks` or the bounds in Terraform to pin a count.
+### Control
+
+* Control is its own service, not part of a worker. Scaling workers therefore never restarts the UI, and one place holds the rates.
+* It holds state in memory. A replaced task starts from the defaults: loads stopped, default rates, catalogue not loaded.
+* Workers reach control through the internal ALB (security group rule from the worker group only).
+* The `/internal/` paths refuse a request that came through CloudFront.
+
+### Workers poll the control
+
+* Workers poll once a second: `POST /internal/heartbeat` with the worker token.
+  * A worker sends its counters.
+  * It gets back whether to run, and its **share** of the rate.
+* Control counts the workers that polled in the last 5 s and tells each `total / workers`.
+* A worker that vanishes is dropped from the count after 5 s. A new one joins the next second.
+* So the total stays what the operator set while autoscaling adds or removes tasks.
+
+**The cap and membership changes:**
+
+* A worker that control cannot reach stops on its own after **3 s** (`StaleAfter`). A poll gives up after **1 s** (`PollTimeout`).
+* Control last heard the worker at some moment T. The worker's last good poll is at most `PollTimeout` after T.
+* So the worker stops by T + 4 s, strictly before control stops counting it (T + 5 s, `aliveFor`) and hands its share to the others.
+* A cut-off worker never adds to the total (a test models this).
+* In the other direction, for up to about **a second** after a task joins or leaves, the total can be above the set rate. The new task is counted at once. The others learn their smaller share at their next poll.
+* The per-task bounds (200 events/s, 1000 queries/s, 512 in flight) hold at all times.
+* A rate under 1 per second per task works (for example 1 event/s over 2 producers, 0.5 each). The pacer's credit allows one call more than a second of rate.
+* The counts of a heartbeat that did not get through ride on the next one, for up to 30 s.
+* **Rare double count:** control may receive a heartbeat whose reply times out on the worker's side. Control counts it, and the worker sends it again with the next one. Those counts (a second of events or queries in the UI's rates) appear twice.
+* The CloudWatch latency data is not affected, because it does not go through the heartbeat.
+
+### Scaling
+
+* Each worker service has ECS service auto scaling on average CPU: target 60 %, min 1, max `producer_max_tasks` 4 and `query_max_tasks` 8.
+* The rate is split between tasks as above.
+* Max rates (200 events/s, 1000 queries/s) fit one task. Scaling is there for higher bounds and for slow responses (a query in flight for 300 ms at 1000/s means 300 requests in flight).
+* The operator cannot set the task count from the UI: the app has no ECS permissions.
+* Change `*_min_tasks` or the bounds in Terraform to pin a count.
 
 ## The data
 
