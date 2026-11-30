@@ -1,9 +1,12 @@
 # EmitAfterGap
 
-A Flink process table function (PTF) for Confluent Cloud. It lets through the first row of
-each `PARTITION BY` key and drops the following ones until `gapSeconds` of wall-clock time
-have passed since it last let one through, so a sustained failure produces one AI report,
-not one per 10-second window. `tf/flink/ai_reports.sql` calls it:
+A Flink process table function (PTF) for Confluent Cloud.
+
+- It lets through the first row of each `PARTITION BY` key.
+- It drops later rows until `gapSeconds` of wall-clock time pass since it last let one through.
+- A sustained failure therefore produces one AI report, not one per 10-second window.
+
+`tf/flink/ai_reports.sql` calls it:
 
 ```sql
 EmitAfterGap(
@@ -13,39 +16,49 @@ EmitAfterGap(
 )
 ```
 
-## Build and release
+## Build
 
 ```sh
 ./build.sh      # test, and build target/emit-after-gap.jar (needs only Docker)
 ```
 
-It runs the tests and builds the jar in a pinned Maven image (Java 17, compiling for
-Java 11, which Confluent Cloud runs). Flink is `provided`: Confluent Cloud supplies it, so
-the jar holds only this class.
+- It runs the tests and builds the jar in a pinned Maven image.
+- The image uses Java 17 and compiles for Java 11, which Confluent Cloud runs.
+- Flink is `provided`, so the jar holds only this class.
 
-You do not publish the jar yourself, and it is not committed. Launchpad's runner has no
-Java, so `.github/workflows/automated-api-diagnosis-udf.yml` does it: on every push to
-`main` or `launchpad` that touches this directory it builds, tests and publishes a GitHub
-release named `emit-after-gap-<hash>`. The hash is of `pom.xml`, `build.sh` and `src/main/**`, computed
-by the Terraform module [`tf/modules/udf-release`](../../tf/modules/udf-release), which the
-workflow runs and Terraform uses too, so they always agree on the name. A release is never
-replaced and nothing has to be committed to say which jar a commit wants: change the source
-and push.
+## Release
 
-The release appears a minute or two after the push. A launch before then fails with a
-message saying the jar is not published yet: launch again when the workflow has finished.
-Do not delete a release: a commit whose source hashes to it needs it.
+You do not publish the jar, and it is not committed. Launchpad's runner has no Java, so a workflow does it.
+
+| Item | Detail |
+|---|---|
+| Workflow | `.github/workflows/automated-api-diagnosis-udf.yml` |
+| Trigger | A push to `main` or `launchpad` that touches this directory |
+| Steps | Build, test, publish a GitHub release |
+| Release name | `emit-after-gap-<hash>` |
+| Hash input | `pom.xml`, `build.sh` and `src/main/**` |
+| Hash source | [`tf/modules/udf-release`](../../tf/modules/udf-release), shared by the workflow and Terraform |
+
+- Both sides use one module, so they always agree on the name.
+- A release is never replaced.
+- Nothing is committed to say which jar a commit wants. Change the source and push.
+- The release appears a minute or two after the push.
+- A launch before then fails with a "jar not published yet" message. Launch again when the workflow finishes.
+- Do not delete a release. A commit whose source hashes to it needs it.
 
 ## Deployment
 
-`tf/ai.tf` does it, as part of the demo. It computes the release tag from this source,
-downloads `emit-after-gap.jar` from that release, uploads it with `confluent_flink_artifact`,
-and the statement from `tf/flink/create_emit_after_gap.sql.tftpl` runs
+`tf/ai.tf` deploys it as part of the demo.
+
+1. It computes the release tag from this source.
+2. It downloads `emit-after-gap.jar` from that release.
+3. It uploads the jar with `confluent_flink_artifact`.
+4. The statement from `tf/flink/create_emit_after_gap.sql.tftpl` runs:
 
 ```sql
 CREATE FUNCTION EmitAfterGap AS 'org.example.EmitAfterGap' USING JAR 'confluent-artifact://<artifact id>'
 ```
 
-Rename the class or package and that file must change too (`contract_test.go` checks). The
-function is registered once per demo, so a new jar reaches a running demo only after
-teardown and a new launch.
+- Renaming the class or package means changing that file too. `contract_test.go` checks.
+- The function is registered once per demo.
+- A new jar reaches a running demo only after teardown and a new launch.
