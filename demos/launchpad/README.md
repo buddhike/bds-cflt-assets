@@ -15,12 +15,13 @@ You need the AWS CLI with credentials, Go 1.26 or later, Node.js and `zip`.
 scripts/deploy.sh --stack-prefix acme
 ```
 
-It prints the site URL and the dashboard URL. CloudFormation reads the Lambda
-code from S3 before it creates anything, so the script first deploys a small
-stack, `<prefix>-launchpad-artifacts` ([artifacts.yaml](artifacts.yaml)), whose bucket
-holds the builds. `--stack-prefix` is required. It starts the name of every stack
-the script makes (`acme-launchpad`), so more than one Launchpad can share an
-account. Useful options:
+It prints the site URL and the dashboard URL.
+
+- CloudFormation reads the Lambda code from S3 before it creates anything.
+- The script therefore first deploys a small stack, `<prefix>-launchpad-artifacts` ([artifacts.yaml](artifacts.yaml)). Its bucket holds the builds.
+- `--stack-prefix` is required. It starts the name of every stack the script makes (`acme-launchpad`), so more than one Launchpad can share an account.
+
+Options:
 
 | Option | Meaning |
 |---|---|
@@ -30,50 +31,41 @@ account. Useful options:
 | `--param DemosPath=launchpad-demos` | The directory whose sub directories are demos. Default `demos` |
 | `--param DemoDeployPolicyArn=arn:...` | Narrow what Terraform may create and change. Default is `AdministratorAccess` |
 
-**The sign-in phone number.** Codes are texted, through SNS, to the number in
-the Secrets Manager secret the stack creates (the `SignInSecretArn` output).
-It holds a placeholder, and nobody can sign in until you replace it. The script
-prints the command:
+**The sign-in phone number.**
+
+- Codes are texted, through SNS, to the number in the Secrets Manager secret the stack creates (the `SignInSecretArn` output).
+- The secret holds a placeholder. Nobody can sign in until you replace it. The script prints the command:
 
 ```sh
 aws secretsmanager put-secret-value --secret-id <SignInSecretArn> --secret-string '+61400000000'
 ```
 
-Use the E.164 form, with the `+` and the country code. Later deploys leave the
-value alone, and the number can be changed at any time, with no deploy. The
-application sends only to the number in the secret. The number a person types is
-compared with it and is never a destination. While SNS's SMS sandbox is on, the number must be
-verified there first (console: End User Messaging, SMS sandbox), or AWS must
-grant production access.
+- Use the E.164 form: the `+` and the country code.
+- Later deploys leave the value alone. You can change the number at any time, with no deploy.
+- The application sends only to the number in the secret. The number a person types is compared with it and is never a destination.
+- While SNS's SMS sandbox is on, verify the number there first (console: End User Messaging, SMS sandbox). Otherwise AWS must grant production access.
 
 **Private repository.** `export GITHUB_TOKEN=...` (read-only contents access)
 before running the script.
 
 ## Use
 
-1. Open the site and enter your phone number. If it is the number in the
-   secret, a six digit code is texted to it, and you enter the code to reach the
-   demos. The page says a code was sent whatever you type, so it never shows
-   whether a number is the right one. A wrong number gets no code. If none comes
-   when it should, look in the API function's log for `Sign-in code not sent`,
-   which names the reason, such as `too_soon`, `sign_in_unavailable` or
-   `sms_failed`, or at the `SignInNotSent` metric on the dashboard. A code works
-   for 10 minutes and 5 guesses, and a new one replaces it.
-2. Save your Confluent Cloud API key under **Confluent Cloud key** if the demo
-   you want needs one.
-3. **Launch** a demo. When it is running, **Open demo** goes to its address.
-   **Tear down** deletes everything it created.
-4. To change a demo that is running, push the change to the branch demos are
-   read from (`main` unless you set `DemosRef`), then click **Update** on its
-   card. The card says when a newer version of that demo is available, and only
-   a change inside the demo's own directory counts, not a push that touches other
-   demos. The repository is read now and then, so right after a push the button
-   may say **Check for update**: pressing it reads the repository, and applies
-   the update if there is one. The update runs `terraform apply` of the new code
-   over the demo that is running, and does not tear it down first. If it fails,
-   **Retry update** tries again with the newest commit, and **Tear down** is still
-   there. Only the person who launched a demo, or the admin, can update it, and a
-   demo that needs Confluent Cloud is updated with the launcher's saved key.
+1. Open the site and enter your phone number.
+   - If it is the number in the secret, a six digit code is texted to it. Enter the code to reach the demos.
+   - A code works for 10 minutes and 5 guesses. A new one replaces it.
+   - The page says a code was sent whatever you type, so it never shows whether a number is the right one. A wrong number gets no code.
+   - If no code comes when it should, look in the API function's log for `Sign-in code not sent`. It names the reason: `too_soon`, `sign_in_unavailable` or `sms_failed`.
+   - The `SignInNotSent` metric on the dashboard shows the same.
+2. Save your Confluent Cloud API key under **Confluent Cloud key** if the demo needs one.
+3. **Launch** a demo. When it is running, **Open demo** goes to its address. **Tear down** deletes everything it created.
+4. To change a running demo, push the change to the branch demos are read from (`main` unless you set `DemosRef`). Then click **Update** on its card.
+   - The card says when a newer version of that demo is available.
+   - Only a change inside the demo's own directory counts, not a push that touches other demos.
+   - The repository is read now and then, so right after a push the button may say **Check for update**. Pressing it reads the repository and applies the update if there is one.
+   - The update runs `terraform apply` of the new code over the running demo. It does not tear it down first.
+   - If it fails, **Retry update** tries again with the newest commit. **Tear down** is still there.
+   - Only the person who launched a demo, or the admin, can update it.
+   - A demo that needs Confluent Cloud is updated with the launcher's saved key.
 
 Everything Launchpad creates carries the tag `launchpad:managed=true`.
 Everything a demo creates is also tagged `launchpad:demo=<id>`.
@@ -106,12 +98,12 @@ And it reads this output:
 |---|---|---|
 | `launchpad_url` | yes | Where the user goes to use the demo. An empty string is allowed |
 
-Do not declare a `backend`. Launchpad uses an S3 backend and keeps state at
-`demos/<id>/terraform.tfstate` in the state bucket. Runs are limited to 15
-minutes per Lambda invocation, but Launchpad resumes them, so a slow `apply` is
-fine. Make sure `apply` and `destroy` are safe to repeat. An update is a new `apply`
-over the live resources, so check `terraform plan` for changes that destroy and
-create a resource before you merge a change to a demo that people have running.
+Do not declare a `backend`. Launchpad uses an S3 backend and keeps state at `demos/<id>/terraform.tfstate` in the state bucket.
+
+- Each Lambda invocation runs for at most 15 minutes. Launchpad resumes runs, so a slow `apply` is fine.
+- Make `apply` and `destroy` safe to repeat.
+- An update is a new `apply` over the live resources.
+- Before you merge a change to a demo that people have running, check `terraform plan` for changes that destroy and create a resource.
 
 ## Develop
 
