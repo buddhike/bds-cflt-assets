@@ -39,12 +39,27 @@ Sources are Confluent's documentation pages under `https://docs.confluent.io/clo
 
 ### Not documented (no assumption is made)
 
-1. **How a key schema's fields appear as columns**, and whether `WHERE sku = ...` on a key field or a value field uses an index or scans. The docs list "key lookups" without saying how a composite or raw key is addressed. The demo therefore keeps `sku`, `location_id` and `quantity` as ordinary **value** columns and uses a **raw string key** (`<sku>|<location_id>`), and queries filter on the value columns. Whether the by-SKU query is index-accelerated is exactly what the latency graph will show. If Confluent documents a way to address a composite key (or a secondary index), the query text in `internal/lightning/queries.go` is the one place to change.
+1. **How a key schema's fields appear as columns**, and whether `WHERE sku = ...` on a key field or a value field uses an index or scans.
+   * The docs list "key lookups" without saying how a composite or raw key is addressed.
+   * The demo therefore keeps `sku`, `location_id` and `quantity` as ordinary **value** columns, and uses a **raw string key** (`<sku>|<location_id>`). Queries filter on the value columns.
+   * Whether the by-SKU query is index-accelerated is exactly what the latency graph will show.
+   * If Confluent documents a way to address a composite key (or a secondary index), change the query text in `internal/lightning/queries.go`, the one place for it.
 2. **Whether enabling a table backfills records already in the topic.** The UI therefore only allows loading the catalogue when the table is ACTIVE.
-3. **The numeric rate limit**, the **maximum SQL length** and the size of an `IN` list. **Found against a live table: an `IN` list of about 500 locations, and 28 lists of 20 joined with `OR`, were both refused with 400 `QE_UNSUPPORTED_SUBQUERY` ("Subquery expressions are not supported"). The owner's reading of the documentation is that an `IN` list takes at most 20 values and that `OR` cannot raise the total, so every `by_locations` query names exactly 20 locations in one `IN` list (`LocationsPerQuery` in `queries.go`). This limit is not yet in the verified table above; to be confirmed on the next run.** Errors are counted per scenario, so a limit shows as an error rate.
+3. **The numeric rate limit**, the **maximum SQL length** and the size of an `IN` list.
+   * **Found against a live table: an `IN` list of about 500 locations, and 28 lists of 20 joined with `OR`, were both refused with 400 `QE_UNSUPPORTED_SUBQUERY` ("Subquery expressions are not supported").**
+   * **The owner's reading of the documentation is that an `IN` list takes at most 20 values and that `OR` cannot raise the total. So every `by_locations` query names exactly 20 locations in one `IN` list (`LocationsPerQuery` in `queries.go`).**
+   * **This limit is not yet in the verified table above. To be confirmed on the next run.**
+   * Errors are counted per scenario, so a limit shows as an error rate.
 4. How long enabling and deleting take (documented only as "several minutes").
-5. **Whether the provider waits for the table to be ACTIVE** before `terraform apply` returns. The resource has create and delete timeouts, which suggests it waits, but nothing says so. The control task reads the phase and the UI gates the loads on ACTIVE either way.
-6. **Which role reads a table's status** (the list `GET /rtce/v1/rtce-topics`; the by-name read is refused). The documents list the roles that manage and that query, not that view. **Found against a live account: `CloudClusterAdmin` on the cluster, with the list call.** `DeveloperRead` on the topic and on every topic of the cluster answered 403 (with a Cloud key, then a Global key). The control task reads it with a **Global** key of a separate `status` service account that has `CloudClusterAdmin` on the cluster; if the read answers 403 the UI shows the error and never opens the gate. See the first-launch checklist.
+5. **Whether the provider waits for the table to be ACTIVE** before `terraform apply` returns.
+   * The resource has create and delete timeouts, which suggests it waits, but nothing says so.
+   * The control task reads the phase and the UI gates the loads on ACTIVE either way.
+6. **Which role reads a table's status** (the list `GET /rtce/v1/rtce-topics`; the by-name read is refused). The documents list the roles that manage and that query, not that view.
+   * **Found against a live account: `CloudClusterAdmin` on the cluster, with the list call.**
+   * `DeveloperRead` on the topic and on every topic of the cluster answered 403 (with a Cloud key, then a Global key).
+   * The control task reads it with a **Global** key of a separate `status` service account that has `CloudClusterAdmin` on the cluster.
+   * If the read answers 403, the UI shows the error and never opens the gate.
+   * See the first-launch checklist.
 7. **Whether the topic can be deleted the moment the table's delete returns.** Terraform destroys the table first (the workers wait on it, it waits on the topic), then a `time_sleep` of 60 s, then the topic.
 8. Cost: only "usage-based billing" (compute, scanned bytes, storage). Scanned bytes grow with query rate and with how many rows a query scans.
 
