@@ -28,7 +28,7 @@ const UserAgent = "lightning-inventory-demo/1"
 const (
 	// MaxCount bounds every per-heartbeat count.
 	MaxCount = 10_000_000
-	// MaxRows bounds the rows counted in one heartbeat (2000 rows x 1000 queries x seconds).
+	// MaxRows bounds the rows counted in one heartbeat (at most 50 rows x 1000 queries x seconds, rounded up generously).
 	MaxRows = 10_000_000_000
 )
 

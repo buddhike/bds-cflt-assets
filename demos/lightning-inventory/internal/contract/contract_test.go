@@ -198,8 +198,8 @@ func TestBounds(t *testing.T) {
 	if worker.MaxEventsPerSec != 200 || worker.DefaultEventsPerSec != 10 || worker.MaxQueriesPerSec != 1000 || worker.DefaultQueriesPerSec != 50 {
 		t.Error("rate bounds changed: update the design doc, CLAUDE.md and the brief's numbers together")
 	}
-	if worker.MaxLocationsPerQuery != 2000 {
-		t.Error("a by_locations query takes up to 2000 locations")
+	if worker.MaxLocationsPerQuery != 50 {
+		t.Error("a by_locations query takes up to 50 locations")
 	}
 	if !regexp.MustCompile(`variable "partitions"[^}]*default\s*=\s*6`).MatchString(readFile(t, "../../tf/variables.tf")) {
 		t.Error("the topic has 6 partitions")

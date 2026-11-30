@@ -187,12 +187,12 @@
                 <pre class="mono"><code>{state.sample_queries[sc]}</code></pre>
               </div>
             {/each}
-            <span class="hint">Example values. A by-locations query lists 1 to 2000 locations, in <code>IN</code> lists of at most 19 joined with <code>OR</code>.</span>
+            <span class="hint">Example values. A by-locations query lists 1 to 50 locations, in <code>IN</code> lists of at most 19 joined with <code>OR</code>.</span>
           </div>
         {/if}
         {#if latencyError}<Notice tone="warn" title="Charts.">{latencyError}</Notice>{/if}
         <Chart title="By SKU: all locations of one SKU" series={latency?.by_sku} windowMinutes={minutes} now={latencyNow} />
-        <Chart title="By locations: one SKU at 1 to 2000 locations" series={latency?.by_locations} windowMinutes={minutes} now={latencyNow} />
+        <Chart title="By locations: one SKU at 1 to 50 locations" series={latency?.by_locations} windowMinutes={minutes} now={latencyNow} />
 
         <section class="panel">
           <div class="panel-head">

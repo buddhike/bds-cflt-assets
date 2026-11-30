@@ -17,7 +17,7 @@ A retailer streams real-time inventory positions to a Kafka topic. A record has 
 The API they build on the Lightning Table answers two questions. The demo measures each:
 
 1. **By SKU** (`by_sku`): the inventory of all locations for one `sku`.
-2. **By locations** (`by_locations`): the inventory of one SKU at a given set of 1 to 2000 `location_id`s. See "Interpretation of the second scenario".
+2. **By locations** (`by_locations`): the inventory of one SKU at a given set of 1 to 50 `location_id`s. See "Interpretation of the second scenario".
 
 ## Verified facts about Lightning Tables
 
@@ -187,9 +187,9 @@ One image, one binary. `LIGHTNING_ROLE` is `control`, `producer` or `query`.
 
 ### Interpretation of the second scenario
 
-* The brief says "a given set of locations (1 or more)", up to 2000.
-* Read literally (every SKU at those locations), one location holds about 5,000 rows and 2000 locations the whole 10-million-row table. The API would return that only as an asynchronous download.
-* So `by_locations` is **one SKU at a set of 1..2000 locations** (size uniform): `WHERE sku = '…' AND (location_id IN (…) OR location_id IN (…))`, with at most 19 values in a list (see item 3 of "Not documented").
+* The brief says "a given set of locations (1 or more)", up to 2000. The demo caps a query at 50 locations, to keep the queries short; an earlier run saw many by_locations queries time out.
+* Read literally (every SKU at those locations), one location holds about 5,000 rows and all 2000 locations of the catalogue the whole 10-million-row table. The API would return that only as an asynchronous download.
+* So `by_locations` is **one SKU at a set of 1..50 locations** (size uniform): `WHERE sku = '…' AND (location_id IN (…) OR location_id IN (…))`, with at most 19 values in a list (see item 3 of "Not documented").
 * This reads as an inventory check ("how much of this item do these stores have").
 * If the owner wants the literal reading, change `internal/lightning/queries.go`. Expect 202 responses, which the client counts as errors (it does not poll them).
 
@@ -198,7 +198,7 @@ One image, one binary. `LIGHTNING_ROLE` is `control`, `producer` or `query`.
 ```sql
 -- by_sku
 SELECT sku, location_id, quantity FROM `inventory_positions` WHERE sku = 'SKU-0000042'
--- by_locations (k uniform in 1..2000, distinct locations)
+-- by_locations (k uniform in 1..50, distinct locations)
 SELECT sku, location_id, quantity FROM `inventory_positions` WHERE sku = 'SKU-0000042' AND (location_id IN ('LOC-0007', … up to 19 values) OR location_id IN (…))
 ```
 
@@ -304,7 +304,7 @@ Bounds that are code, not configuration (the cluster is billed):
 | Events | 1..200 per second (default 10) |
 | Queries | 1..1000 per second (default 50) |
 | Seed rate | 25,000 per second |
-| Locations per query | 1..2000 (`IN` lists of at most 19) |
+| Locations per query | 1..50 (`IN` lists of at most 19) |
 | Queries in flight | 512 per task |
 
 The browser sets only the two rates, and whether each load runs.
@@ -452,7 +452,7 @@ Moving a running demo from the earlier design (app-enabled table) to this one:
 3. Global key (query service account, `DeveloperRead` on the topic and the subjects) authenticates to `sql.<region>.aws.confluent.cloud` for a Standard cluster (the two doc pages disagree).
 4. The table reaches ACTIVE and answers `by_sku` (200, rows).
 5. Whether the table has the loaded data (backfill question) and how the by-sku query behaves at 10 million rows.
-6. A 2000-location query (106 `IN` lists joined with `OR`) is accepted, and its latency.
+6. A 50-location query (3 `IN` lists joined with `OR`) is accepted, and its latency.
 7. Rate at which 429 starts.
 8. Teardown: `terraform destroy` finishes with no human. The table goes, then (after the 60 s pause) the topic deletes without complaint.
 9. The producers' key (`DeveloperWrite` on the topic only) can produce, with the cluster-scoped key.

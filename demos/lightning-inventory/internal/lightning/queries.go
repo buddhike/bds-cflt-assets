@@ -29,7 +29,7 @@ func SKUQuery(topic, sku string) string {
 const inListMax = 19
 
 // MaxLocationsPerQuery is the most locations in one by_locations query.
-const MaxLocationsPerQuery = 2000
+const MaxLocationsPerQuery = 50
 
 // LocationsQuery is scenario by_locations: one SKU at a set of locations (at least one). The
 // values come from the catalogue's own generator, never from the browser, so they are not

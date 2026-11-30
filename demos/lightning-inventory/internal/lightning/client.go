@@ -116,7 +116,7 @@ type queryOptions struct {
 	ResultFormat  string `json:"result_format"`
 }
 
-// MaxResultRows caps a response: by_locations returns at most 2000 rows.
+// MaxResultRows caps a response, with headroom: by_locations returns at most 50 rows.
 const MaxResultRows = 2500
 
 // Query runs sql and returns how many rows came back. It reads the whole body, so the
