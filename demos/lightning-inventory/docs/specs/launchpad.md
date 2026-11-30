@@ -104,10 +104,40 @@ SELECT sku, location_id, quantity FROM `inventory_positions` WHERE sku = 'SKU-00
 SELECT sku, location_id, quantity FROM `inventory_positions` WHERE sku = 'SKU-0000042' AND location_id IN ('LOC-0007', … 20 values)
 ```
 
-* **Latency is client-side**: from the moment the query worker starts the HTTP request to the moment the whole response body has been read, in a task in the same AWS region as the cluster. Only HTTP 200 responses count as latency samples. 429, other 4xx/5xx, network errors and 202 (asynchronous result, not followed) count as `Errors`; a query the worker could not start because its in-flight cap (512 per task) was full counts as `Dropped`. Pacing is open-loop, so a slow table does not slow the load down.
-* **Published to CloudWatch** every second by each query task: namespace `LightningInventory/<demo name>` (one per deployment), dimension `Scenario` = `by_sku` or `by_locations`, metric `Latency` (Milliseconds) as `Values`/`Counts` (latencies rounded to a 5 % log scale, so at most 150 distinct values), `StorageResolution = 1`; `Errors` and `Dropped` (Count) when non-zero. **Deviation from the brief**: it asked to capture p50, p95 and p99 as the metric. Publishing the latency *distribution* lets CloudWatch compute p50, p95 and p99 over the samples of **all tasks together** for each 1 s period, which averaging per-task percentiles cannot do correctly once the service scales; the UI asks CloudWatch for `p50`, `p95`, `p99` and `SampleCount` at `Period = 1`. The 5 % rounding is the resolution of the percentiles.
-* **The UI charts** come from `GetMetricData` through the control service (the browser never talks to AWS): last 5, 15 or 60 minutes at 1 s. CloudWatch keeps 1 s data for 3 hours, and shows a sample a few seconds after it happened.
-* **Confluent's own metrics** (compute CCU minutes, bytes scanned, storage bytes for this table) are fetched from the Metrics API once a minute at 1-minute granularity and shown **separately** in a "Reported by Confluent" panel. They are usage, not latency, and arrive minutes late.
+### Latency
+
+* **Latency is client-side.** It runs from the moment the query worker starts the HTTP request to the moment the whole response body has been read. The task runs in the same AWS region as the cluster.
+* Only HTTP 200 responses count as latency samples.
+* These count as `Errors`: 429, other 4xx/5xx, network errors, and 202 (asynchronous result, not followed).
+* A query the worker could not start because its in-flight cap (512 per task) was full counts as `Dropped`.
+* Pacing is open-loop, so a slow table does not slow the load down.
+
+### Published to CloudWatch
+
+Each query task publishes every second:
+
+| Item | Value |
+|---|---|
+| Namespace | `LightningInventory/<demo name>` (one per deployment) |
+| Dimension | `Scenario` = `by_sku` or `by_locations` |
+| `Latency` (Milliseconds) | `Values`/`Counts`, latencies rounded to a 5 % log scale (so at most 150 distinct values), `StorageResolution = 1` |
+| `Errors`, `Dropped` (Count) | Published when non-zero |
+
+* **Deviation from the brief**: it asked to capture p50, p95 and p99 as the metric.
+* Publishing the latency *distribution* lets CloudWatch compute p50, p95 and p99 over the samples of **all tasks together** for each 1 s period.
+* Averaging per-task percentiles cannot do this correctly once the service scales.
+* The UI asks CloudWatch for `p50`, `p95`, `p99` and `SampleCount` at `Period = 1`.
+* The 5 % rounding is the resolution of the percentiles.
+
+### Charts and Confluent's metrics
+
+* **The UI charts** come from `GetMetricData` through the control service. The browser never talks to AWS.
+  * Ranges: last 5, 15 or 60 minutes at 1 s.
+  * CloudWatch keeps 1 s data for 3 hours, and shows a sample a few seconds after it happened.
+* **Confluent's own metrics** (compute CCU minutes, bytes scanned, storage bytes for this table):
+  * Fetched from the Metrics API once a minute at 1-minute granularity.
+  * Shown **separately** in a "Reported by Confluent" panel.
+  * They are usage, not latency, and arrive minutes late.
 
 ## Setup, in order
 
