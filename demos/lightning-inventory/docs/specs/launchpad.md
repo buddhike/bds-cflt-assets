@@ -111,12 +111,23 @@ SELECT sku, location_id, quantity FROM `inventory_positions` WHERE sku = 'SKU-00
 
 ## Setup, in order
 
-1. Terraform: environment (with Schema Registry), Standard cluster, then **five service accounts** (provisioner, producer, query, status, control) with their role bindings, and their keys: the provisioner's Kafka and Schema Registry keys (Terraform only), the producers' Kafka key, the query tasks' **Global** key, the control task's **Global** key (status account, the table's status) and **Cloud** key (control account, the Metrics API); a 30 s wait for the provisioner's keys to take effect.
+1. Terraform creates the environment (with Schema Registry) and the Standard cluster.
+   * Then five service accounts (provisioner, producer, query, status, control) with their role bindings.
+   * Then their keys:
+     * The provisioner's Kafka and Schema Registry keys (Terraform only).
+     * The producers' Kafka key.
+     * The query tasks' **Global** key.
+     * The control task's **Global** key (status account, the table's status) and **Cloud** key (control account, the Metrics API).
+   * A 30 s wait for the provisioner's keys to take effect.
 2. The value schema, then the topic (6 partitions, compact), both with the provisioner's keys.
-3. The role bindings scoped to the topic and the other keys, a 30 s wait for those keys.
+3. The role bindings scoped to the topic and the other keys, then a 30 s wait for those keys.
 4. **The Lightning Table** (`confluent_rtce_topic`, create timeout 30 min).
-5. AWS: network, load balancer, CloudFront, secrets, IAM, log group, ECS cluster. The control service (waits for `/healthz`) can start as soon as the keys are usable; the producer and query services wait for the table.
-6. The control task polls the table's phase (every 5 s until ACTIVE, then every 30 s) and shows it. The operator waits for ACTIVE (a few minutes, unless Terraform already waited), clicks **Load catalogue**, then starts the events and the queries.
+5. AWS: network, load balancer, CloudFront, secrets, IAM, log group, ECS cluster.
+   * The control service (waits for `/healthz`) can start as soon as the keys are usable.
+   * The producer and query services wait for the table.
+6. The control task polls the table's phase (every 5 s until ACTIVE, then every 30 s) and shows it.
+   * The operator waits for ACTIVE (a few minutes, unless Terraform already waited).
+   * The operator clicks **Load catalogue**, then starts the events and the queries.
 
 ## Teardown (no hook)
 
