@@ -73,6 +73,8 @@ The rest of `internal/` is what the programs share:
 
 ## DynamoDB (single table `pk`/`sk`)
 
+The table holds these items:
+
 | pk | sk | Attributes |
 |---|---|---|
 | `USER#<email>` | `PROFILE` | `role` (`admin`), `createdAt`. Only the owner has one |
@@ -83,31 +85,53 @@ The rest of `internal/` is what the programs share:
 | `CATALOG` | `META` | `refreshedAt`, `ref` |
 | `DEMO#<id>` | `STATE` | `status`, `runId`, `ref`, `version`, `prevRef`, `prevVersion`, `prevPath`, `prevNeedsConfluent`, `launchedBy`, `credsOwner`, `url`, `error`, `logTail`, `resumes`, `updatedAt` |
 
-Time to live (`ttl`) is enabled on the table, so OTPs and sessions expire.
-Reads of an expired item must still check `ttl` because deletion is lazy.
+* Time to live (`ttl`) is enabled on the table, so OTPs and sessions expire.
+* Deletion is lazy, so a read of an expired item must still check `ttl`.
 
 ## Sign in
 
-1. `POST /api/auth/start {phone}`: the page asks for the owner's phone number.
-   The number is normalised (spaces, dashes, dots and brackets dropped) and must
-   be E.164, or the answer is `400 invalid_number`. That check looks only at the
-   input. The API then reads the number from the secret `SIGN_IN_SECRET` (E.164,
-   as a plain string or a one-entry JSON object) and compares it in constant
-   time. Only on a match does it make a 6 digit OTP and publish it to the
-   secret's number with SNS, as a transactional message. **The answer is always
-   `202 {sent: true}`**, so it cannot be used to find the number. A wrong number,
-   a limit (30 s between sends, 10 per hour), a secret that is not set up, a
-   failed send and a crash all end the same way. The reason is logged and counted
-   in `SignInNotSent{reason}`. The number is never logged.
-2. `POST /api/auth/verify {otp}`: the OTP is valid for 10 minutes and 5
-   guesses. Stored as `HMAC-SHA256(salt, otp)`, compared in constant time.
-   On success the owner's profile is created if it is missing (`admin`) and a
-   session is created for `SuperUserEmail`.
-3. The session is an opaque 32 byte token in an `HttpOnly; Secure;
-   SameSite=Strict` cookie. Only its hash is stored. Mutating calls also
-   require the `X-Launchpad: 1` header.
+### `POST /api/auth/start {phone}`
+
+The page asks for the owner's phone number.
+
+1. Normalise the number: drop spaces, dashes, dots and brackets.
+2. Require E.164, or answer `400 invalid_number`. This check looks only at the
+   input.
+3. Read the number from the secret `SIGN_IN_SECRET`. It is E.164, as a plain
+   string or a one-entry JSON object.
+4. Compare the two in constant time.
+5. Only on a match, make a 6 digit OTP. Publish it to the secret's number with
+   SNS, as a transactional message.
+
+**The answer is always `202 {sent: true}`**, so it cannot be used to find the
+number. These cases all end the same way:
+
+* a wrong number
+* a limit (30 s between sends, 10 per hour)
+* a secret that is not set up
+* a failed send
+* a crash
+
+The reason is logged and counted in `SignInNotSent{reason}`. The number is never
+logged.
+
+### `POST /api/auth/verify {otp}`
+
+* The OTP is valid for 10 minutes and 5 guesses.
+* It is stored as `HMAC-SHA256(salt, otp)` and compared in constant time.
+* On success, the API creates the owner's profile if it is missing (`admin`).
+  It then creates a session for `SuperUserEmail`.
+
+### The session
+
+* The session is an opaque 32 byte token in an `HttpOnly; Secure;
+  SameSite=Strict` cookie.
+* Only the token's hash is stored.
+* Mutating calls also require the `X-Launchpad: 1` header.
 
 ## HTTP API
+
+The routes, and who may call each:
 
 | Method and path | Who | Does |
 |---|---|---|
@@ -121,10 +145,13 @@ Reads of an expired item must still check `ttl` because deletion is lazy.
 | `POST /api/demos/{id}/update` | launcher or admin | re-read the repository, then start `terraform apply` of the new commit on a running demo |
 | `POST /api/demos/{id}/teardown` | launcher or admin | start `terraform destroy` |
 
-Each demo in `GET /api/demos` and `GET /api/demos/{id}` has a `state` that, besides
-the stored fields, says `canUpdate` (the user may update it, as for teardown) and
-`updateAvailable` (the demo is `running` or `update_failed`, follows the
-interface, and its `version` is behind the catalog's), which is what the page uses to offer an update.
+Each demo in `GET /api/demos` and `GET /api/demos/{id}` has a `state`. Besides
+the stored fields, it carries two flags:
+
+* `canUpdate`: the user may update the demo, as for teardown.
+* `updateAvailable`: the demo is `running` or `update_failed`, follows the
+  interface, and its `version` is behind the catalog's. The page uses it to offer
+  an update.
 
 ## Demo lifecycle
 
