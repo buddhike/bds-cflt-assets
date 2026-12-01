@@ -160,15 +160,22 @@ The routes, and who may call each:
 The routes without an instance act on `default`. They keep a page that was
 opened before instances existed working.
 
-A call that names an instance that is not deployed answers `404`, except
-`launch` of `default`, which creates it.
+A call that names an instance that is not deployed answers `404`, including an
+instance id that Launchpad could not have made. The one exception is `launch` of
+`default`, which creates it. `GET /api/demos/{id}` names no instance and answers
+`200` with a `null` `state` when `default` is not deployed.
 
-Each demo in `GET /api/demos` and `GET /api/demos/{id}` has:
+`POST /api/demos/{id}/instances` answers `400 invalid_label` for a label that is
+not text, is over 40 characters or has a control character. It answers `409
+too_many_instances` when the demo has 5.
+
+Each demo in `GET /api/demos`, `GET /api/demos/{id}` and the answers of the
+routes above has:
 
 * `instances`: the state of every instance, oldest first, without log tails
-* `state`: the state of the instance the route names, with its log tail on a
-  `GET` of one demo. A route that names none gets `default`. It is `null` if
-  that instance is not deployed.
+* `state`: the state of the instance the route names, with its log tail. A route
+  that names none gets `default`. In `GET /api/demos` it has no log tail. It is
+  `null` if `default` is not deployed
 
 Each state carries its `instance` and `label`. Besides the stored fields, it
 carries two flags:

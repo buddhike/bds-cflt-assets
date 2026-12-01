@@ -87,6 +87,11 @@ var routes = []route{
 	newRoute("POST", "/demos/{id}/launch", launch),
 	newRoute("POST", "/demos/{id}/update", update),
 	newRoute("POST", "/demos/{id}/teardown", teardown),
+	newRoute("POST", "/demos/{id}/instances", newInstance),
+	newRoute("GET", "/demos/{id}/instances/{instance}", getDemo),
+	newRoute("POST", "/demos/{id}/instances/{instance}/launch", launch),
+	newRoute("POST", "/demos/{id}/instances/{instance}/update", update),
+	newRoute("POST", "/demos/{id}/instances/{instance}/teardown", teardown),
 }
 
 var placeholder = regexp.MustCompile(`\{(\w+)\}`)
@@ -268,6 +273,10 @@ func deleteCredentials(ctx context.Context, svc *services.Services, req *Request
 // --- demos ---------------------------------------------------------------
 
 type stateView struct {
+	// Instance and Label say which of the demo's instances this is.
+	Instance    string  `json:"instance"`
+	Label       string  `json:"label"`
+	CreatedAt   int64   `json:"createdAt"`
 	Status      string  `json:"status"`
 	URL         string  `json:"url"`
 	Error       string  `json:"error"`
@@ -276,29 +285,52 @@ type stateView struct {
 	UpdatedAt   int64   `json:"updatedAt"`
 	Ref         string  `json:"ref"`
 	CanTearDown bool    `json:"canTearDown"`
-	// CanUpdate is whether the user may update the demo. It is who may tear it down.
+	// CanUpdate is whether the user may update the instance. It is who may tear it down.
 	CanUpdate bool `json:"canUpdate"`
-	// UpdateAvailable is whether a running demo, or one whose update failed, is behind the catalog.
+	// UpdateAvailable is whether a running instance, or one whose update failed, is behind the catalog.
 	UpdateAvailable bool `json:"updateAvailable"`
 }
 
 type demoView struct {
-	ID             string     `json:"id"`
-	Name           string     `json:"name"`
-	Description    string     `json:"description"`
-	Tags           []string   `json:"tags"`
-	Ref            string     `json:"ref"`
-	Latest         bool       `json:"latest"`
-	Valid          bool       `json:"valid"`
-	Problems       []string   `json:"problems"`
-	NeedsConfluent bool       `json:"needsConfluent"`
-	State          *stateView `json:"state"`
+	ID             string   `json:"id"`
+	Name           string   `json:"name"`
+	Description    string   `json:"description"`
+	Tags           []string `json:"tags"`
+	Ref            string   `json:"ref"`
+	Latest         bool     `json:"latest"`
+	Valid          bool     `json:"valid"`
+	Problems       []string `json:"problems"`
+	NeedsConfluent bool     `json:"needsConfluent"`
+	// State is the instance the route names, or the default one if it names none. A page opened
+	// before instances existed reads only this.
+	State *stateView `json:"state"`
+	// Instances is every instance of the demo, oldest first, without log tails.
+	Instances []stateView `json:"instances"`
 }
 
-func newDemoView(user *users.User, demo catalog.Demo, state *runs.Public, withLog bool) demoView {
+func newStateView(user *users.User, demo *catalog.Demo, state *runs.Public, withLog bool) *stateView {
+	if state == nil {
+		return nil
+	}
+	view := &stateView{
+		Instance: state.Instance, Label: state.Label, CreatedAt: state.CreatedAt,
+		Status: state.Status, URL: state.URL, Error: state.Error, LaunchedBy: state.LaunchedBy,
+		UpdatedAt: state.UpdatedAt, Ref: state.Ref,
+		CanTearDown: user.Role == users.Admin || user.Email == state.LaunchedBy,
+	}
+	view.CanUpdate = view.CanTearDown
+	view.UpdateAvailable = (state.Status == runs.Running || state.Status == runs.UpdateFailed) && demo.Valid && runs.Behind(state.Version, state.Ref, demo)
+	if withLog {
+		view.LogTail = &state.LogTail
+	}
+	return view
+}
+
+// newDemoView is a demo with its instances. state is the one that carries the log tail if withLog.
+func newDemoView(user *users.User, demo catalog.Demo, instances []*runs.Public, state *runs.Public, withLog bool) demoView {
 	view := demoView{
 		ID: demo.ID, Name: demo.Name, Description: demo.Description, Tags: demo.Tags, Ref: demo.Ref, Latest: demo.Latest, Valid: demo.Valid,
-		Problems: demo.Problems, NeedsConfluent: demo.NeedsConfluent,
+		Problems: demo.Problems, NeedsConfluent: demo.NeedsConfluent, Instances: []stateView{},
 	}
 	if view.Problems == nil {
 		view.Problems = []string{}
@@ -306,25 +338,17 @@ func newDemoView(user *users.User, demo catalog.Demo, state *runs.Public, withLo
 	if view.Tags == nil { // a demo cached before tags existed
 		view.Tags = []string{}
 	}
-	if state != nil {
-		view.State = &stateView{
-			Status: state.Status, URL: state.URL, Error: state.Error, LaunchedBy: state.LaunchedBy,
-			UpdatedAt: state.UpdatedAt, Ref: state.Ref,
-			CanTearDown: user.Role == users.Admin || user.Email == state.LaunchedBy,
-		}
-		view.State.CanUpdate = view.State.CanTearDown
-		view.State.UpdateAvailable = (state.Status == runs.Running || state.Status == runs.UpdateFailed) && demo.Valid && runs.Behind(state.Version, state.Ref, &demo)
-		if withLog {
-			view.State.LogTail = &state.LogTail
-		}
+	for _, p := range instances {
+		view.Instances = append(view.Instances, *newStateView(user, &demo, p, false))
 	}
+	view.State = newStateView(user, &demo, state, withLog)
 	return view
 }
 
-// defaultInstance is the default one of a demo's instances, or nil if it has none.
-func defaultInstance(list []*runs.Public) *runs.Public {
+// pick is the instance of a list with this id, or nil.
+func pick(list []*runs.Public, instance string) *runs.Public {
 	for _, p := range list {
-		if p.Instance == runs.Default {
+		if p.Instance == instance {
 			return p
 		}
 	}
@@ -346,7 +370,7 @@ func demoList(ctx context.Context, svc *services.Services, user *users.User, for
 	}
 	views := make([]demoView, len(demos))
 	for i, d := range demos {
-		views[i] = newDemoView(user, d, defaultInstance(instances[d.ID]), false)
+		views[i] = newDemoView(user, d, instances[d.ID], pick(instances[d.ID], runs.Default), false)
 	}
 	return Response{Status: 200, Body: map[string][]demoView{"demos": views}}, nil
 }
@@ -367,19 +391,43 @@ func refreshDemos(ctx context.Context, svc *services.Services, req *Request, _ m
 	return demoList(ctx, svc, user, true)
 }
 
-func demoResponse(ctx context.Context, svc *services.Services, user *users.User, id string) (Response, error) {
-	demo, err := catalog.Get(ctx, svc, id)
+// instanceOf is the instance a route names, or the default if it names none.
+func instanceOf(params map[string]string) (string, error) {
+	instance, named := params["instance"]
+	if !named {
+		return runs.Default, nil
+	}
+	if !runs.ValidInstance(instance) {
+		return "", apperr.NotFound("The demo is not deployed")
+	}
+	return instance, nil
+}
+
+// targetOf is the deployment a route names.
+func targetOf(params map[string]string) (runs.Target, error) {
+	instance, err := instanceOf(params)
+	return runs.Target{Demo: params["id"], Instance: instance}, err
+}
+
+// demoResponse answers with the demo, its instances, and the log of the instance asked about. It is
+// a 404 if that instance is not deployed and the route named it.
+func demoResponse(ctx context.Context, svc *services.Services, user *users.User, t runs.Target, named bool) (Response, error) {
+	demo, err := catalog.Get(ctx, svc, t.Demo)
 	if err != nil {
 		return Response{}, err
 	}
 	if demo == nil {
 		return Response{}, apperr.NotFound("No such demo")
 	}
-	state, err := runs.GetRaw(ctx, svc, runs.DefaultOf(demo.ID))
+	all, err := runs.InstancesFor(ctx, svc, []string{demo.ID})
 	if err != nil {
 		return Response{}, err
 	}
-	return Response{Status: 200, Body: newDemoView(user, *demo, state.Public(), true)}, nil
+	state := pick(all[demo.ID], t.ID())
+	if state == nil && named {
+		return Response{}, apperr.NotFound("The demo is not deployed")
+	}
+	return Response{Status: 200, Body: newDemoView(user, *demo, all[demo.ID], state, true)}, nil
 }
 
 func getDemo(ctx context.Context, svc *services.Services, req *Request, params map[string]string) (Response, error) {
@@ -387,7 +435,12 @@ func getDemo(ctx context.Context, svc *services.Services, req *Request, params m
 	if err != nil {
 		return Response{}, err
 	}
-	return demoResponse(ctx, svc, user, params["id"])
+	t, err := targetOf(params)
+	if err != nil {
+		return Response{}, err
+	}
+	_, named := params["instance"]
+	return demoResponse(ctx, svc, user, t, named)
 }
 
 func launch(ctx context.Context, svc *services.Services, req *Request, params map[string]string) (Response, error) {
@@ -395,10 +448,37 @@ func launch(ctx context.Context, svc *services.Services, req *Request, params ma
 	if err != nil {
 		return Response{}, err
 	}
-	if _, err := runs.RequestLaunch(ctx, svc, runs.DefaultOf(params["id"]), user.Email); err != nil {
+	t, err := targetOf(params)
+	if err != nil {
 		return Response{}, err
 	}
-	return demoResponse(ctx, svc, user, params["id"])
+	if _, err := runs.RequestLaunch(ctx, svc, t, user.Email); err != nil {
+		return Response{}, err
+	}
+	return demoResponse(ctx, svc, user, t, false)
+}
+
+// newInstance launches a new instance of a demo. The body may carry a label.
+func newInstance(ctx context.Context, svc *services.Services, req *Request, params map[string]string) (Response, error) {
+	user, err := requireUser(ctx, svc, req)
+	if err != nil {
+		return Response{}, err
+	}
+	body, err := req.JSON()
+	if err != nil {
+		return Response{}, err
+	}
+	label := ""
+	if v, ok := body["label"]; ok && v != nil {
+		if label, ok = v.(string); !ok {
+			return Response{}, apperr.BadRequest("invalid_label", "The label must be text")
+		}
+	}
+	started, err := runs.RequestNewInstance(ctx, svc, params["id"], label, user.Email)
+	if err != nil {
+		return Response{}, err
+	}
+	return demoResponse(ctx, svc, user, runs.Target{Demo: params["id"], Instance: started.Instance}, false)
 }
 
 func teardown(ctx context.Context, svc *services.Services, req *Request, params map[string]string) (Response, error) {
@@ -406,10 +486,14 @@ func teardown(ctx context.Context, svc *services.Services, req *Request, params 
 	if err != nil {
 		return Response{}, err
 	}
-	if _, err := runs.RequestTeardown(ctx, svc, runs.DefaultOf(params["id"]), user); err != nil {
+	t, err := targetOf(params)
+	if err != nil {
 		return Response{}, err
 	}
-	return demoResponse(ctx, svc, user, params["id"])
+	if _, err := runs.RequestTeardown(ctx, svc, t, user); err != nil {
+		return Response{}, err
+	}
+	return demoResponse(ctx, svc, user, t, false)
 }
 
 func update(ctx context.Context, svc *services.Services, req *Request, params map[string]string) (Response, error) {
@@ -417,8 +501,12 @@ func update(ctx context.Context, svc *services.Services, req *Request, params ma
 	if err != nil {
 		return Response{}, err
 	}
-	if _, err := runs.RequestUpdate(ctx, svc, runs.DefaultOf(params["id"]), user); err != nil {
+	t, err := targetOf(params)
+	if err != nil {
 		return Response{}, err
 	}
-	return demoResponse(ctx, svc, user, params["id"])
+	if _, err := runs.RequestUpdate(ctx, svc, t, user); err != nil {
+		return Response{}, err
+	}
+	return demoResponse(ctx, svc, user, t, false)
 }
