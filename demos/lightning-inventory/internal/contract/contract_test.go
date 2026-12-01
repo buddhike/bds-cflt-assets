@@ -26,7 +26,8 @@ func readFile(t *testing.T, path string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return string(b)
+	// Windows line endings must not hide a block from the parses below.
+	return strings.ReplaceAll(string(b), "\r\n", "\n")
 }
 
 func namesIn(s string) map[string]bool {
@@ -274,7 +275,7 @@ func TestTableIsTerraformsAndThereIsNoHook(t *testing.T) {
 		t.Error("tf/ declares no confluent_rtce_topic: Terraform enables the Lightning Table")
 	}
 	conf := code(readFile(t, "../../tf/confluent.tf"))
-	rtce := regexp.MustCompile(`(?s)resource "confluent_rtce_topic".*?\n}\n`).FindString(conf)
+	rtce := regexp.MustCompile(`(?s)resource "confluent_rtce_topic".*?\n}(?:\n|$)`).FindString(conf)
 	for _, want := range []string{"confluent_kafka_topic.inventory.topic_name", "confluent_schema.inventory_value", "var.aws_region", `cloud       = "AWS"`} {
 		if !strings.Contains(rtce, want) {
 			t.Errorf("the confluent_rtce_topic block does not use %s", want)
@@ -337,11 +338,11 @@ func TestNoTaskHoldsAnAdministratorKey(t *testing.T) {
 	if n := strings.Count(conf, `"CloudClusterAdmin"`); n != 1 {
 		t.Errorf("CloudClusterAdmin is bound %d times: only the status account may have it", n)
 	}
-	status := regexp.MustCompile(`(?s)resource "confluent_role_binding" "status_cluster_admin" \{.*?\n}\n`).FindString(conf)
+	status := regexp.MustCompile(`(?s)resource "confluent_role_binding" "status_cluster_admin" \{.*?\n}(?:\n|$)`).FindString(conf)
 	if !strings.Contains(status, "confluent_service_account.status.id") || !strings.Contains(status, "confluent_kafka_cluster.demo.rbac_crn") || strings.Contains(status, "/topic=") {
 		t.Error("CloudClusterAdmin must be bound to the status account, on the cluster")
 	}
-	prov := regexp.MustCompile(`(?s)resource "confluent_role_binding" "provisioner" \{.*?\n}\n`).FindString(conf)
+	prov := regexp.MustCompile(`(?s)resource "confluent_role_binding" "provisioner" \{.*?\n}(?:\n|$)`).FindString(conf)
 	if !strings.Contains(prov, "confluent_service_account.provisioner.id") || !strings.Contains(prov, "EnvironmentAdmin") {
 		t.Error("the one EnvironmentAdmin binding must be the provisioner's")
 	}
@@ -357,7 +358,7 @@ func TestNoTaskHoldsAnAdministratorKey(t *testing.T) {
 		"producer_kafka": "producer", "query_global": "query", "status_global": "status", "control_cloud": "control",
 		"console_kafka": "console", "console_global": "console",
 	} {
-		blk := regexp.MustCompile(`(?s)resource "confluent_api_key" "` + key + `" \{.*?\n}\n`).FindString(conf)
+		blk := regexp.MustCompile(`(?s)resource "confluent_api_key" "` + key + `" \{.*?\n}(?:\n|$)`).FindString(conf)
 		if !strings.Contains(blk, "confluent_service_account."+sa+".id") {
 			t.Errorf("the %s key is not owned by the %s service account", key, sa)
 		}
@@ -373,7 +374,7 @@ func TestNoTaskHoldsAnAdministratorKey(t *testing.T) {
 		"console_read":         `"DeveloperRead"`,
 		"console_schema_read":  `"DeveloperRead"`,
 	} {
-		blk := regexp.MustCompile(`(?s)resource "confluent_role_binding" "` + binding + `" \{.*?\n}\n`).FindString(conf)
+		blk := regexp.MustCompile(`(?s)resource "confluent_role_binding" "` + binding + `" \{.*?\n}(?:\n|$)`).FindString(conf)
 		if !strings.Contains(blk, want) {
 			t.Errorf("role binding %s is not %s", binding, want)
 		}
@@ -388,7 +389,7 @@ func TestConsoleAccountHasOnlyTheTopicRoles(t *testing.T) {
 		t.Fatal("tf/confluent.tf has no console service account: the control task needs its own")
 	}
 	roles := map[string]string{}
-	for _, m := range regexp.MustCompile(`(?s)resource "confluent_role_binding" "(\w+)" \{(.*?)\n}\n`).FindAllStringSubmatch(conf, -1) {
+	for _, m := range regexp.MustCompile(`(?s)resource "confluent_role_binding" "(\w+)" \{(.*?)\n}(?:\n|$)`).FindAllStringSubmatch(conf, -1) {
 		if !strings.Contains(m[2], "confluent_service_account.console.id") {
 			continue
 		}
@@ -437,7 +438,7 @@ func TestEachTaskGetsExactlyItsOwnKeys(t *testing.T) {
 		entry[m[1]] = stored{m[2], m[3]}
 	}
 	owner := map[string]string{} // API key resource -> owning service account, from confluent.tf
-	for _, m := range regexp.MustCompile(`(?s)resource "confluent_api_key" "(\w+)" \{(.*?)\n}\n`).FindAllStringSubmatch(conf, -1) {
+	for _, m := range regexp.MustCompile(`(?s)resource "confluent_api_key" "(\w+)" \{(.*?)\n}(?:\n|$)`).FindAllStringSubmatch(conf, -1) {
 		if o := regexp.MustCompile(`owner \{\s*id\s*=\s*confluent_service_account\.(\w+)\.id`).FindStringSubmatch(m[2]); o != nil {
 			owner[m[1]] = o[1]
 		}
@@ -476,7 +477,13 @@ func TestEachTaskGetsExactlyItsOwnKeys(t *testing.T) {
 		got := map[string]chain{}
 		var gotTokens []string
 		src := block(t, ecs, role+"_secrets")
-		for _, m := range regexp.MustCompile(`name\s*=\s*"(LIGHTNING_[A-Z_]+)",\s*valueFrom\s*=\s*local\.from_secret\["([A-Z_]+)"\]`).FindAllStringSubmatch(src, -1) {
+		entries := regexp.MustCompile(`name\s*=\s*"(LIGHTNING_[A-Z_]+)",\s*valueFrom\s*=\s*local\.from_secret\["([A-Z_]+)"\]`).FindAllStringSubmatch(src, -1)
+		// An entry written in another way (valueFrom before name, say) would not be parsed, and so
+		// would not be checked: every `name =` of the block must be one of the entries parsed.
+		if names := len(regexp.MustCompile(`\bname\s*=`).FindAllString(src, -1)); names != len(entries) {
+			t.Errorf("%s_secrets has %d name lines and %d entries this test could read: one is written in a way it cannot", role, names, len(entries))
+		}
+		for _, m := range entries {
 			st, isKey := entry[m[2]]
 			if !isKey {
 				gotTokens = append(gotTokens, m[1]+"="+m[2])
@@ -538,7 +545,9 @@ func TestRoleBindingsAreExactlyTheAllowList(t *testing.T) {
 	got := map[string]binding{}
 	for _, f := range files {
 		src := code(readFile(t, f))
-		for _, m := range regexp.MustCompile(`(?s)resource "confluent_role_binding" "(\w+)" \{(.*?)\n}\n`).FindAllStringSubmatch(src, -1) {
+		parsed := 0
+		for _, m := range regexp.MustCompile(`(?s)resource "confluent_role_binding" "(\w+)" \{(.*?)\n}(?:\n|$)`).FindAllStringSubmatch(src, -1) {
+			parsed++
 			if _, dup := got[m[1]]; dup {
 				t.Errorf("%s: role binding %s is declared twice", f, m[1])
 			}
@@ -557,9 +566,13 @@ func TestRoleBindingsAreExactlyTheAllowList(t *testing.T) {
 			}
 			got[m[1]] = binding{acct[1], strings.Trim(field("role_name"), `"`), field("crn_pattern")}
 		}
-		// a binding made any other way (a loop, a dynamic block) would escape the parse above
-		if n := strings.Count(src, `"confluent_role_binding"`); n != len(regexp.MustCompile(`resource "confluent_role_binding" "\w+" \{`).FindAllString(src, -1)) {
-			t.Errorf("%s names confluent_role_binding outside a plain resource block", f)
+		// A binding the parse above did not see (written with other spacing, or a block it could not
+		// read) would escape the allow-list: every header must have been parsed as a block.
+		if headers := len(regexp.MustCompile(`(?m)^\s*resource\s+"confluent_role_binding"`).FindAllString(src, -1)); headers != parsed {
+			t.Errorf("%s has %d confluent_role_binding resources and only %d were parsed: one is written in a way this test cannot read", f, headers, parsed)
+		}
+		if n := strings.Count(src, `"confluent_role_binding"`); n != parsed {
+			t.Errorf("%s names confluent_role_binding %d times and declares %d: one is not a plain resource block", f, n, parsed)
 		}
 		if strings.Contains(src, "for_each") && strings.Contains(src, "confluent_role_binding") {
 			t.Errorf("%s: role bindings from for_each are not checked: declare them one by one", f)
@@ -710,5 +723,59 @@ func TestConsoleEndpointsAreDocumented(t *testing.T) {
 	src := readFile(t, "../server/http.go")
 	if strings.Index(src, `"POST /api/inventory/select"`) > strings.Index(src, `root.Handle("/", securityHeaders(s.gate(mux)))`) {
 		t.Error("the console routes are not registered on the gated mux")
+	}
+}
+
+// The Terraform here is plain top-level .tf files that this suite can read. A module, a .tf.json
+// file or an ACL would add credentials or permissions that the parses of the role bindings and the
+// keys do not see.
+func TestTerraformIsPlainFilesTheTestsCanRead(t *testing.T) {
+	if files, _ := filepath.Glob("../../tf/*.tf.json"); len(files) != 0 {
+		t.Errorf("%v: Terraform in JSON is not read by the contract tests: write .tf", files)
+	}
+	files, _ := filepath.Glob("../../tf/*.tf")
+	if len(files) == 0 {
+		t.Fatal("no tf files")
+	}
+	for _, f := range files {
+		src := code(readFile(t, f))
+		if regexp.MustCompile(`(?m)^\s*module\s+"`).MatchString(src) {
+			t.Errorf("%s declares a module: its resources would not be seen by the contract tests", f)
+		}
+		if m := regexp.MustCompile(`(?m)^\s*resource\s+"(confluent_\w*acl\w*)"`).FindStringSubmatch(src); m != nil {
+			t.Errorf("%s declares %s: an ACL grants a permission the role-binding allow-list does not cover", f, m[1])
+		}
+	}
+}
+
+// local.from_secret maps each secret name to the JSON key of the same name in the one secret, and
+// the secret holds exactly those keys. A task's secret is injected from ARN:KEY::, so a name that
+// maps to another key would give a task another credential than its variable says.
+func TestSecretNamesAreTheJSONKeysOfTheSecret(t *testing.T) {
+	ecs := code(readFile(t, "../../tf/ecs.tf"))
+	m := regexp.MustCompile(`(?s)from_secret\s*=\s*\{\s*for k in \[(.*?)\]\s*:\s*k\s*=>\s*"\$\{local\.secret_arn\}:\$\{k\}::"\s*\}`).FindStringSubmatch(ecs)
+	if m == nil {
+		t.Fatal(`tf/ecs.tf: local.from_secret is not { for k in [names] : k => "${local.secret_arn}:${k}::" }, the shape that maps each name to the JSON key of the same name`)
+	}
+	var names []string
+	for _, n := range regexp.MustCompile(`"([A-Z][A-Z0-9_]*)"`).FindAllStringSubmatch(m[1], -1) {
+		names = append(names, n[1])
+	}
+	secrets := code(readFile(t, "../../tf/secrets.tf"))
+	body := regexp.MustCompile(`(?s)secret_string\s*=\s*jsonencode\(\{(.*?)\n\s*\}\)`).FindStringSubmatch(secrets)
+	if body == nil {
+		t.Fatal("tf/secrets.tf: the secret is not a jsonencode({...})")
+	}
+	var keys []string
+	for _, k := range regexp.MustCompile(`(?m)^\s*([A-Z][A-Z0-9_]*)\s*=`).FindAllStringSubmatch(body[1], -1) {
+		keys = append(keys, k[1])
+	}
+	slices.Sort(names)
+	slices.Sort(keys)
+	if len(names) < 10 || len(slices.Compact(slices.Clone(names))) != len(names) {
+		t.Errorf("from_secret names %v: too few, or a name twice", names)
+	}
+	if !slices.Equal(names, keys) {
+		t.Errorf("from_secret maps %v but the secret holds %v: a name that is not a key gives a task nothing, and a key that is not a name is never injected", names, keys)
 	}
 }
