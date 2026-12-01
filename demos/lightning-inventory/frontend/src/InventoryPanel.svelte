@@ -1,41 +1,66 @@
 <script>
-  // The inventory console: read-after-write of one position. Select picks a position, Query
-  // reads its quantity from the Lightning Table, and (next to Query) Sell and Stock write to
-  // Kafka. Every number shown is what the server answered to that one action: the quantity is
-  // never updated by anything but a Query.
+  // The inventory console: read-after-write of one position.
+  //   Select  picks a position the catalogue stocks.
+  //   Query   reads its quantity from the Lightning Table.
+  //   Sell / Stock  write the quantity minus or plus 1 to Kafka.
+  // The quantity shown changes on a Query and on nothing else: a write is shown apart, as what
+  // Kafka acknowledged, and marks the quantity as out of date until the next Query. Nothing here
+  // says or implies that the table already has a written value.
   import { tick } from 'svelte'
-  import { SelectPosition, QueryPosition, ApiError } from './api.js'
+  import { SelectPosition, QueryPosition, AdjustPosition, ApiError } from './api.js'
   import Notice from './Notice.svelte'
   import { n, clock, ms } from './format.js'
 
-  // A non-empty disabledReason means the table is not active, so Query is off.
+  // A non-empty disabledReason means the table is not active: Query, Sell and Stock are off.
   let { disabledReason = '' } = $props()
 
   let position = $state(null) // {sku, location_id}, as Select answered
   let query = $state(null) // the last Query answer of this position
-  let pending = $state('') // the request in flight: '' | 'select' | 'query'
+  let write = $state(null) // the last Sell or Stock answer of this position
+  // Whether the quantity shown may be out of date: '' (no write since the Query), 'changed' (a
+  // write was acknowledged since) or 'maybe' (a write ended without an answer, so it may or may
+  // not be in Kafka). Only a Query clears it.
+  let changed = $state('')
+  let pending = $state('') // the request in flight: '' | 'select' | 'query' | 'sell' | 'stock'
   let problem = $state(null) // {action, status, text} of the last request that did not succeed
 
   const busy = $derived(pending !== '')
-  const pendingText = { select: 'Selecting…', query: 'Querying…' }
-  const labels = { select: 'Select', query: 'Query' }
+  const writing = $derived(pending === 'sell' || pending === 'stock')
+  const pendingText = { select: 'Selecting…', query: 'Querying…', sell: 'Writing to Kafka…', stock: 'Writing to Kafka…' }
+  const labels = { select: 'Select', query: 'Query', sell: 'Sell', stock: 'Stock' }
   // The controls, to give focus back when a request ends: all of them are disabled while it
   // runs, and a disabled button loses the keyboard.
   const els = {}
 
   const found = $derived(query !== null && query.found === true && query.quantity !== null)
-  const canQuery = $derived(position !== null && disabledReason === '' && !busy)
+  const ready = $derived(position !== null && disabledReason === '' && !busy)
+
+  // How a Query's quantity compares with the last write of this position, if the Query came
+  // after it. The comparison says what the table returned, not why.
+  const relation = $derived.by(() => {
+    if (!found || write === null || changed !== '') return ''
+    if (query.quantity === write.written_quantity) return 'written'
+    if (query.quantity === write.previous_quantity) return 'previous'
+    return 'other'
+  })
+  // Seconds from Kafka's acknowledgement to the table's answer: both times are the control
+  // task's clock.
+  const afterWrite = $derived.by(() => {
+    if (write === null || changed !== '' || query === null) return null
+    const s = (Date.parse(query.queried_at) - Date.parse(write.written_at)) / 1000
+    return Number.isFinite(s) && s >= 0 ? s : null
+  })
 
   const sentence = (s) => s.charAt(0).toUpperCase() + s.slice(1)
   // The server asks for patience in its own words: keep the reason, drop the repeated lead-in.
   const calm = (s) => sentence(s.replace(/;?\s*wait a moment\.?$/i, '') || s)
 
   function fail(action, err) {
-    if (err instanceof ApiError) {
-      problem = { action, status: err.status, text: String(err) }
-    } else {
-      problem = { action, status: 0, text: 'Could not reach the server.' }
-    }
+    const status = err instanceof ApiError ? err.status : 0
+    problem = { action, status, text: err instanceof ApiError ? String(err) : 'Could not reach the server.' }
+    // A write that got no answer (the connection dropped, Kafka did not acknowledge, the table
+    // or Kafka timed out) may be in the topic all the same.
+    if ((action === 'sell' || action === 'stock') && [0, 502, 504].includes(status) && changed === '') changed = 'maybe'
   }
 
   // One request at a time: the buttons are disabled meanwhile, and this guards the rest.
@@ -61,13 +86,27 @@
     if (!p) return
     position = { sku: p.sku, location_id: p.location_id }
     query = null
+    write = null
+    changed = ''
   }
 
   async function doQuery() {
-    if (!canQuery) return
+    if (!ready) return
     const r = await run('query', () => QueryPosition(position))
-    if (r) query = r
+    if (!r) return
+    query = r
+    changed = ''
   }
+
+  async function adjust(action) {
+    if (!ready) return
+    const r = await run(action, () => AdjustPosition({ ...position, action }))
+    if (!r) return
+    write = r
+    changed = 'changed'
+  }
+
+  const actionLabel = (a) => labels[a] ?? 'Write'
 </script>
 
 <div class="head">
@@ -90,7 +129,9 @@
 
 <div class="row" role="group" aria-label="Position actions">
   <button bind:this={els.select} disabled={busy} onclick={select}>Select</button>
-  <button bind:this={els.query} class="primary" disabled={!canQuery} aria-describedby="inv-reason" onclick={doQuery}>Query</button>
+  <button bind:this={els.query} class="primary" disabled={!ready} aria-describedby="inv-reason" onclick={doQuery}>Query</button>
+  <button bind:this={els.sell} disabled={!ready} aria-describedby="inv-reason" aria-label="Sell 1 unit" onclick={() => adjust('sell')}>Sell 1</button>
+  <button bind:this={els.stock} disabled={!ready} aria-describedby="inv-reason" aria-label="Stock 1 unit" onclick={() => adjust('stock')}>Stock 1</button>
 </div>
 <span class="hint" id="inv-reason">{#if !position}Click Select to pick a position. {/if}{#if disabledReason}{disabledReason}{/if}</span>
 
@@ -103,13 +144,31 @@
 {/if}
 
 <div class="kpi" aria-live="polite" aria-busy={pending === 'query'}>
-  <span class="kpi-label">Quantity in the table</span>
+  <div class="kpi-head">
+    <span class="kpi-label">Quantity in the table</span>
+    {#if query && changed === 'changed'}
+      <span class="pill warn">Changed since this query</span>
+    {:else if query && changed === 'maybe'}
+      <span class="pill warn">May have changed since this query</span>
+    {/if}
+  </div>
   {#if !query}
     <span class="kpi-value faint">—</span>
     <span class="kpi-sub">Not queried yet.</span>
   {:else if found}
-    <span class="kpi-value">{n(query.quantity)}</span>
+    <span class="kpi-value" class:stale={changed !== ''}>{n(query.quantity)}</span>
     <span class="kpi-sub">Queried at {clock(query.queried_at)}, in {ms(query.latency_ms)}.</span>
+    {#if changed === 'changed' && write}
+      <span class="kpi-sub">{actionLabel(write.action)} wrote {n(write.written_quantity)} after this query. Query again to read the table.</span>
+    {:else if changed === 'maybe'}
+      <span class="kpi-sub">A write did not finish, so it may or may not be in Kafka. Query again to read the table.</span>
+    {:else if relation === 'previous'}
+      <span class="kpi-sub">Still the quantity read before the write ({n(write.previous_quantity)}){afterWrite === null ? '' : `, ${n(afterWrite, 1)} s after Kafka acknowledged it`}.</span>
+    {:else if relation === 'written'}
+      <span class="kpi-sub">Matches the write ({n(write.written_quantity)}){afterWrite === null ? '' : `, ${n(afterWrite, 1)} s after Kafka acknowledged it`}.</span>
+    {:else if relation === 'other'}
+      <span class="kpi-sub">Not the quantity read ({n(write.previous_quantity)}) or written ({n(write.written_quantity)}). Another write may have changed it.</span>
+    {/if}
   {:else}
     <span class="kpi-value">Not found</span>
     <span class="kpi-sub">No position in the table for this key. Load the catalogue first.</span>
@@ -117,13 +176,35 @@
   {/if}
 </div>
 
+<div class="kpi" aria-live="polite" aria-busy={writing}>
+  <span class="kpi-label">Last write to Kafka</span>
+  {#if writing}
+    <span class="kpi-sub">Writing. The first write after the control task starts takes longer: it connects to Kafka.</span>
+  {/if}
+  {#if !write}
+    <span class="kpi-value faint">—</span>
+    <span class="kpi-sub">No write yet.</span>
+  {:else}
+    <span class="line">{actionLabel(write.action)}: read {n(write.previous_quantity)}, wrote {n(write.written_quantity)}.</span>
+    <span class="kpi-sub">Kafka acknowledged in {ms(write.ack_ms)} (partition {write.partition}, offset {write.offset}) at {clock(write.written_at)}.</span>
+    <span class="kpi-sub">{write.note}</span>
+    {#if write.ack_ms >= 1000}
+      <span class="kpi-sub">The first write after the control task starts includes the connection to Kafka, so it takes longer.</span>
+    {/if}
+  {/if}
+</div>
+
 <style>
   .head { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .9rem; }
   .head h2 { margin: 0 auto 0 0; font-size: var(--fs-h3); }
+  .kpi-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .25rem .6rem; }
   .kpi-label { font-size: var(--fs-small); color: var(--text-2); }
+  .kpi-sub { color: var(--text-2); }
+  .kpi-value.stale { color: var(--text-2); }
   .position { margin: 0; display: grid; gap: .6rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr)); }
   .position dt, .position dd { margin: 0; }
   .value { font: 500 1.4rem/1.25 var(--mono); letter-spacing: 0; overflow-wrap: anywhere; }
   .value.empty { color: var(--text-3); }
+  .line { font-weight: 600; font-variant-numeric: tabular-nums; }
   .hint { font-size: var(--fs-small); color: var(--text-2); }
 </style>
