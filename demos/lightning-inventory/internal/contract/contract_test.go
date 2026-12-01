@@ -651,13 +651,14 @@ func TestOnlyTheDocumentedAWSPermissions(t *testing.T) {
 	if ddb == nil {
 		t.Fatal("tf/ecs.tf has no aws_iam_role_policy.control_catalogue")
 	}
-	if !strings.Contains(ddb[1], "role = aws_iam_role.control.id") {
+	// Spaces are matched loosely: terraform fmt aligns the equals signs, and that is not the rule.
+	if !regexp.MustCompile(`\brole\s*=\s*aws_iam_role\.control\.id\n`).MatchString(ddb[1]) {
 		t.Error("the catalogue's permission is not the control role's")
 	}
-	if !strings.Contains(ddb[1], `Action   = ["dynamodb:GetItem", "dynamodb:PutItem"]`) {
+	if !regexp.MustCompile(`\bAction\s*=\s*\["dynamodb:GetItem", "dynamodb:PutItem"\]\n`).MatchString(ddb[1]) {
 		t.Error("the catalogue's policy is not exactly GetItem and PutItem")
 	}
-	if !strings.Contains(ddb[1], "Resource = aws_dynamodb_table.catalogue.arn\n") || strings.Contains(ddb[1], `"*"`) {
+	if !regexp.MustCompile(`\bResource\s*=\s*aws_dynamodb_table\.catalogue\.arn\n`).MatchString(ddb[1]) || strings.Contains(ddb[1], `"*"`) {
 		t.Error("the catalogue's policy is not on the catalogue's table alone")
 	}
 	if n := strings.Count(strings.ReplaceAll(ecs, ddb[1], ""), `"dynamodb:`); n != 0 {
@@ -821,9 +822,20 @@ func TestTheIAMResourcesAreExactlyTheKnownOnes(t *testing.T) {
 		"aws_iam_role_policy.control_catalogue":    true,
 	}
 	got := map[string]bool{}
-	decl := regexp.MustCompile(`(?m)^\s*resource "(aws_iam_[a-z_]+)" "([a-z_]+)"`)
+	// Any name Terraform allows: letters, digits, underscores and hyphens.
+	decl := regexp.MustCompile(`(?m)^\s*resource\s+"(aws_iam_[A-Za-z0-9_]+)"\s+"([A-Za-z0-9_-]+)"`)
 	for _, f := range files {
 		src := readFile(t, f)
+		// Permissions can also be written inside a role, where no resource of their own shows them.
+		for _, inline := range []string{"inline_policy", "managed_policy_arns"} {
+			if strings.Contains(src, inline) {
+				t.Errorf("%s uses %s, which grants a permission without an IAM resource of its own", f, inline)
+			}
+		}
+		// A declaration the pattern above cannot read would slip past the list, so count both ways.
+		if n, read := len(regexp.MustCompile(`resource\s+"aws_iam_`).FindAllString(src, -1)), len(decl.FindAllString(src, -1)); n != read {
+			t.Errorf("%s declares %d IAM resources and this test reads %d: one is written in a way it cannot see", f, n, read)
+		}
 		for _, m := range decl.FindAllStringSubmatch(src, -1) {
 			got[m[1]+"."+m[2]] = true
 		}
