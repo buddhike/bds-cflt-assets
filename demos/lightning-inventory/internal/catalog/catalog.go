@@ -1,21 +1,26 @@
 // Package catalog defines the inventory population the demo produces and queries: which
 // SKUs exist, which locations stock each one, and how a query picks its keys.
 //
-// The population is a pure function of these constants, so the simulator, the loader and
-// the query generator, on any number of tasks, agree on it without sharing a file.
+// The population is a pure function of its size (SKUs and locations) and its density
+// (locations per SKU), so the simulator, the loader and the query generator, on any number of
+// tasks, agree on it without sharing a file. The largest catalogue, MaxSKUs by MaxLocations at
+// the default density, is the one the demo always had: a smaller one is the same function with
+// fewer SKUs and locations, and the largest produces the very keys it produced before sizes
+// existed.
 package catalog
 
 import (
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"strconv"
 )
 
 const (
-	// SKUs is the number of SKUs: SKU-0000000 .. SKU-0999999.
-	SKUs = 1_000_000
-	// Locations is the number of locations: LOC-0000 .. LOC-1999.
-	Locations = 2000
+	// MaxSKUs is the most SKUs a catalogue has: SKU-0000000 .. SKU-0999999.
+	MaxSKUs = 1_000_000
+	// MaxLocations is the most locations (stores) a catalogue has: LOC-0000 .. LOC-1999.
+	MaxLocations = 2000
 	// Shards is how many parts the one-off load of the catalogue is split in. Control
 	// leases a shard to a producer task; SKU i belongs to shard i % Shards.
 	Shards = 64
@@ -28,18 +33,61 @@ const (
 	MaxLocationsPerSKU = 100
 )
 
-// Catalog is the population for one density.
-type Catalog struct {
-	avg int
+// Size is how many SKUs and locations a catalogue has. SKU i exists for i < SKUs and location j
+// for j < Locations.
+type Size struct {
+	SKUs      int `json:"skus"`
+	Locations int `json:"locations"`
 }
 
-// New returns the catalogue where a SKU is stocked at 1..2*avg-1 locations (mean avg).
+// FullSize is the largest catalogue, the one the demo was built for: about 10 million positions
+// at the default density.
+var FullSize = Size{SKUs: MaxSKUs, Locations: MaxLocations}
+
+// Validate refuses a size outside 1..MaxSKUs SKUs and 1..MaxLocations locations.
+func (z Size) Validate() error {
+	if z.SKUs < 1 || z.SKUs > MaxSKUs {
+		return fmt.Errorf("the catalogue has 1 to %d SKUs", MaxSKUs)
+	}
+	if z.Locations < 1 || z.Locations > MaxLocations {
+		return fmt.Errorf("the catalogue has 1 to %d locations", MaxLocations)
+	}
+	return nil
+}
+
+// Catalog is the population for one size and one density.
+type Catalog struct {
+	avg       int
+	skus      int
+	locations int
+}
+
+// New returns the full-size catalogue where a SKU is stocked at 1..2*avg-1 locations (mean
+// avg). WithSize makes a smaller one.
 func New(avgLocationsPerSKU int) (Catalog, error) {
 	if avgLocationsPerSKU < 1 || avgLocationsPerSKU > MaxLocationsPerSKU {
 		return Catalog{}, fmt.Errorf("locations per SKU must be 1..%d", MaxLocationsPerSKU)
 	}
-	return Catalog{avg: avgLocationsPerSKU}, nil
+	return Catalog{avg: avgLocationsPerSKU, skus: MaxSKUs, locations: MaxLocations}, nil
 }
+
+// WithSize returns the catalogue of the same density with z SKUs and locations. A SKU is
+// stocked at 1..min(2*avg-1, z.Locations) locations, so a catalogue with few locations has
+// fewer positions per SKU than its density says: five locations hold a SKU at one to five of
+// them.
+func (c Catalog) WithSize(z Size) (Catalog, error) {
+	if c.avg == 0 {
+		return Catalog{}, errors.New("the catalogue has no density")
+	}
+	if err := z.Validate(); err != nil {
+		return Catalog{}, err
+	}
+	c.skus, c.locations = z.SKUs, z.Locations
+	return c, nil
+}
+
+// Size is the catalogue's number of SKUs and locations.
+func (c Catalog) Size() Size { return Size{SKUs: c.skus, Locations: c.locations} }
 
 // SKU is the id of SKU number i.
 func SKU(i int) string { return "SKU-" + pad(i, 7) }
@@ -66,27 +114,38 @@ func mix(x uint64) uint64 {
 	return x ^ (x >> 31)
 }
 
-// Count is how many locations stock SKU number i.
+// Count is how many locations stock SKU number i: 1..2*avg-1, and never more than the
+// catalogue has locations.
 func (c Catalog) Count(i int) int {
-	return 1 + int(mix(uint64(i))%uint64(2*c.avg-1))
+	return 1 + int(mix(uint64(i))%uint64(min(2*c.avg-1, c.locations)))
 }
 
 // LocationAt is the j-th location (j < Count(i)) that stocks SKU number i. The locations
-// of a SKU are distinct: they walk the ring of Locations with a step coprime to it.
+// of a SKU are distinct: they walk the ring of the catalogue's locations with a step coprime
+// to it. At MaxLocations (2000 = 2^4 * 5^3) that is an odd step that is not a multiple of 5,
+// as it always was.
 func (c Catalog) LocationAt(i, j int) int {
 	h := mix(uint64(i) ^ 0xabcdef12345)
-	start := int(h % Locations)
-	step := 2*int((h>>20)%(Locations/4)) + 1
-	for step%5 == 0 {
+	start := int(h % uint64(c.locations))
+	step := 2*int((h>>20)%uint64(max(c.locations/4, 1))) + 1
+	for gcd(step, c.locations) != 1 {
 		step += 2
 	}
-	return (start + j*step) % Locations
+	return (start + j*step) % c.locations
 }
 
-// Pairs is how many sku and location pairs are in the catalogue.
+func gcd(a, b int) int {
+	for b != 0 {
+		a, b = b, a%b
+	}
+	return a
+}
+
+// Pairs is how many sku and location pairs are in the catalogue. It walks every SKU, so a
+// caller that needs it more than once keeps the answer.
 func (c Catalog) Pairs() int64 {
 	var n int64
-	for i := 0; i < SKUs; i++ {
+	for i := 0; i < c.skus; i++ {
 		n += int64(c.Count(i))
 	}
 	return n
@@ -96,7 +155,7 @@ func (c Catalog) Pairs() int64 {
 // stock it. intn returns a number in [0, n): pass math/rand/v2's IntN, which is safe for
 // concurrent use, or a seeded source in a test.
 func (c Catalog) Pick(intn func(n int) int) (sku, location string) {
-	i := intn(SKUs)
+	i := intn(c.skus)
 	return SKU(i), Location(c.LocationAt(i, intn(c.Count(i))))
 }
 
@@ -106,11 +165,11 @@ func (c Catalog) Pick(intn func(n int) int) (sku, location string) {
 // same. A caller that must not trust its input checks it here before it builds a query or a
 // record from it.
 func (c Catalog) Stocks(sku, location string) bool {
-	i, ok := idNumber(sku, "SKU-", 7, SKUs)
+	i, ok := idNumber(sku, "SKU-", 7, c.skus)
 	if !ok {
 		return false
 	}
-	j, ok := idNumber(location, "LOC-", 4, Locations)
+	j, ok := idNumber(location, "LOC-", 4, c.locations)
 	if !ok {
 		return false
 	}
@@ -147,13 +206,13 @@ type Sampler struct {
 	c         Catalog
 	rnd       *rand.Rand
 	missRatio float64
-	perm      [Locations]int
+	perm      []int
 }
 
 // NewSampler returns a Sampler. missRatio is the share of queries on a SKU that does not
 // exist.
 func NewSampler(c Catalog, missRatio float64, seed uint64) *Sampler {
-	s := &Sampler{c: c, rnd: rand.New(rand.NewPCG(seed, seed^0x5851f42d4c957f2d)), missRatio: missRatio}
+	s := &Sampler{c: c, rnd: rand.New(rand.NewPCG(seed, seed^0x5851f42d4c957f2d)), missRatio: missRatio, perm: make([]int, c.locations)}
 	for i := range s.perm {
 		s.perm[i] = i
 	}
@@ -161,31 +220,32 @@ func NewSampler(c Catalog, missRatio float64, seed uint64) *Sampler {
 }
 
 // QuerySKU returns the SKU for a query: one in the catalogue, or, with probability
-// missRatio, one that is not (SKU-1000000 and above).
+// missRatio, one that is not (the numbers from the catalogue's size up).
 func (s *Sampler) QuerySKU() (sku string, exists bool) {
 	if s.rnd.Float64() < s.missRatio {
-		return SKU(SKUs + s.rnd.IntN(SKUs)), false
+		return SKU(s.c.skus + s.rnd.IntN(s.c.skus)), false
 	}
-	return SKU(s.rnd.IntN(SKUs)), true
+	return SKU(s.rnd.IntN(s.c.skus)), true
 }
 
 // QueryKey returns the sku and location of a primary key look-up: a position in the
-// catalogue, or, with probability missRatio, one of a SKU that is not (SKU-1000000 and above).
+// catalogue, or, with probability missRatio, one of a SKU that is not (the numbers from the
+// catalogue's size up).
 func (s *Sampler) QueryKey() (sku, location string, exists bool) {
 	if s.rnd.Float64() < s.missRatio {
-		return SKU(SKUs + s.rnd.IntN(SKUs)), Location(s.rnd.IntN(Locations)), false
+		return SKU(s.c.skus + s.rnd.IntN(s.c.skus)), Location(s.rnd.IntN(s.c.locations)), false
 	}
-	i := s.rnd.IntN(SKUs)
+	i := s.rnd.IntN(s.c.skus)
 	return SKU(i), Location(s.c.LocationAt(i, s.rnd.IntN(s.c.Count(i)))), true
 }
 
 // LocationSet returns n distinct location ids chosen at random (n is clamped to
-// 1..Locations).
+// 1..the catalogue's locations).
 func (s *Sampler) LocationSet(n int) []string {
-	n = max(1, min(n, Locations))
+	n = max(1, min(n, s.c.locations))
 	out := make([]string, n)
 	for i := 0; i < n; i++ {
-		j := i + s.rnd.IntN(Locations-i)
+		j := i + s.rnd.IntN(s.c.locations-i)
 		s.perm[i], s.perm[j] = s.perm[j], s.perm[i]
 		out[i] = Location(s.perm[i])
 	}
@@ -197,7 +257,7 @@ func (s *Sampler) SetSize(max int) int { return 1 + s.rnd.IntN(max) }
 
 // Event returns a random catalogue pair and a new quantity for a live event.
 func (s *Sampler) Event() (sku, location string, quantity int) {
-	i := s.rnd.IntN(SKUs)
+	i := s.rnd.IntN(s.c.skus)
 	j := s.rnd.IntN(s.c.Count(i))
 	return SKU(i), Location(s.c.LocationAt(i, j)), s.rnd.IntN(MaxQuantity + 1)
 }

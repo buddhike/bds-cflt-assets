@@ -302,7 +302,7 @@ func TestProducerLoadsALeasedShard(t *testing.T) {
 				if s == 3 {
 					cat, _ := catalog.New(1)
 					want := 0
-					for i := 3; i < catalog.SKUs; i += catalog.Shards {
+					for i := 3; i < catalog.MaxSKUs; i += catalog.Shards {
 						want += cat.Count(i)
 					}
 					if fs.n() != want {
@@ -658,7 +658,7 @@ func keepFresh(ctx context.Context, ctl *Control, plan func() protocol.Plan) {
 
 func shardRecords(cat catalog.Catalog, shard int) int {
 	want := 0
-	for i := shard; i < catalog.SKUs; i += catalog.Shards {
+	for i := shard; i < catalog.MaxSKUs; i += catalog.Shards {
 		want += cat.Count(i)
 	}
 	return want

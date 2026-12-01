@@ -407,7 +407,7 @@ func (p *Producer) loadShard(ctx context.Context, shard, epoch int) (int64, erro
 		}
 		return min(p.Ctl.Plan().SeedRate, SeedRecordsPerSec)
 	}, func() {
-		if sku >= catalog.SKUs {
+		if sku >= p.Catalog.Size().SKUs {
 			stopPacer() // not abandon: the buffered records must still be delivered
 			return
 		}

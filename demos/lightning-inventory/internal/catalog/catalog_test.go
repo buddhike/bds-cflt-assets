@@ -31,14 +31,14 @@ func TestLocationsOfASkuAreDistinctAndInRange(t *testing.T) {
 		seen := map[int]bool{}
 		for j := 0; j < c.Count(i); j++ {
 			l := c.LocationAt(i, j)
-			if l < 0 || l >= Locations || seen[l] {
+			if l < 0 || l >= MaxLocations || seen[l] {
 				t.Fatalf("sku %d: location %d repeated or out of range", i, l)
 			}
 			seen[l] = true
 		}
 	}
 	// A SKU stocked at the maximum number of locations still has distinct ones.
-	for j := 0; j < Locations; j++ {
+	for j := 0; j < MaxLocations; j++ {
 		_ = c.LocationAt(5, j)
 	}
 }
@@ -75,7 +75,7 @@ func TestSampler(t *testing.T) {
 	if miss < 1500 || miss > 2500 {
 		t.Fatalf("miss ratio produced %d misses of 10000, want about 2000", miss)
 	}
-	for _, n := range []int{1, 500, Locations, 99999, -3} {
+	for _, n := range []int{1, 500, MaxLocations, 99999, -3} {
 		set := s.LocationSet(n)
 		seen := map[string]bool{}
 		for _, l := range set {
@@ -84,7 +84,7 @@ func TestSampler(t *testing.T) {
 			}
 			seen[l] = true
 		}
-		if want := max(1, min(n, Locations)); len(set) != want {
+		if want := max(1, min(n, MaxLocations)); len(set) != want {
 			t.Fatalf("set of %d has %d", n, len(set))
 		}
 	}
@@ -177,7 +177,7 @@ func TestStocksIsExactForASKU(t *testing.T) {
 			for k := 0; k < c.Count(i); k++ {
 				want[c.LocationAt(i, k)] = true
 			}
-			for j := 0; j < Locations; j++ {
+			for j := 0; j < MaxLocations; j++ {
 				if got := c.Stocks(SKU(i), Location(j)); got != want[j] {
 					t.Fatalf("avg %d, sku %d, location %d: Stocks %v, want %v", avg, i, j, got, want[j])
 				}
@@ -195,7 +195,7 @@ func TestStocksRefusesWhatTheCatalogueDoesNotWrite(t *testing.T) {
 	}
 	// a well-formed location that SKU 0 does not have
 	other := ""
-	for j := 0; j < Locations && other == ""; j++ {
+	for j := 0; j < MaxLocations && other == ""; j++ {
 		if !c.Stocks(n, Location(j)) {
 			other = Location(j)
 		}
@@ -234,5 +234,208 @@ func TestStocksRefusesWhatTheCatalogueDoesNotWrite(t *testing.T) {
 	}
 	if other == "" {
 		t.Fatal("SKU 0 is stocked at every location: the case is not tested")
+	}
+}
+
+func TestSizeValidate(t *testing.T) {
+	for _, z := range []Size{{1, 1}, {100, 5}, {MaxSKUs, MaxLocations}, FullSize} {
+		if err := z.Validate(); err != nil {
+			t.Errorf("%+v refused: %v", z, err)
+		}
+	}
+	for _, z := range []Size{{}, {0, 5}, {5, 0}, {-1, 5}, {5, -1}, {MaxSKUs + 1, 5}, {5, MaxLocations + 1}} {
+		if err := z.Validate(); err == nil {
+			t.Errorf("%+v accepted", z)
+		}
+	}
+}
+
+func TestWithSize(t *testing.T) {
+	full, _ := New(10)
+	if full.Size() != FullSize {
+		t.Fatalf("New is %+v, want the full size", full.Size())
+	}
+	c, err := full.WithSize(Size{SKUs: 100, Locations: 5})
+	if err != nil || c.Size() != (Size{100, 5}) {
+		t.Fatalf("WithSize: %+v, %v", c.Size(), err)
+	}
+	if full.Size() != FullSize {
+		t.Fatal("WithSize changed the catalogue it was called on")
+	}
+	if _, err := full.WithSize(Size{SKUs: MaxSKUs + 1, Locations: 5}); err == nil {
+		t.Error("too many SKUs accepted")
+	}
+	// A catalogue made without New has no density, so it cannot be sized into a usable one.
+	if _, err := (Catalog{}).WithSize(Size{SKUs: 1, Locations: 1}); err == nil {
+		t.Error("a catalogue with no density was sized")
+	}
+}
+
+// The full catalogue must stay what it was: the same keys for the same SKUs. A smaller
+// catalogue is another population, which is why its size cannot change once it is loaded.
+func TestFullSizeKeepsEveryKeyItAlwaysHad(t *testing.T) {
+	c, _ := New(10)
+	// The formula from before sizes existed (2000 written out), against the catalogue, for a
+	// spread of SKUs. TestCatalogueIsPinned holds the literal values.
+	for i := 0; i < 50_000; i += 7 {
+		h := mix(uint64(i) ^ 0xabcdef12345)
+		step := 2*int((h>>20)%(2000/4)) + 1
+		for step%5 == 0 {
+			step += 2
+		}
+		for j := 0; j < c.Count(i); j++ {
+			if got, want := c.LocationAt(i, j), (int(h%2000)+j*step)%2000; got != want {
+				t.Fatalf("sku %d slot %d: %d, want %d", i, j, got, want)
+			}
+		}
+		if got, want := c.Count(i), 1+int(mix(uint64(i))%19); got != want {
+			t.Fatalf("sku %d: count %d, want %d", i, got, want)
+		}
+	}
+}
+
+// Whatever the number of locations (even or odd, a power of two, prime, a multiple of 5), the
+// locations of a SKU are distinct, in range and no more than the catalogue has.
+func TestSmallCataloguesHaveDistinctLocationsInRange(t *testing.T) {
+	full, _ := New(100)
+	for _, l := range []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 25, 97, 100, 125, 1000, 1999, 2000} {
+		c, err := full.WithSize(Size{SKUs: 300, Locations: l})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 300; i++ {
+			n := c.Count(i)
+			if n < 1 || n > l || n > 199 {
+				t.Fatalf("%d locations, sku %d: count %d", l, i, n)
+			}
+			seen := map[int]bool{}
+			for j := 0; j < n; j++ {
+				loc := c.LocationAt(i, j)
+				if loc < 0 || loc >= l || seen[loc] {
+					t.Fatalf("%d locations, sku %d: location %d repeated or out of range", l, i, loc)
+				}
+				seen[loc] = true
+			}
+		}
+	}
+}
+
+// 100 SKUs at 5 locations: every SKU is somewhere, nothing is outside the 100 and the 5, and
+// the number of positions is what Pairs says and what walking the catalogue finds.
+func TestSmallCatalogue(t *testing.T) {
+	full, _ := New(10)
+	c, _ := full.WithSize(Size{SKUs: 100, Locations: 5})
+	var n int64
+	for i := 0; i < 100; i++ {
+		for j := 0; j < c.Count(i); j++ {
+			if !c.Stocks(SKU(i), Location(c.LocationAt(i, j))) {
+				t.Fatalf("sku %d slot %d is not stocked", i, j)
+			}
+			n++
+		}
+	}
+	if got := c.Pairs(); got != n || n < 100 || n > 500 {
+		t.Fatalf("Pairs %d, walked %d (want between 100 and 500)", got, n)
+	}
+	// Nothing outside the size is stocked.
+	if c.Stocks(SKU(100), Location(0)) || c.Stocks(SKU(0), Location(5)) {
+		t.Error("a SKU or a location outside the size is stocked")
+	}
+	// Exactly the locations LocationAt gives, among the 5.
+	for i := 0; i < 100; i++ {
+		want := map[int]bool{}
+		for k := 0; k < c.Count(i); k++ {
+			want[c.LocationAt(i, k)] = true
+		}
+		for j := 0; j < 5; j++ {
+			if got := c.Stocks(SKU(i), Location(j)); got != want[j] {
+				t.Fatalf("sku %d location %d: Stocks %v, want %v", i, j, got, want[j])
+			}
+		}
+	}
+}
+
+func TestSmallestCatalogue(t *testing.T) {
+	full, _ := New(10)
+	c, _ := full.WithSize(Size{SKUs: 1, Locations: 1})
+	if c.Pairs() != 1 || !c.Stocks(SKU(0), Location(0)) || c.Stocks(SKU(1), Location(0)) || c.Stocks(SKU(0), Location(1)) {
+		t.Fatalf("one SKU at one location: %d pairs", c.Pairs())
+	}
+	sku, loc := c.Pick(rand.IntN)
+	if sku != SKU(0) || loc != Location(0) {
+		t.Fatalf("Pick gave %s at %s", sku, loc)
+	}
+	s := NewSampler(c, 0.5, 3)
+	for i := 0; i < 200; i++ {
+		if set := s.LocationSet(50); len(set) != 1 || set[0] != Location(0) {
+			t.Fatalf("LocationSet(50) = %v", set)
+		}
+		if sku, ok := s.QuerySKU(); ok != (sku == SKU(0)) {
+			t.Fatalf("QuerySKU %s exists=%v", sku, ok)
+		}
+	}
+}
+
+// A sampler keeps to its catalogue's size: what it says exists is stocked, and a miss is
+// outside the SKUs, whatever the size.
+func TestSamplerFollowsTheSize(t *testing.T) {
+	full, _ := New(10)
+	c, _ := full.WithSize(Size{SKUs: 100, Locations: 5})
+	s := NewSampler(c, 0.3, 9)
+	skus, locs, misses := map[string]bool{}, map[string]bool{}, 0
+	for i := 0; i < 5000; i++ {
+		sku, exists := s.QuerySKU()
+		var n int
+		fmt.Sscanf(sku, "SKU-%d", &n)
+		if exists != (n < 100) {
+			t.Fatalf("QuerySKU %s exists=%v in a catalogue of 100 SKUs", sku, exists)
+		}
+		if exists {
+			skus[sku] = true
+		} else {
+			misses++
+		}
+		k, l, ok := s.QueryKey()
+		if ok != c.Stocks(k, l) {
+			t.Fatalf("QueryKey %s at %s exists=%v but Stocks=%v", k, l, ok, c.Stocks(k, l))
+		}
+		if ok {
+			locs[l] = true
+		}
+		ev, el, q := s.Event()
+		if !c.Stocks(ev, el) || q < 0 || q > MaxQuantity {
+			t.Fatalf("Event %s at %s quantity %d", ev, el, q)
+		}
+		for _, loc := range s.LocationSet(s.SetSize(50)) {
+			var j int
+			fmt.Sscanf(loc, "LOC-%d", &j)
+			if j >= 5 {
+				t.Fatalf("LocationSet gave %s in a catalogue of 5 locations", loc)
+			}
+		}
+		pickSKU, pickLoc := c.Pick(rand.IntN)
+		if !c.Stocks(pickSKU, pickLoc) {
+			t.Fatalf("Pick gave %s at %s", pickSKU, pickLoc)
+		}
+	}
+	if len(skus) < 90 || len(locs) != 5 || misses < 1200 || misses > 1800 {
+		t.Fatalf("%d SKUs and %d locations drawn, %d misses of 10000 draws", len(skus), len(locs), misses)
+	}
+}
+
+// Every SKU belongs to a shard, and a catalogue with fewer SKUs than shards leaves some empty.
+func TestShardsOfASmallCatalogue(t *testing.T) {
+	counts := make([]int, Shards)
+	for i := 0; i < 10; i++ {
+		counts[ShardOf(i)]++
+	}
+	empty := 0
+	for _, n := range counts {
+		if n == 0 {
+			empty++
+		}
+	}
+	if empty != Shards-10 {
+		t.Fatalf("%d empty shards for 10 SKUs, want %d", empty, Shards-10)
 	}
 }

@@ -151,7 +151,7 @@ func (s *Service) State() State {
 			status = "loaded"
 		}
 	}
-	st.Catalogue = CatalogueView{Status: status, ShardsDone: done, ShardsTotal: catalog.Shards, Records: s.seed.loaded, Errors: s.seed.errors, SKUs: catalog.SKUs, Locations: catalog.Locations}
+	st.Catalogue = CatalogueView{Status: status, ShardsDone: done, ShardsTotal: catalog.Shards, Records: s.seed.loaded, Errors: s.seed.errors, SKUs: catalog.MaxSKUs, Locations: catalog.MaxLocations}
 	return st
 }
 

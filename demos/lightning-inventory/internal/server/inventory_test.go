@@ -362,7 +362,7 @@ func TestInventoryRefusesWhatTheCatalogueDoesNotStock(t *testing.T) {
 func otherLocation(t *testing.T, c *console) string {
 	t.Helper()
 	cat, _ := catalog.New(10)
-	for j := 0; j < catalog.Locations; j++ {
+	for j := 0; j < catalog.MaxLocations; j++ {
 		if !cat.Stocks(c.sku, catalog.Location(j)) {
 			return catalog.Location(j)
 		}
