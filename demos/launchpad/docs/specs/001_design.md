@@ -11,7 +11,7 @@ Each row is one decision, with the reason for it.
 |---|---|---|
 | Deployment tool | Terraform. The CloudFormation wording in the overview (lines 8-10) is superseded by lines 20-22. | The later lines are specific, and the PIMS demo is Terraform. |
 | Where demos live | `DemosPath` stack parameter, default `demos`. A demo is a direct sub directory that has a `tf/` directory. | PIMS lives in `demos/pims`. Set `DemosPath=launchpad-demos` to follow the overview literally. |
-| One instance per demo | A demo has one deployment. | Terraform state is per demo, not per user. |
+| Instances of a demo | A demo has up to 5 deployments at once, called instances. Each has its own state item, Terraform state and run. See [Instances](#instances). | Terraform state is per instance, so deployments of one demo no longer share it. |
 | Who signs in | One person, the owner (`SuperUserEmail`). The overview's registration and review list are not built. | The code goes to one phone number, so only its holder can sign in. |
 | Sign in | The owner types their phone number. If it matches the number in a Secrets Manager secret, a one-time code is texted to it through SNS. The page is always told that a code was sent. | The recipient's DMARC policy, `p=reject`, dropped SES mail from a `confluent.io` address. This supersedes the overview's emailed OTP and `@confluent.io` registration. |
 | Credentials store | KMS encrypted blob in DynamoDB. | The overview says DynamoDB for storage. KMS keeps the secret off the page and out of backups in plain text. |
@@ -83,10 +83,17 @@ The table holds these items:
 | `SESSION#<sha256 token>` | `SESSION` | `email`, `ttl` |
 | `CATALOG` | `DEMO#<id>` | `name`, `description`, `path`, `ref`, `version`, `latest`, `needsConfluent` |
 | `CATALOG` | `META` | `refreshedAt`, `ref` |
-| `DEMO#<id>` | `STATE` | `status`, `runId`, `ref`, `version`, `prevRef`, `prevVersion`, `prevPath`, `prevNeedsConfluent`, `launchedBy`, `credsOwner`, `url`, `error`, `logTail`, `resumes`, `updatedAt` |
+| `DEMO#<id>` | `STATE` | The `default` instance of the demo. `status`, `runId`, `ref`, `version`, `prevRef`, `prevVersion`, `prevPath`, `prevNeedsConfluent`, `launchedBy`, `credsOwner`, `url`, `error`, `logTail`, `resumes`, `updatedAt`, `label`, `createdAt` |
+| `DEMO#<id>` | `STATE#<instance>` | Any other instance of the demo. The same attributes |
 
 * Time to live (`ttl`) is enabled on the table, so OTPs and sessions expire.
 * Deletion is lazy, so a read of an expired item must still check `ttl`.
+* The key schema and the index are unchanged by instances. Only the sort key of
+  an extra instance is new, so no item is rewritten.
+* `Query(pk=DEMO#<id>, sk begins_with STATE)` returns every instance of a demo,
+  `default` first. The instance is read from the sort key and is not an attribute.
+* `label` and `createdAt` are absent on items written before instances existed.
+  A reader treats a missing `label` as empty and a missing `createdAt` as 0.
 
 ## Sign in
 
@@ -141,12 +148,30 @@ The routes, and who may call each:
 | `GET /api/demos` | session | catalog merged with each demo's state |
 | `POST /api/demos/refresh` | admin | re-read the repository now |
 | `GET /api/demos/{id}` | session | one demo with its log tail |
-| `POST /api/demos/{id}/launch` | session | start `terraform apply` |
-| `POST /api/demos/{id}/update` | launcher or admin | re-read the repository, then start `terraform apply` of the new commit on a running demo |
-| `POST /api/demos/{id}/teardown` | launcher or admin | start `terraform destroy` |
+| `POST /api/demos/{id}/launch` | session | start `terraform apply` of the `default` instance |
+| `POST /api/demos/{id}/update` | launcher or admin | re-read the repository, then start `terraform apply` of the new commit on the running `default` instance |
+| `POST /api/demos/{id}/teardown` | launcher or admin | start `terraform destroy` of the `default` instance |
+| `POST /api/demos/{id}/instances` | session | launch a new instance. The optional body `{"label": "..."}` names it |
+| `GET /api/demos/{id}/instances/{instance}` | session | one demo, with that instance's log tail |
+| `POST /api/demos/{id}/instances/{instance}/launch` | session | retry a failed launch of that instance |
+| `POST /api/demos/{id}/instances/{instance}/update` | launcher or admin | as `update`, for that instance |
+| `POST /api/demos/{id}/instances/{instance}/teardown` | launcher or admin | as `teardown`, for that instance |
 
-Each demo in `GET /api/demos` and `GET /api/demos/{id}` has a `state`. Besides
-the stored fields, it carries two flags:
+The routes without an instance act on `default`. They keep a page that was
+opened before instances existed working.
+
+A call that names an instance that is not deployed answers `404`, except
+`launch` of `default`, which creates it.
+
+Each demo in `GET /api/demos` and `GET /api/demos/{id}` has:
+
+* `instances`: the state of every instance, oldest first, without log tails
+* `state`: the state of the instance the route names, with its log tail on a
+  `GET` of one demo. A route that names none gets `default`. It is `null` if
+  that instance is not deployed.
+
+Each state carries its `instance` and `label`. Besides the stored fields, it
+carries two flags:
 
 * `canUpdate`: the user may update the demo, as for teardown.
 * `updateAvailable`: the demo is `running` or `update_failed`, follows the
@@ -155,8 +180,10 @@ the stored fields, it carries two flags:
 
 ## Demo lifecycle
 
-A demo is deployed at most once at a time. Its deployment is the `DEMO#<id>` /
-`STATE` item. The `status` attribute says where the demo is in the lifecycle:
+An instance is deployed at most once at a time. Its deployment is its `STATE`
+item, `DEMO#<id>` / `STATE` or `DEMO#<id>` / `STATE#<instance>`. The `status`
+attribute says where the instance is in the lifecycle. Each instance has its own
+lifecycle, and the rest of this section is about one instance:
 
 ```mermaid
 stateDiagram-v2
@@ -194,6 +221,44 @@ The statuses, what each means and what the user can do:
 | `tearing_down` | A runner is destroying | Wait |
 | `teardown_failed` | The destroy failed. Resources may remain | Retry the teardown |
 
+### Instances
+
+A demo can have several deployments at once. Each is an **instance**.
+
+| Term | Meaning |
+|---|---|
+| Instance id | Matches `^[a-z0-9][a-z0-9-]{0,14}$`. Launchpad generates it: 6 random lower-case hex characters |
+| `default` | The instance of every deployment made before instances existed. It is never generated |
+| Label | Optional text of at most 40 characters, set when the instance is created. It tells instances apart on the page |
+| Limit | At most 5 instances of a demo (`runs.MaxInstances`), failed ones included |
+
+What each instance owns:
+
+| Resource | `default` | Any other instance |
+|---|---|---|
+| State item | `DEMO#<id>` / `STATE` | `DEMO#<id>` / `STATE#<instance>` |
+| Terraform state in S3 | `demos/<id>/terraform.tfstate` | `demos/<id>/instances/<instance>/terraform.tfstate` |
+| `launchpad_instance_id` variable | `default` | `<instance>` |
+| `launchpad:instance` tag | not set | `<instance>` |
+
+Rules:
+
+* `default` keeps the keys it always had. A demo launched before instances
+  existed is found, updated and destroyed as before.
+* Every transition below applies to one instance. Its conditional writes are on
+  that instance's item, so instances run in parallel and none blocks another.
+* Only `POST /api/demos/{id}/instances` creates an instance with a generated id.
+  `POST /api/demos/{id}/launch` creates `default` if it is absent. No other id can
+  be created by naming it.
+* The limit is checked by counting the demo's items before the write. Two
+  launches at the same moment can both pass, so a demo can briefly have one
+  instance too many. This is accepted, because Launchpad has one signed-in owner.
+* The `launchpad:instance` tag is not set on `default`. Adding it would change
+  the tags of every demo that is already running on its next update.
+* A Launchpad from before instances cannot see a `STATE#<instance>` item. After a
+  rollback, the other instances keep running and cannot be updated or torn down
+  until the newer version is deployed again.
+
 ### Launch
 
 1. `POST /api/demos/{id}/launch` reads the demo from the cached catalog. It
@@ -201,10 +266,18 @@ The statuses, what each means and what the user can do:
    * a demo that does not follow the interface (`invalid_demo`)
    * a user with no saved key, for a demo that needs Confluent Cloud
      (`credentials_required`)
-2. It writes the `STATE` item with `status=launching`, a fresh `runId`, and
-   `ref` and `path` copied from the catalog entry. The write succeeds only if
-   the item is absent or `launch_failed`. Otherwise the answer is `409
-   not_launchable`.
+   * a new instance when the demo already has 5 (`409 too_many_instances`)
+
+   `POST /api/demos/{id}/instances` does the same with a new instance id, and
+   `POST /api/demos/{id}/instances/{instance}/launch` retries a failed one.
+2. It writes the instance's `STATE` item with `status=launching`, a fresh
+   `runId`, and `ref` and `path` copied from the catalog entry. The write
+   succeeds only if the item is absent or `launch_failed`. Otherwise the answer
+   is `409 not_launchable`.
+   * Only `default` may be absent. Any other instance must exist and be
+     `launch_failed`.
+   * `label` and `createdAt` are set when the instance is created. A retry
+     keeps both.
 3. It starts the runner asynchronously. If the runner cannot start, the item
    goes straight to `launch_failed` and the answer is `502 runner_unavailable`.
 4. The runner applies the demo (see [Runner](#runner)). It ends the run with
@@ -260,9 +333,10 @@ and says nothing about one demo. Each catalog entry therefore also has a
 
 Steps of an update:
 
-1. `POST /api/demos/{id}/update` needs the person who launched the demo, or the
-   admin, as teardown does (otherwise `403`). It answers `404` when the demo is
-   not deployed. It answers `409 not_updatable` unless the demo is `running` or
+1. `POST /api/demos/{id}/update`, or the same under `/instances/{instance}`,
+   needs the person who launched the instance, or the admin, as teardown does
+   (otherwise `403`). It answers `404` when the instance is not deployed. It
+   answers `409 not_updatable` unless the instance is `running` or
    `update_failed`.
 2. It first re-reads the repository, as `POST /api/demos/refresh` does. A commit
    pushed a moment ago is found without waiting for `CacheSeconds`.
@@ -361,9 +435,9 @@ to a demo that people have running.
 
 ### Teardown
 
-1. `POST /api/demos/{id}/teardown` needs the person who launched the demo, or the
-   admin. It is allowed from `running`, `launch_failed`, `update_failed` and
-   `teardown_failed`. Otherwise the answer is `409 not_tearable`.
+1. `POST /api/demos/{id}/teardown`, or the same under `/instances/{instance}`,
+   needs the person who launched the instance, or the admin. It is allowed from
+   `running`, `launch_failed`, `update_failed` and `teardown_failed`. Otherwise the answer is `409 not_tearable`.
 2. It sets `status=tearing_down` with a fresh `runId`.
    * The `ref` is **not** changed, so the destroy uses the code that was last
      applied.
@@ -371,8 +445,8 @@ to a demo that people have running.
      who launched it, or else the key of the person tearing it down.
 3. Before it destroys anything, the runner asks a demo that wants it to shut
    itself down (see [Shutdown hook](#shutdown-hook)).
-4. On success, the runner deletes the `STATE` item and the demo is not deployed
-   again. On failure, the status is `teardown_failed`.
+4. On success, the runner deletes the instance's `STATE` item, and the instance
+   is gone. On failure, the status is `teardown_failed`.
 
 ### State machine
 
@@ -392,7 +466,8 @@ item exits, so a stale invocation never changes a newer run.
 
 Steps of a run:
 
-1. Load the `STATE` item and check `runId`.
+1. Load the instance's `STATE` item and check `runId`. The event names the demo
+   and the instance. An event with no instance is for `default`.
 2. Download Terraform (once per container) and verify its SHA-256.
 3. Download the demo source at the `ref` recorded when the run was requested. That
    `ref` is the commit SHA of `DemosRepoRef` at that time, so teardown uses the
@@ -430,6 +505,7 @@ Launchpad passes these variables, as `TF_VAR_*`:
 | `aws_region` | string | yes | the region Launchpad is deployed in |
 | `launchpad_tags` | map(string) | yes | apply to every resource that takes tags, for example as provider `default_tags` |
 | `launchpad_demo_id` | string | no | the directory name |
+| `launchpad_instance_id` | string | no | the instance id: `default` or 6 hex characters. See [Instances](#instances) |
 | `launchpad_ref` | string | no | the commit SHA the demo was downloaded at (the `ref` of the run). A demo that publishes an image per commit can use it as the image tag, so an update deploys the images of the commit it applies |
 | `confluent_cloud_api_key`, `confluent_cloud_api_secret` | string, sensitive | no | the launching user's saved key. A demo that declares them needs one |
 
@@ -439,8 +515,19 @@ Outputs and backend:
   opens, empty if there is none.
 * The demo may declare `launchpad_shutdown` (see
   [Shutdown hook](#shutdown-hook)).
-* The demo must not declare a `backend`. Launchpad supplies an S3 backend at
-  `demos/<id>/terraform.tfstate`.
+* The demo must not declare a `backend`. Launchpad supplies an S3 backend, at
+  `demos/<id>/terraform.tfstate` for `default` and at
+  `demos/<id>/instances/<instance>/terraform.tfstate` for any other instance.
+
+Instances of one demo run side by side in one AWS account and one Confluent
+Cloud organisation. A demo therefore:
+
+* names every resource so that two instances never collide. The existing demos
+  use `<launchpad_demo_id>-<random_id>`, and the `random_id` is made in the
+  instance's own Terraform state, so each instance gets its own
+* sets no fixed name that is unique per account or organisation, such as an S3
+  bucket, an IAM role or a Confluent Cloud environment
+* may use `launchpad_instance_id` instead, for example in a label
 
 ### Shutdown hook
 
@@ -481,6 +568,15 @@ Rules for the demo:
 * The call must be safe to repeat.
 * A teardown resumed in a later slice does not ask again.
 * The token is hidden in the run's log and in the error.
+
+### Changes
+
+Each change to the contract, and whether it is compatible with demos that are
+already deployed:
+
+| Date | Change | Compatible |
+|---|---|---|
+| 2026-12-01 | New optional variable `launchpad_instance_id`. New tag `launchpad:instance` on instances other than `default`. New state key `demos/<id>/instances/<instance>/terraform.tfstate` for those | Yes. A demo that does not declare the variable ignores it. `default` keeps its state key and its tags, so a running demo is updated and destroyed as before |
 
 ## Observability
 
