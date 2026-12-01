@@ -1,5 +1,6 @@
 <script>
   import { n } from './format.js'
+  import Notice from './Notice.svelte'
 
   // The catalogue: how big it is and the one-off load of it. The size is the only numbers the
   // browser sets here (the server bounds them, and fixes them once keys of the size may be in
@@ -31,6 +32,7 @@
     </span>
   </div>
   <div class="stack">
+    {#if cat.save_error}<Notice tone="warn" title="Not saved.">{cat.save_error}</Notice>{/if}
     <p class="muted">
       {n(cat.skus)} SKUs at {n(cat.locations)} locations: {n(cat.positions)} positions, produced once to <code>{topic}</code>.
     </p>
