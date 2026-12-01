@@ -423,19 +423,38 @@ func TestSamplerFollowsTheSize(t *testing.T) {
 	}
 }
 
-// Every SKU belongs to a shard, and a catalogue with fewer SKUs than shards leaves some empty.
-func TestShardsOfASmallCatalogue(t *testing.T) {
-	counts := make([]int, Shards)
-	for i := 0; i < 10; i++ {
-		counts[ShardOf(i)]++
-	}
-	empty := 0
-	for _, n := range counts {
-		if n == 0 {
-			empty++
+// The shards cover a catalogue exactly: every position is in the shard of its SKU, none is in two,
+// and a catalogue with fewer SKUs than shards leaves the others empty. This is what the load's
+// "all 64 shards done" means for any size.
+func TestShardsCoverASmallCatalogueExactly(t *testing.T) {
+	full, _ := New(10)
+	for _, size := range []Size{{1, 1}, {10, 3}, {63, 7}, {64, 5}, {100, 5}, {1000, 40}} {
+		c, err := full.WithSize(size)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	if empty != Shards-10 {
-		t.Fatalf("%d empty shards for 10 SKUs, want %d", empty, Shards-10)
+		perShard := make([]int64, Shards)
+		skusIn := make([]int, Shards)
+		for i := 0; i < size.SKUs; i++ {
+			perShard[ShardOf(i)] += int64(c.Count(i))
+			skusIn[ShardOf(i)]++
+		}
+		var total int64
+		empty := 0
+		for sh := range perShard {
+			total += perShard[sh]
+			if skusIn[sh] == 0 {
+				empty++
+				if perShard[sh] != 0 {
+					t.Fatalf("%+v: an empty shard %d holds positions", size, sh)
+				}
+			}
+		}
+		if total != c.Pairs() {
+			t.Errorf("%+v: the shards hold %d positions, the catalogue has %d", size, total, c.Pairs())
+		}
+		if want := max(0, Shards-size.SKUs); empty != want {
+			t.Errorf("%+v: %d empty shards, want %d", size, empty, want)
+		}
 	}
 }
