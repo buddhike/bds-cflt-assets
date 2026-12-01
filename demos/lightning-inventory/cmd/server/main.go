@@ -87,7 +87,7 @@ func runControl(ctx context.Context, cfg config.Config) error {
 	svc := server.New(server.Options{
 		DemoName: cfg.DemoName, Region: cfg.AWSRegion, Topic: cfg.Topic, Namespace: cfg.MetricsNamespace,
 		AccessToken: cfg.AccessToken, WorkerToken: cfg.WorkerToken,
-		Tables:    lightning.NewTables(cfg.EnvironmentID, cfg.KafkaClusterID, cfg.Topic, lightning.Auth{Key: cfg.StatusAPIKey, Secret: cfg.StatusAPISecret}, hc),
+		Tables:    newTables(cfg, hc),
 		Latency:   &cw.Reader{API: cloudwatch.NewFromConfig(awsCfg), Namespace: cfg.MetricsNamespace},
 		Usage:     confluentmetrics.New(cfg.CloudAPIKey, cfg.CloudAPISecret, cfg.KafkaClusterID, cfg.Topic, hc),
 		Catalog:   con.catalog,
@@ -131,6 +131,17 @@ func runControl(ctx context.Context, cfg config.Config) error {
 	return nil
 }
 
+// newTables is the control task's reader of the table's status. It signs with the status
+// account's key (CloudClusterAdmin, an administrator role: the app only GETs) and with no other.
+// It is a function of its own so that a test can pin which key it uses.
+func newTables(cfg config.Config, hc *http.Client) *lightning.Tables {
+	return lightning.NewTables(cfg.EnvironmentID, cfg.KafkaClusterID, cfg.Topic, lightning.Auth{Key: cfg.StatusAPIKey, Secret: cfg.StatusAPISecret}, hc)
+}
+
+// newKafkaSender makes the console's Kafka client. A test replaces it to see which key the
+// console connects with.
+var newKafkaSender = worker.NewKafkaSender
+
 // console is what the inventory console needs. The zero value is a console that is off: the
 // server answers 503 for its endpoints and everything else works.
 type console struct {
@@ -162,7 +173,7 @@ func newConsole(cfg config.Config, hc *http.Client) console {
 		slog.Error("The inventory console is off: its schema id is invalid", "error", err)
 		return off
 	}
-	sender, err := worker.NewKafkaSender(cfg.KafkaBootstrap, cfg.ConsoleKafkaAPIKey, cfg.ConsoleKafkaAPISecret, cfg.Topic)
+	sender, err := newKafkaSender(cfg.KafkaBootstrap, cfg.ConsoleKafkaAPIKey, cfg.ConsoleKafkaAPISecret, cfg.Topic)
 	if err != nil {
 		slog.Error("The inventory console is off: its Kafka client could not be made", "error", err)
 		return off

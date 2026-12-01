@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net/http"
@@ -14,6 +16,7 @@ import (
 	"lightninginv/internal/catalog"
 	"lightninginv/internal/config"
 	"lightninginv/internal/server"
+	"lightninginv/internal/worker"
 )
 
 const token = "0123456789012345678901234567890123"
@@ -144,3 +147,80 @@ func serve(h http.Handler, method, path string, hdr map[string]string, body stri
 }
 
 func zeroCatalog() catalog.Catalog { return catalog.Catalog{} }
+
+// recordingRT answers every request with body and keeps who signed it.
+type recordingRT struct {
+	mu    sync.Mutex
+	users []string
+	pass  []string
+	body  string
+}
+
+func (r *recordingRT) RoundTrip(req *http.Request) (*http.Response, error) {
+	u, p, _ := req.BasicAuth()
+	r.mu.Lock()
+	r.users, r.pass = append(r.users, u), append(r.pass, p)
+	r.mu.Unlock()
+	return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(r.body)), Request: req}, nil
+}
+
+func (r *recordingRT) signedBy() (users, pass []string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.users...), append([]string(nil), r.pass...)
+}
+
+// Which credential each client of the control task signs with. The browser can reach the console
+// (Query, Sell, Stock), so the console must use the console account's keys and never the status
+// account's, which is CloudClusterAdmin. The config has a different value for every key, so a
+// client wired to another one shows. Nothing else pins this: a typo at that line would pass every
+// other test.
+func TestEachClientOfTheControlTaskUsesItsOwnAccountsKey(t *testing.T) {
+	cfg := controlConfig(t)
+	keys := map[string]string{"console Global": cfg.ConsoleGlobalAPIKey, "console Kafka": cfg.ConsoleKafkaAPIKey, "status": cfg.StatusAPIKey, "cloud": cfg.CloudAPIKey}
+	seen := map[string]string{}
+	for name, k := range keys {
+		if other, dup := seen[k]; dup || k == "" {
+			t.Fatalf("the config gives %s and %s the same key %q: the test could not tell them apart", name, other, k)
+		}
+		seen[k] = name
+	}
+	if cfg.ConsoleGlobalAPIKey != "cg" || cfg.StatusAPIKey != "st" || cfg.ConsoleKafkaAPIKey != "ck" {
+		t.Fatalf("controlConfig changed: %q %q %q", cfg.ConsoleGlobalAPIKey, cfg.StatusAPIKey, cfg.ConsoleKafkaAPIKey)
+	}
+
+	// the console's look-up (Query, and the read of Sell and Stock): the console's Global key
+	lookup := &recordingRT{body: `{"result":{"schema":{"columns":[{"name":"quantity"}]},"data":[["7"]]}}`}
+	var sentUser, sentSecret, sentBootstrap, sentTopic string
+	old := newKafkaSender
+	newKafkaSender = func(bootstrap, key, secret, topic string) (*worker.KafkaSender, error) {
+		sentUser, sentSecret, sentBootstrap, sentTopic = key, secret, bootstrap, topic
+		return old(bootstrap, key, secret, topic)
+	}
+	defer func() { newKafkaSender = old }()
+	con := newConsole(cfg, &http.Client{Transport: lookup})
+	defer con.close()
+	if con.positions == nil {
+		t.Fatal("the console is off")
+	}
+	if q, found, err := con.positions.Lookup(context.Background(), cfg.Topic, "SKU-0000000", "LOC-1126"); err != nil || !found || q != 7 {
+		t.Fatalf("%d %v %v", q, found, err)
+	}
+	if users, pass := lookup.signedBy(); len(users) != 1 || users[0] != "cg" || pass[0] != "cgs" {
+		t.Fatalf("the console's look-up was signed by %v / %v, want the console's Global key cg / cgs (not the status account's st)", users, pass)
+	}
+
+	// the console's Kafka client: the console's Kafka key
+	if sentUser != "ck" || sentSecret != "cks" || sentBootstrap != "b:9092" || sentTopic != "inventory_positions" {
+		t.Fatalf("the console's Kafka client was made with %q / %q for %q on %q, want ck / cks for b:9092 on inventory_positions", sentUser, sentSecret, sentBootstrap, sentTopic)
+	}
+
+	// the table's status: the status account's key
+	status := &recordingRT{body: `{"data":[{"spec":{"topic_name":"inventory_positions"},"status":{"phase":"ACTIVE"}}]}`}
+	if phase, _, err := newTables(cfg, &http.Client{Transport: status}).Status(context.Background()); err != nil || phase != "ACTIVE" {
+		t.Fatalf("%q %v", phase, err)
+	}
+	if users, pass := status.signedBy(); len(users) != 1 || users[0] != "st" || pass[0] != "sts" {
+		t.Fatalf("the table's status was read with %v / %v, want the status key st / sts", users, pass)
+	}
+}
