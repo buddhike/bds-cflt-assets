@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"log/slog"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -234,16 +235,13 @@ func (l *lockedBuffer) String() string {
 
 // The write returns at its deadline even when the sender does not: a console request must not
 // wait for a broker for as long as the Kafka client keeps trying. The sender's goroutine ends by
-// itself when it is released, and says what became of a record whose caller had gone.
+// itself when it is released, and says what became of a record whose caller had gone, with the
+// position it was for.
 func TestWriterReturnsAtItsDeadlineWhateverTheSenderDoes(t *testing.T) {
 	logs := &lockedBuffer{}
-	old := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
-	defer slog.SetDefault(old)
-
 	codec, _ := NewCodec(1)
 	bs := newBlockingSync()
-	w := &Writer{Codec: codec, Sender: bs}
+	w := &Writer{Codec: codec, Sender: bs, Logger: slog.New(slog.NewTextHandler(logs, nil))}
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	start := time.Now()
@@ -267,33 +265,47 @@ func TestWriterReturnsAtItsDeadlineWhateverTheSenderDoes(t *testing.T) {
 		t.Fatalf("returned after %v, want about the 100 ms deadline", d)
 	}
 
-	// the record is acknowledged after the caller left: nothing is stuck, and the log says so
+	// the record is acknowledged after the caller left: nothing is stuck, and the log says which
+	// position it was for
 	close(bs.release)
 	select {
 	case <-bs.returned:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the sender's goroutine did not end")
 	}
+	line := waitForLog(t, logs, "A write was acknowledged after its request gave up")
+	for _, want := range []string{"sku=SKU-0000001", "location=LOC-0002", "quantity=5", "partition=4", "offset=400"} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("the late-ack line lacks %s: %s", want, line)
+		}
+	}
+	if strings.Contains(line, "error") || strings.Contains(line, "<nil>") {
+		t.Fatalf("an acknowledged write logs no error: %s", line)
+	}
+}
+
+// waitForLog waits for a log line holding msg and returns it.
+func waitForLog(t *testing.T, logs *lockedBuffer, msg string) string {
+	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
-	for !strings.Contains(logs.String(), "A write finished after its request gave up") {
+	for {
+		for _, line := range strings.Split(logs.String(), "\n") {
+			if strings.Contains(line, msg) {
+				return line
+			}
+		}
 		if time.Now().After(deadline) {
-			t.Fatalf("the late acknowledgement was not logged:\n%s", logs.String())
+			t.Fatalf("no log line %q:\n%s", msg, logs.String())
 		}
 		time.Sleep(5 * time.Millisecond)
-	}
-	if out := logs.String(); !strings.Contains(out, "partition=4") || !strings.Contains(out, "offset=400") || !strings.Contains(out, "acknowledged=true") {
-		t.Fatalf("%s", out)
 	}
 }
 
 // A write that is acknowledged in time is not logged as abandoned.
 func TestWriterInTimeLogsNothingAboutGivingUp(t *testing.T) {
 	logs := &lockedBuffer{}
-	old := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
-	defer slog.SetDefault(old)
 	codec, _ := NewCodec(1)
-	w := &Writer{Codec: codec, Sender: &fakeSync{}}
+	w := &Writer{Codec: codec, Sender: &fakeSync{}, Logger: slog.New(slog.NewTextHandler(logs, nil))}
 	if _, err := w.Write(context.Background(), "SKU-0000001", "LOC-0002", 5); err != nil {
 		t.Fatal(err)
 	}
@@ -341,4 +353,139 @@ func TestSendSyncReturnsWhereTheRecordWasWritten(t *testing.T) {
 	if p, o, err := k.SendSync(context.Background(), "k", nil); !errors.Is(err, boom) || p != 0 || o != 0 {
 		t.Fatalf("a failed produce reports a position: %d %d %v", p, o, err)
 	}
+}
+
+// ackAtTheDeadline acknowledges the moment its context ends, as a broker's answer can land just as
+// a deadline passes.
+type ackAtTheDeadline struct {
+	fail bool
+	sent *atomic.Int64 // how many records reached the sender
+}
+
+func (a ackAtTheDeadline) SendSync(ctx context.Context, _ string, _ []byte) (int32, int64, error) {
+	a.sent.Add(1)
+	<-ctx.Done()
+	if a.fail {
+		return 0, 0, errors.New("NOT_ENOUGH_REPLICAS")
+	}
+	return 3, 33, nil
+}
+
+// An outcome that lands as the deadline passes is never lost. A record that reached the sender ends
+// in one of two ways, and exactly one: Write returns the sender's outcome (a success if it was an
+// ack), or Write gave up and the sender's goroutine logs what became of the record. Both are ready
+// at once in this test, so which one wins varies, and every run must still account for every
+// record. (A write whose ctx had ended before it began sends nothing, and is not counted.)
+func TestAnOutcomeAtTheDeadlineIsNeverLost(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		logs := &lockedBuffer{}
+		codec, _ := NewCodec(1)
+		sent := &atomic.Int64{}
+		w := &Writer{Codec: codec, Sender: ackAtTheDeadline{fail, sent}, Logger: slog.New(slog.NewTextHandler(logs, nil))}
+		const n = 400
+		var returnedAck, returnedErr, gaveUp, neverSent int
+		for i := 0; i < n; i++ {
+			ctx, cancel := context.WithCancel(context.Background())
+			go cancel()
+			ack, err := w.Write(ctx, "SKU-0000001", "LOC-0002", 5)
+			switch {
+			case err == nil:
+				if ack.Partition != 3 || ack.Offset != 33 {
+					t.Fatalf("a success with the wrong ack: %+v", ack)
+				}
+				returnedAck++
+			case errors.Is(err, context.Canceled):
+				gaveUp++
+			default:
+				returnedErr++ // the sender's own failure, returned because it finished first
+			}
+		}
+		msg := "A write was acknowledged after its request gave up"
+		if fail {
+			msg = "A write failed after its request gave up"
+		}
+		// every record that reached the sender and whose write gave up is logged once, and no other
+		want := func() int { return int(sent.Load()) - returnedAck - returnedErr }
+		deadline := time.Now().Add(5 * time.Second)
+		for strings.Count(logs.String(), msg) < want() && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		time.Sleep(50 * time.Millisecond) // a duplicate would show by now
+		if logged := strings.Count(logs.String(), msg); logged != want() {
+			t.Fatalf("fail=%v: %d records gave up after reaching the sender and %d were logged (%d acks and %d failures were returned)", fail, want(), logged, returnedAck, returnedErr)
+		}
+		neverSent = gaveUp - want()
+		if neverSent < 0 || returnedAck+returnedErr+gaveUp != n {
+			t.Fatalf("fail=%v: %d+%d+%d outcomes for %d writes (%d never sent)", fail, returnedAck, returnedErr, gaveUp, n, neverSent)
+		}
+		if fail && returnedAck != 0 || !fail && returnedErr != 0 {
+			t.Fatalf("fail=%v: acks %d, failures %d", fail, returnedAck, returnedErr)
+		}
+		if !fail && strings.Contains(logs.String(), "<nil>") {
+			t.Fatalf("an acknowledged write logs error=<nil>:\n%s", logs.String())
+		}
+	}
+}
+
+// A ctx that has ended before Write starts sends nothing, so a record is never written behind a
+// response that says the request timed out.
+func TestWriterSendsNothingForAnEndedContext(t *testing.T) {
+	codec, _ := NewCodec(1)
+	fs := &fakeSync{}
+	w := &Writer{Codec: codec, Sender: fs}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	expired, cancel2 := context.WithTimeout(context.Background(), time.Nanosecond)
+	defer cancel2()
+	<-expired.Done()
+	for i := 0; i < 200; i++ {
+		if _, err := w.Write(cancelled, "SKU-0000001", "LOC-0002", 5); !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled: %v", err)
+		}
+		if _, err := w.Write(expired, "SKU-0000001", "LOC-0002", 5); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expired: %v", err)
+		}
+	}
+	if n := len(fs.records()); n != 0 {
+		t.Fatalf("%d records were sent for a request that had ended", n)
+	}
+}
+
+// Writes that were given up on do not leave their goroutines behind: each ends once its sender
+// does, whether or not anyone is still waiting for it. The count is taken before the writes and
+// again after the senders are released, and the goroutines of the abandoned writes must be there in
+// between (or the test measures nothing) and gone after.
+func TestAbandonedWritesLeaveNoGoroutineBehind(t *testing.T) {
+	codec, _ := NewCodec(1)
+	release := make(chan struct{})
+	w := &Writer{Codec: codec, Sender: &gatedSync{release: release}, Logger: slog.New(slog.NewTextHandler(&lockedBuffer{}, nil))}
+	runtime.GC()
+	before := runtime.NumGoroutine()
+	const n = 25
+	for i := 0; i < n; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+		if _, err := w.Write(ctx, "SKU-0000001", "LOC-0002", 5); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("write %d: %v", i, err)
+		}
+		cancel()
+	}
+	if during := runtime.NumGoroutine(); during < before+n {
+		t.Fatalf("%d goroutines while %d senders wait (%d before): the test measures nothing", during, n, before)
+	}
+	close(release) // the senders answer, with nobody left to take it
+	deadline := time.Now().Add(5 * time.Second)
+	for runtime.NumGoroutine() > before && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if after := runtime.NumGoroutine(); after > before {
+		t.Fatalf("%d goroutines after the senders were released, %d before: an abandoned write left one blocked", after, before)
+	}
+}
+
+// gatedSync does not answer until released, and ignores its context.
+type gatedSync struct{ release chan struct{} }
+
+func (g *gatedSync) SendSync(context.Context, string, []byte) (int32, int64, error) {
+	<-g.release
+	return 1, 1, nil
 }
