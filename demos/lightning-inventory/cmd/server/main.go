@@ -1,6 +1,6 @@
 // Command server is the Lightning inventory demo: one binary that runs as the control
-// service (UI, API, the read-only view of the Lightning Table), as a producer task or as a
-// query task, by
+// service (UI, API, the read-only view of the Lightning Table, and the console that reads and
+// writes one position at a time), as a producer task or as a query task, by
 // LIGHTNING_ROLE. Terraform deploys the three as ECS services and tells each what it needs
 // in environment variables (see docs/specs/launchpad.md).
 package main
@@ -81,13 +81,33 @@ func runControl(ctx context.Context, cfg config.Config) error {
 	if err != nil {
 		return fmt.Errorf("could not load the AWS configuration: %w", err)
 	}
+	// The console (Select, Query, Sell, Stock) works on one position at a time inside a request.
+	// It looks the position up with the console account's Global key, and writes it with that
+	// account's Kafka key, never the producers' or the query tasks' keys. The Kafka client
+	// connects on the first write, and creates no topic: it has no permission to.
+	cat, err := catalog.New(cfg.LocationsPerSKU)
+	if err != nil {
+		return err
+	}
+	codec, err := worker.NewCodec(cfg.ValueSchemaID)
+	if err != nil {
+		return err
+	}
+	sender, err := worker.NewKafkaSender(cfg.KafkaBootstrap, cfg.ConsoleKafkaAPIKey, cfg.ConsoleKafkaAPISecret, cfg.Topic)
+	if err != nil {
+		return err
+	}
+	defer sender.Close()
 	hc := &http.Client{Timeout: 30 * time.Second}
 	svc := server.New(server.Options{
 		DemoName: cfg.DemoName, Region: cfg.AWSRegion, Topic: cfg.Topic, Namespace: cfg.MetricsNamespace,
 		AccessToken: cfg.AccessToken, WorkerToken: cfg.WorkerToken,
-		Tables:  lightning.NewTables(cfg.EnvironmentID, cfg.KafkaClusterID, cfg.Topic, lightning.Auth{Key: cfg.StatusAPIKey, Secret: cfg.StatusAPISecret}, hc),
-		Latency: &cw.Reader{API: cloudwatch.NewFromConfig(awsCfg), Namespace: cfg.MetricsNamespace},
-		Usage:   confluentmetrics.New(cfg.CloudAPIKey, cfg.CloudAPISecret, cfg.KafkaClusterID, cfg.Topic, hc),
+		Tables:    lightning.NewTables(cfg.EnvironmentID, cfg.KafkaClusterID, cfg.Topic, lightning.Auth{Key: cfg.StatusAPIKey, Secret: cfg.StatusAPISecret}, hc),
+		Latency:   &cw.Reader{API: cloudwatch.NewFromConfig(awsCfg), Namespace: cfg.MetricsNamespace},
+		Usage:     confluentmetrics.New(cfg.CloudAPIKey, cfg.CloudAPISecret, cfg.KafkaClusterID, cfg.Topic, hc),
+		Catalog:   cat,
+		Positions: lightning.NewQuerier(cfg.AWSRegion, cfg.EnvironmentID, cfg.KafkaClusterID, lightning.Auth{Key: cfg.ConsoleGlobalAPIKey, Secret: cfg.ConsoleGlobalAPISecret}, hc),
+		Writer:    &worker.Writer{Codec: codec, Sender: sender},
 	})
 	assets, err := fs.Sub(frontend.Dist, "dist")
 	if err != nil {

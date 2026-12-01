@@ -15,6 +15,8 @@ type SyncSender interface {
 	SendSync(ctx context.Context, key string, value []byte) (partition int32, offset int64, err error)
 }
 
+var _ SyncSender = (*KafkaSender)(nil)
+
 // Ack is what the brokers acknowledged for one record.
 type Ack struct {
 	Partition int32

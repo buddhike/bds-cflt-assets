@@ -73,6 +73,12 @@ type PositionWriter interface {
 	Write(ctx context.Context, sku, location string, quantity int32) (worker.Ack, error)
 }
 
+// The real clients are what the console is given (cmd/server).
+var (
+	_ PositionReader = (*lightning.Querier)(nil)
+	_ PositionWriter = (*worker.Writer)(nil)
+)
+
 // consoleState is what the console keeps: the limits and the one place in line for Sell and
 // Stock. It is per task, which is the whole demo: there is exactly one control task.
 type consoleState struct {
