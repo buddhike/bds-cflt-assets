@@ -31,10 +31,11 @@ const (
 	usageRateLimited = 5 * time.Minute
 )
 
-// Run keeps the Lightning Table's phase and Confluent's usage numbers fresh, until ctx
-// ends. It only reads: Terraform makes the table and removes it.
+// Run keeps the Lightning Table's phase and Confluent's usage numbers fresh, and the load's
+// progress saved, until ctx ends. It only reads the table: Terraform makes it and removes it.
 func (s *Service) Run(ctx context.Context) {
 	go s.usageLoop(ctx)
+	go s.saveLoop(ctx)
 	var errWait time.Duration
 	for ctx.Err() == nil {
 		wait, failed := s.pollTable(ctx, errWait)

@@ -58,6 +58,9 @@ type CatalogueView struct {
 	SizeLocked      bool   `json:"size_locked"`
 	SKUsBounds      Bounds `json:"skus_bounds"`
 	LocationsBounds Bounds `json:"locations_bounds"`
+	// SaveError is set while the catalogue's state cannot be saved (a fixed message; the cause is
+	// in the log).
+	SaveError string `json:"save_error,omitempty"`
 }
 
 // TableView is the Lightning Table's state.
@@ -162,6 +165,7 @@ func (s *Service) State() State {
 		SKUs: s.cat.size.SKUs, Locations: s.cat.size.Locations, Positions: s.cat.positions, SizeLocked: s.cat.locked,
 		SKUsBounds:      Bounds{Min: 1, Max: catalog.MaxSKUs, Default: catalog.MaxSKUs},
 		LocationsBounds: Bounds{Min: 1, Max: catalog.MaxLocations, Default: catalog.MaxLocations},
+		SaveError:       s.saveErr,
 	}
 	return st
 }

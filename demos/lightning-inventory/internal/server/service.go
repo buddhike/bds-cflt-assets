@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"lightninginv/internal/catalog"
+	"lightninginv/internal/catalogstore"
 	"lightninginv/internal/confluentmetrics"
 	"lightninginv/internal/cw"
 	"lightninginv/internal/lightning"
@@ -58,6 +59,9 @@ type Options struct {
 	// the producers' and at the full size. The size in use is the one the operator chose
 	// (catalogueSize), which control also tells the workers in every plan.
 	Catalog catalog.Catalog
+	// Store keeps the catalogue's state (its size and the progress of its load) across a
+	// restart of this task. Nil keeps it in memory only, as the tests do.
+	Store catalogstore.Store
 	// Positions and Writer are the console's look-up and write. The console answers 503 while
 	// either is nil.
 	Positions PositionReader
@@ -98,6 +102,11 @@ type bucket struct {
 type Service struct {
 	o Options
 
+	// saveMu serialises everything that writes the catalogue's state to the store, and the
+	// changes that must be kept before they take effect. It is taken before mu, never inside it:
+	// a call to the store is never made with mu held, so the heartbeats do not wait for it.
+	saveMu sync.Mutex
+
 	mu      sync.Mutex
 	events  load
 	queries queryLoad
@@ -117,6 +126,10 @@ type Service struct {
 		message string
 		err     string
 	}
+	// dirty says the load's progress changed since it was last kept; the save loop keeps it.
+	dirty bool
+	// saveErr is what the state says when the last write to the store failed ("" when it did not).
+	saveErr  string
 	usage    confluentmetrics.Usage
 	usageErr string
 	latCache map[time.Duration]latEntry
@@ -218,13 +231,17 @@ func (s *Service) Heartbeat(hb protocol.Heartbeat) (protocol.Plan, error) {
 		// Only a report of the current load counts: one from an earlier load (a producer
 		// that has not yet seen the new epoch) must not mark this load's shards done.
 		if s.seed.active && hb.SeedEpoch == s.seed.epoch {
-			s.seed.errors += hb.SeedErrors
+			if hb.SeedErrors > 0 {
+				s.seed.errors += hb.SeedErrors
+				s.dirty = true
+			}
 			for _, sh := range hb.SeedDone {
 				// A shard counts once, when its owner first reports it done: a resend (a lost
 				// answer) or a report from a worker the shard was taken from adds nothing.
 				if sh >= 0 && sh < catalog.Shards && s.seed.shards[sh].owner == hb.ID && !s.seed.shards[sh].done {
 					s.seed.shards[sh].done = true
 					s.seed.loaded += hb.SeedRecords[sh]
+					s.dirty = true
 				}
 			}
 		}
@@ -343,6 +360,14 @@ func (s *Service) change(l *load, c LoadChange, maxRate int) error {
 	if err := checkRate(c.Rate, maxRate); err != nil {
 		return err
 	}
+	if c.Running != nil && *c.Running {
+		// The events write positions of the catalogue as it is now: from here on it is that
+		// one, whatever the load of the catalogue does later. The size is fixed, and kept, before
+		// the first of them is sent.
+		if err := s.fixSize(); err != nil {
+			return err
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if c.Rate != nil {
@@ -350,11 +375,6 @@ func (s *Service) change(l *load, c LoadChange, maxRate int) error {
 	}
 	if c.Running != nil {
 		l.running = *c.Running
-		if l == &s.events && l.running {
-			// The events write positions of the catalogue as it is now: from here on it is that
-			// one, whatever the load of the catalogue does later.
-			s.lockSizeLocked()
-		}
 	}
 	return nil
 }
@@ -416,24 +436,39 @@ func (s *Service) ChangeQueries(c LoadChange) error {
 	return nil
 }
 
-// StartSeed begins the one-off load of the catalogue.
+// StartSeed begins the one-off load of the catalogue. It fixes the catalogue's size. The new load
+// is kept in the store before it takes effect, so a restart cannot forget a load that producers
+// have already been told about.
 func (s *Service) StartSeed() error {
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	switch {
 	case s.table.phase != lightning.PhaseActive:
+		s.mu.Unlock()
 		return fmt.Errorf("%w: load the catalogue when the Lightning Table is active", ErrConflict)
 	case s.seed.active && !s.seedFinishedLocked():
+		s.mu.Unlock()
 		return fmt.Errorf("%w: the catalogue is already loading", ErrConflict)
 	case len(s.aliveLocked("producer", s.o.Now())) == 0:
+		s.mu.Unlock()
 		return fmt.Errorf("%w: no producer task is running", ErrConflict)
 	}
-	s.lockSizeLocked()
-	s.seed.epoch++
+	rec := s.recordLocked()
+	rec.SizeLocked, rec.Active, rec.Epoch = true, true, s.seed.epoch+1
+	rec.ShardsDone, rec.Loaded, rec.Errors, rec.Started = nil, 0, 0, s.o.Now()
+	s.mu.Unlock()
+	if err := s.save(rec); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cat.locked = true
+	s.seed.epoch = rec.Epoch
 	s.seed.active = true
 	s.seed.shards = [catalog.Shards]shard{}
 	s.seed.loaded, s.seed.errors = 0, 0
-	s.seed.started = s.o.Now()
+	s.seed.started = rec.Started
 	return nil
 }
 
