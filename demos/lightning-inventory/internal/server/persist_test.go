@@ -3,7 +3,10 @@ package server
 import (
 	"context"
 	"errors"
+	"log/slog"
+	"net/http"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -37,7 +40,9 @@ func (f *fakeStore) Load(context.Context) (catalogstore.Record, bool, error) {
 
 func (f *fakeStore) Save(_ context.Context, r catalogstore.Record) error {
 	f.mu.Lock()
+	// Only the next Save is held.
 	inSave, release := f.inSave, f.release
+	f.inSave = nil
 	f.mu.Unlock()
 	if inSave != nil {
 		close(inSave)
@@ -202,8 +207,10 @@ func TestAChangeIsKeptBeforeItTakesEffect(t *testing.T) {
 			t.Fatalf("what the store said reached the caller: %v", err)
 		}
 		c := s.State().Catalogue
-		if c.SKUs != 100 || c.SaveError == "" {
-			t.Fatalf("a size that was not kept took effect, or the failure is not shown: %+v", c)
+		// The answer to the request says it was not made. Nothing is waiting to be saved, so the
+		// page does not say that something is.
+		if c.SKUs != 100 || c.SaveError != "" {
+			t.Fatalf("a size that was not kept took effect, or a banner says progress is unsaved: %+v", c)
 		}
 		st.failWith(nil)
 		if err := s.ChangeCatalogueSize(SizeChange{SKUs: ptr(200), Locations: ptr(5)}); err != nil {
@@ -280,12 +287,13 @@ func contains(s, sub string) bool {
 
 // The store is slow or stuck: the heartbeats and the state do not wait for it.
 func TestAHeldStoreDoesNotBlockHeartbeatsOrState(t *testing.T) {
-	st := &fakeStore{inSave: make(chan struct{}), release: make(chan struct{})}
+	inSave, release := make(chan struct{}), make(chan struct{})
+	st := &fakeStore{inSave: inSave, release: release}
 	s, _ := newStoredSvc(t, st)
 	done := make(chan error, 1)
 	go func() { done <- s.ChangeCatalogueSize(SizeChange{SKUs: ptr(100), Locations: ptr(5)}) }()
 	select {
-	case <-st.inSave:
+	case <-inSave:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the store was not called")
 	}
@@ -305,7 +313,7 @@ func TestAHeldStoreDoesNotBlockHeartbeatsOrState(t *testing.T) {
 	if c := s.State().Catalogue; c.SKUs != catalog.MaxSKUs {
 		t.Fatalf("a size that is not kept yet took effect: %+v", c)
 	}
-	close(st.release)
+	close(release)
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
@@ -483,5 +491,354 @@ func TestWithoutAStoreNothingIsKept(t *testing.T) {
 	if s.flushProgress() {
 		t.Fatal("failed")
 	}
-	s.saveLoop(func() context.Context { c, cancel := context.WithCancel(context.Background()); cancel(); return c }())
+	if c := s.State().Catalogue; c.SKUs != 100 || c.Locations != 5 || c.SaveError != "" {
+		t.Fatalf("%+v", c)
+	}
+	// The loop has nothing to do and returns at once, even when its context is live.
+	done := make(chan struct{})
+	go func() { s.saveLoop(context.Background()); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the save loop of a service with no store did not return")
+	}
+}
+
+// While the progress is not in the store the page says so, and a refused change does not: it was
+// not made, and its answer said so.
+func TestTheBannerIsAboutUnsavedProgressOnly(t *testing.T) {
+	st := &fakeStore{}
+	s, _ := newStoredSvc(t, st)
+	s.Heartbeat(hb("p1", "producer"))
+	if err := s.StartSeed(); err != nil {
+		t.Fatal(err)
+	}
+	st.failWith(errors.New("throttled"))
+	yes := true
+	if err := s.ChangeEvents(LoadChange{Running: &yes}); err != nil {
+		t.Fatal(err) // the size was fixed by the load already: nothing to keep
+	}
+	if c := s.State().Catalogue; c.SaveError != "" {
+		t.Fatalf("a banner with nothing unsaved: %+v", c)
+	}
+	p, _ := s.Heartbeat(hb("p1", "producer"))
+	h := hb("p1", "producer")
+	h.SeedEpoch, h.SeedDone, h.SeedRecords = p.SeedEpoch, []int{p.SeedShards[0]}, map[int]int64{p.SeedShards[0]: 1}
+	s.Heartbeat(h)
+	s.flushProgress()
+	if c := s.State().Catalogue; c.SaveError == "" {
+		t.Fatalf("progress is unsaved and the page does not say so: %+v", c)
+	}
+}
+
+// A store that is down for minutes is a line a minute in the log, not one a second, and the line
+// says what the store said and how long it has been failing.
+func TestAStoreThatIsDownIsLoggedOnceInAWhile(t *testing.T) {
+	l := &captured{}
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(l, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+
+	st := &fakeStore{}
+	s, _ := newStoredSvc(t, st)
+	s.Heartbeat(hb("p1", "producer"))
+	if err := s.StartSeed(); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := s.Heartbeat(hb("p1", "producer"))
+	st.failWith(errors.New("ProvisionedThroughputExceededException: slow down"))
+	for i := 0; i < 130; i++ {
+		h := hb("p1", "producer")
+		h.SeedEpoch, h.SeedErrors = p.SeedEpoch, 1 // a change to keep, every second
+		s.Heartbeat(h)
+		if !s.flushProgress() {
+			t.Fatal("the flush did not fail")
+		}
+	}
+	out := l.String()
+	if n := strings.Count(out, "Could not save the catalogue's state"); n != 3 { // the 1st, 60th and 120th
+		t.Fatalf("%d lines for 130 failures in a row, want 3:\n%s", n, out)
+	}
+	if !strings.Contains(out, "ProvisionedThroughputExceededException") || !strings.Contains(out, "failures_in_a_row=60") {
+		t.Fatalf("the line does not say what the store said or for how long:\n%s", out)
+	}
+	st.failWith(nil)
+	if s.flushProgress() {
+		t.Fatal("failed")
+	}
+	if out := l.String(); !strings.Contains(out, "The catalogue's state is being saved again") || !strings.Contains(out, "failures_before=130") {
+		t.Fatalf("the recovery is not logged:\n%s", out)
+	}
+}
+
+type captured struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (c *captured) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.Write(p)
+}
+
+func (c *captured) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.String()
+}
+
+// Nothing the store said reaches a browser: not in the answer to the request that failed, and not
+// in the state.
+func TestWhatTheStoreSaidDoesNotReachTheBrowser(t *testing.T) {
+	st := &fakeStore{}
+	s, _ := newStoredSvc(t, st)
+	h := newHandler(t, s)
+	hdr := cookieHdr()
+	hdr[CSRFHeader] = "1"
+	secret := "AccessDeniedException: User: arn:aws:sts::123456789012:assumed-role/demo/task is not authorized"
+	st.failWith(errors.New(secret))
+
+	rec := do(h, "POST", "/api/catalogue/size", hdr, `{"skus":100,"locations":5}`)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	s.Heartbeat(hb("p1", "producer"))
+	if rec := do(h, "POST", "/api/catalogue/load", hdr, ``); rec.Code != http.StatusBadGateway || contains(rec.Body.String(), "AccessDenied") {
+		t.Fatalf("load: %d %s", rec.Code, rec.Body)
+	}
+	for _, body := range []string{rec.Body.String(), do(h, "GET", "/api/state", hdr, "").Body.String()} {
+		for _, leak := range []string{"AccessDenied", "arn:aws", "123456789012", "assumed-role"} {
+			if contains(body, leak) {
+				t.Errorf("the browser was sent %q: %s", leak, body)
+			}
+		}
+	}
+}
+
+// A size that is asked for faster than a person can choose one is refused, and the answers that
+// cost nothing are not counted against it.
+func TestSizeChangesAreRateLimited(t *testing.T) {
+	st := &fakeStore{}
+	s, clock := newStoredSvc(t, st)
+	for i := 1; i <= 5; i++ { // the burst
+		if err := s.ChangeCatalogueSize(SizeChange{SKUs: ptr(100 + i), Locations: ptr(5)}); err != nil {
+			t.Fatalf("change %d: %v", i, err)
+		}
+	}
+	_, saves := st.saved()
+	if err := s.ChangeCatalogueSize(SizeChange{SKUs: ptr(200), Locations: ptr(5)}); !errors.Is(err, ErrTooMany) {
+		t.Fatalf("%v, want ErrTooMany", err)
+	}
+	if _, n := st.saved(); n != saves {
+		t.Fatal("a refused change was saved")
+	}
+	// The size that is there costs nothing, so it is answered.
+	if err := s.ChangeCatalogueSize(SizeChange{SKUs: ptr(105), Locations: ptr(5)}); err != nil {
+		t.Fatalf("the size in force was refused: %v", err)
+	}
+	*clock = clock.Add(time.Second)
+	if err := s.ChangeCatalogueSize(SizeChange{SKUs: ptr(200), Locations: ptr(5)}); err != nil {
+		t.Fatalf("after a second: %v", err)
+	}
+	// A fixed size is answered 409, not 429, however fast it is asked.
+	yes := true
+	if err := s.ChangeEvents(LoadChange{Running: &yes}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 10; i++ {
+		if err := s.ChangeCatalogueSize(SizeChange{SKUs: ptr(300 + i), Locations: ptr(5)}); !errors.Is(err, ErrConflict) {
+			t.Fatalf("%v, want ErrConflict", err)
+		}
+	}
+}
+
+// heldStart returns a service whose next save (the load's) is held, and a channel for what the
+// load answers.
+func heldStart(t *testing.T) (s *Service, st *fakeStore, started chan error, release func()) {
+	t.Helper()
+	inSave, rel := make(chan struct{}), make(chan struct{})
+	st = &fakeStore{inSave: inSave, release: rel}
+	s, _ = newStoredSvc(t, st)
+	s.Heartbeat(hb("p1", "producer"))
+	started = make(chan error, 1)
+	go func() { started <- s.StartSeed() }()
+	select {
+	case <-inSave:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the load did not reach the store")
+	}
+	return s, st, started, func() { close(rel) }
+}
+
+func settles(t *testing.T, what string, c <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-c:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s did not finish", what)
+		return nil
+	}
+}
+
+// Changes made while a load is being kept wait for it and then see that the size is fixed.
+func TestASizeChangeBehindALoadSeesTheSizeFixed(t *testing.T) {
+	s, _, started, release := heldStart(t)
+	size := make(chan error, 1)
+	go func() { size <- s.ChangeCatalogueSize(SizeChange{SKUs: ptr(100), Locations: ptr(5)}) }()
+	select {
+	case err := <-size:
+		t.Fatalf("a size change went through while the load was being kept: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	release()
+	if err := settles(t, "the load", started); err != nil {
+		t.Fatal(err)
+	}
+	if err := settles(t, "the size change", size); !errors.Is(err, ErrConflict) {
+		t.Fatalf("%v, want ErrConflict: the load had fixed the size", err)
+	}
+	if c := s.State().Catalogue; c.SKUs != catalog.MaxSKUs || !c.SizeLocked {
+		t.Fatalf("%+v", c)
+	}
+}
+
+// Starting the events behind a load finds the size fixed already and writes nothing of its own.
+func TestStartingTheEventsBehindALoadWritesNothingMore(t *testing.T) {
+	s, st, started, release := heldStart(t)
+	yes := true
+	events := make(chan error, 1)
+	go func() { events <- s.ChangeEvents(LoadChange{Running: &yes}) }()
+	release()
+	if err := settles(t, "the load", started); err != nil {
+		t.Fatal(err)
+	}
+	if err := settles(t, "the events", events); err != nil {
+		t.Fatal(err)
+	}
+	if _, saves := st.saved(); saves != 1 {
+		t.Fatalf("%d writes, want only the load's", saves)
+	}
+	if !s.State().Events.Running {
+		t.Fatal("the events did not start")
+	}
+}
+
+// A progress flush that waits behind a new load writes the new load, not what the old one had done.
+func TestAFlushBehindANewLoadWritesTheNewLoad(t *testing.T) {
+	st := &fakeStore{}
+	s, _ := newStoredSvc(t, st)
+	s.Heartbeat(hb("p1", "producer"))
+	if err := s.StartSeed(); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := s.Heartbeat(hb("p1", "producer"))
+	first := p.SeedEpoch
+	h := hb("p1", "producer")
+	h.SeedEpoch, h.SeedDone, h.SeedRecords = first, p.SeedShards, map[int]int64{}
+	for _, sh := range p.SeedShards {
+		h.SeedRecords[sh] = 2
+	}
+	s.Heartbeat(h) // the first load is done, and that is not yet kept
+
+	inSave, release := make(chan struct{}), make(chan struct{})
+	st.mu.Lock()
+	st.inSave, st.release = inSave, release
+	st.mu.Unlock()
+	second := make(chan error, 1)
+	go func() { second <- s.StartSeed() }()
+	<-inSave
+	flushed := make(chan bool, 1)
+	go func() { flushed <- s.flushProgress() }()
+	select {
+	case <-flushed:
+		t.Fatal("a flush went through while a load was being kept")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+	if err := settles(t, "the second load", second); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case failed := <-flushed:
+		if failed {
+			t.Fatal("the flush failed")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the flush did not finish")
+	}
+	rec, _ := st.saved()
+	if rec.Epoch != first+1 || len(rec.ShardsDone) != 0 || rec.Loaded != 0 {
+		t.Fatalf("kept %+v: the first load's progress under the second's epoch", rec)
+	}
+}
+
+// Shards a producer finished that the store never saw: after a restore they are not counted from a
+// report that arrives before they are leased, and once leased they are counted exactly once.
+func TestShardsDoneButNeverSavedAreCountedOnceAfterARestore(t *testing.T) {
+	st := &fakeStore{}
+	a, _ := newStoredSvc(t, st)
+	if err := a.Restore(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	a.Heartbeat(hb("p1", "producer"))
+	if err := a.StartSeed(); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := a.Heartbeat(hb("p1", "producer"))
+	epoch := p.SeedEpoch
+	h := hb("p1", "producer")
+	h.SeedEpoch, h.SeedDone, h.SeedRecords = epoch, p.SeedShards[:10], map[int]int64{}
+	for _, sh := range h.SeedDone {
+		h.SeedRecords[sh] = 3
+	}
+	a.Heartbeat(h) // ten shards done in a's memory, and never flushed
+
+	b, _ := newStoredSvc(t, st)
+	if err := b.Restore(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if c := b.State().Catalogue; c.ShardsDone != 0 || c.Records != 0 || c.Status != "loading" {
+		t.Fatalf("the replacement knows more than was kept: %+v", c)
+	}
+	b.Heartbeat(h) // the shards have no owner yet: this report counts for nothing
+	if c := b.State().Catalogue; c.Records != 0 {
+		t.Fatalf("a report of shards nobody leased counted: %+v", c)
+	}
+	b.Heartbeat(h) // leased to p1 by now, so p1's report is taken
+	if c := b.State().Catalogue; c.ShardsDone != 10 || c.Records != 30 {
+		t.Fatalf("%+v: want the ten shards counted once", c)
+	}
+	b.Heartbeat(h) // and a resend adds nothing
+	if c := b.State().Catalogue; c.ShardsDone != 10 || c.Records != 30 {
+		t.Fatalf("%+v: a resend counted again", c)
+	}
+	rest := hb("p1", "producer")
+	rest.SeedEpoch, rest.SeedRecords = epoch, map[int]int64{}
+	for sh := 10; sh < catalog.Shards; sh++ {
+		rest.SeedDone = append(rest.SeedDone, sh)
+		rest.SeedRecords[sh] = 3
+	}
+	b.Heartbeat(rest)
+	if c := b.State().Catalogue; c.Status != "loaded" || c.Records != 3*catalog.Shards {
+		t.Fatalf("%+v: want 192 records, each shard once", c)
+	}
+}
+
+// A saved record that is not usable stops the restore, and it is a kind of error that is not
+// worth trying again.
+func TestARecordThatIsNotValidIsNotUsable(t *testing.T) {
+	st := &fakeStore{found: true, rec: catalogstore.Record{SKUs: 5, Locations: 5, Active: true, Epoch: 3}} // a load on a free size
+	s, _ := newStoredSvc(t, st)
+	err := s.Restore(context.Background())
+	if !errors.Is(err, catalogstore.ErrNotUsable) {
+		t.Fatalf("%v, want ErrNotUsable", err)
+	}
+	// A store that could not be read is not.
+	st = &fakeStore{loadErr: errors.New("timeout")}
+	s, _ = newStoredSvc(t, st)
+	if err := s.Restore(context.Background()); err == nil || errors.Is(err, catalogstore.ErrNotUsable) {
+		t.Fatalf("%v", err)
+	}
 }

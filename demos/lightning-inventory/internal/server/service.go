@@ -106,6 +106,10 @@ type Service struct {
 	// changes that must be kept before they take effect. It is taken before mu, never inside it:
 	// a call to the store is never made with mu held, so the heartbeats do not wait for it.
 	saveMu sync.Mutex
+	// saveFailures counts the failed writes to the store in a row, for the log. saveMu guards it.
+	saveFailures int
+	// sizeChanges bounds how often the size is changed.
+	sizeChanges *tokenBucket
 
 	mu      sync.Mutex
 	events  load
@@ -128,7 +132,7 @@ type Service struct {
 	}
 	// dirty says the load's progress changed since it was last kept; the save loop keeps it.
 	dirty bool
-	// saveErr is what the state says when the last write to the store failed ("" when it did not).
+	// saveErr is what the state says while the load's progress is not in the store ("" when it is).
 	saveErr  string
 	usage    confluentmetrics.Usage
 	usageErr string
@@ -172,6 +176,8 @@ func New(o Options) *Service {
 		latFly:   map[time.Duration]*latCall{},
 		latErr:   map[time.Duration]latErrEntry{},
 		console:  newConsoleState(o.Now()),
+
+		sizeChanges: newTokenBucket(MaxSizeChangesPerSec, 5, o.Now()),
 	}
 	// Control's state is in memory, so a restarted control would count its loads from 0 again
 	// and could reuse an epoch a producer already holds, which that producer would take for the

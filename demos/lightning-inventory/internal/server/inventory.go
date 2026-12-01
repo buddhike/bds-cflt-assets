@@ -61,7 +61,8 @@ var (
 	// ErrTooMany is a request over the server's rate for it, or one that gave up waiting behind
 	// another adjustment, or a 429 from the table (429, with Retry-After).
 	ErrTooMany = errors.New("too many requests")
-	// ErrUpstream is Confluent (the table or Kafka) failing or refusing (502).
+	// ErrUpstream is Confluent (the table or Kafka) or the catalogue's store (DynamoDB) failing or
+	// refusing (502).
 	ErrUpstream = errors.New("upstream error")
 	// ErrTimeout is Confluent (the table or Kafka) not answering in InventoryTimeout (504).
 	ErrTimeout = errors.New("timed out")

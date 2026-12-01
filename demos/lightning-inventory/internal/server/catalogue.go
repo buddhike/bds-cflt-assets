@@ -62,6 +62,11 @@ func (s *Service) positionsAt(z catalog.Size) int64 {
 	return c.Pairs()
 }
 
+// MaxSizeChangesPerSec bounds how often the browser may change the size (a token bucket with the
+// same burst). A change counts positions and writes to the store, so it is not free; a person
+// choosing a size needs far less.
+const MaxSizeChangesPerSec = 2
+
 // ChangeCatalogueSize chooses the catalogue's size, for the catalogue load and the events that
 // follow. It is refused once the size is locked (see catalogueSize), unless it is the size already
 // chosen: asking again for what is there changes nothing. The new size is kept in the store before
@@ -71,22 +76,25 @@ func (s *Service) ChangeCatalogueSize(c SizeChange) error {
 	if err != nil {
 		return err
 	}
-	// Counting the positions walks every SKU: not under a lock.
-	positions := s.positionsAt(z)
+	// What costs nothing is answered first: the size that is there, and a size that is fixed.
+	if done, err := s.sizeAnswered(z); done {
+		return err
+	}
+	if !s.sizeChanges.allow(s.o.Now()) {
+		return tooMany(fmt.Sprintf("at most %d size changes per second", MaxSizeChangesPerSec))
+	}
 	s.saveMu.Lock()
 	defer s.saveMu.Unlock()
+	// Another change may have been made while this one waited its turn.
+	if done, err := s.sizeAnswered(z); done {
+		return err
+	}
+	// Counting the positions walks every SKU. Only one change at a time gets here (saveMu).
+	positions := s.positionsAt(z)
 	s.mu.Lock()
-	if z == s.cat.size {
-		s.mu.Unlock()
-		return nil
-	}
-	if s.cat.locked {
-		s.mu.Unlock()
-		return errSizeLocked
-	}
 	rec := s.recordLocked()
-	rec.SKUs, rec.Locations = z.SKUs, z.Locations
 	s.mu.Unlock()
+	rec.SKUs, rec.Locations = z.SKUs, z.Locations
 	if err := s.save(rec); err != nil {
 		return err
 	}
@@ -94,6 +102,20 @@ func (s *Service) ChangeCatalogueSize(c SizeChange) error {
 	s.cat.size, s.cat.positions = z, positions
 	s.mu.Unlock()
 	return nil
+}
+
+// sizeAnswered says whether a change to size z needs no work: it is the size already in force
+// (done, nil) or the size is fixed (done, errSizeLocked).
+func (s *Service) sizeAnswered(z catalog.Size) (done bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case z == s.cat.size:
+		return true, nil
+	case s.cat.locked:
+		return true, errSizeLocked
+	}
+	return false, nil
 }
 
 // fixSize fixes the catalogue's size, keeping that in the store before it takes effect. It
@@ -153,24 +175,23 @@ func (s *Service) recordLocked() catalogstore.Record {
 	return r
 }
 
-// save keeps r in the store. The caller holds saveMu and not mu. A failure is logged in full and
-// shown in the state in a fixed message, and it is the caller's to act on.
+// save keeps r in the store. The caller holds saveMu and not mu. A failure is a fixed message to the
+// caller; what the store said is logged, the first time and then every sixtieth failure in a row,
+// so a store that is down for minutes is one line a minute, not one a second.
 func (s *Service) save(r catalogstore.Record) error {
 	if s.o.Store == nil {
 		return nil
 	}
-	err := s.o.Store.Save(context.Background(), r)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err != nil {
-		s.saveErr = "the catalogue's state could not be saved: a restart of the control task would not remember it"
-		slog.Error("Could not save the catalogue's state", "error", oneLine(err.Error()))
+	if err := s.o.Store.Save(context.Background(), r); err != nil {
+		if s.saveFailures++; s.saveFailures == 1 || s.saveFailures%60 == 0 {
+			slog.Error("Could not save the catalogue's state", "error", oneLine(err.Error()), "failures_in_a_row", s.saveFailures)
+		}
 		return errSave
 	}
-	if s.saveErr != "" {
-		slog.Info("Saving the catalogue's state again")
+	if s.saveFailures > 0 {
+		slog.Info("The catalogue's state is being saved again", "failures_before", s.saveFailures)
+		s.saveFailures = 0
 	}
-	s.saveErr = ""
 	return nil
 }
 
@@ -193,7 +214,7 @@ func (s *Service) Restore(ctx context.Context) error {
 	}
 	if found {
 		if err := rec.Validate(); err != nil {
-			return fmt.Errorf("the catalogue's saved state is not valid: %w", err)
+			return fmt.Errorf("%w: %v", catalogstore.ErrNotUsable, err)
 		}
 	}
 	if !found {
@@ -229,34 +250,28 @@ const saveEvery = time.Second
 
 // saveLoop keeps the load's progress in the store, at most once every saveEvery and only when it
 // changed, until ctx ends. Heartbeats only mark the progress as changed: the store is never
-// called on their path. A write that fails is tried again at the next tick; the first failure
-// and every sixtieth after it is logged. Progress lost to a stop in between is loaded again by
-// the producers, which is harmless: the records of a shard are the same every time.
+// called on their path. A write that fails is tried again at the next tick (save logs the failure
+// once a minute at most). Progress lost to a stop in between is loaded again by the producers,
+// which is harmless: the records of a shard are the same every time.
 func (s *Service) saveLoop(ctx context.Context) {
 	if s.o.Store == nil {
 		return
 	}
 	t := time.NewTicker(saveEvery)
 	defer t.Stop()
-	failures := 0
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 		}
-		if s.flushProgress() {
-			failures++
-			if failures == 1 || failures%60 == 0 {
-				slog.Warn("The catalogue's progress is not being saved", "failures", failures)
-			}
-		} else {
-			failures = 0
-		}
+		s.flushProgress()
 	}
 }
 
-// flushProgress keeps the progress if it changed, and reports whether that failed.
+// flushProgress keeps the progress if it changed, and reports whether that failed. The state
+// shows SaveError while progress that has changed is not in the store, and only then: a change the
+// operator asked for that could not be kept was not made, and its answer says so.
 func (s *Service) flushProgress() (failed bool) {
 	s.saveMu.Lock()
 	defer s.saveMu.Unlock()
@@ -268,11 +283,14 @@ func (s *Service) flushProgress() (failed bool) {
 	rec := s.recordLocked()
 	s.dirty = false
 	s.mu.Unlock()
-	if err := s.save(rec); err != nil {
-		s.mu.Lock()
+	err := s.save(rec)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err != nil {
 		s.dirty = true
-		s.mu.Unlock()
+		s.saveErr = "the catalogue load's progress could not be saved: a restart of the control task would not remember it"
 		return true
 	}
+	s.saveErr = ""
 	return false
 }
