@@ -319,6 +319,7 @@ Rules of Sell and Stock, after the table is read:
 * Adjustments run **one at a time** in the control task, so two adjustments never interleave their read-modify-write cycles. A request waits for its turn inside its 10 s. This is all the lock does. It does not make a result right:
   * The table lags. Two clicks inside the lag both read the old quantity and write the same one. That is the demo, and the responses show it.
   * Other writers (the live events and the catalogue load) can write the same key between an adjustment's read and its write, and the adjustment then overwrites theirs.
+  * An earlier adjustment that timed out may still be in flight and land after the next adjustment's read. The turn is released when the response is returned, not when the producer's goroutine ends, and a later write supersedes the earlier one.
   * The server keeps no record of what it last wrote, so a write the table has not shown yet is not known to the next read.
 * There is exactly one control task (`desired_count = 1`, never two at once), so one task serialises them all. Two control tasks would not serialise against each other. The catalogue check is stateless, so it would work with any number of them.
 * A request that is still waiting for its turn when the browser leaves is dropped: it reads and writes nothing, and gets no answer. So is one whose browser had already left when the turn was free.
@@ -608,7 +609,7 @@ Service accounts, their roles and keys:
 * **Console.**
   * A missing console variable stops the control task at start, naming it (`config.Load`). A setting that is present and wrong (a Kafka bootstrap that is not `host:port`, say) does not: the control task logs an Error, "The inventory console is off", and runs with the console off. Its three endpoints answer 503, and the UI, the heartbeat and every load work. The console does not come back until the task restarts.
   * A read right after a write may return the old quantity: the lag is the demo, and no delay is stated (item 10 of "Not documented").
-  * Adjustments are serialised inside one control task, and there is only one. That stops interleaved cycles only: a read inside the table's lag, or a write by the live events or the catalogue load between a read and a write, still gives a result the user did not expect.
+  * Adjustments are serialised inside one control task, and there is only one. That stops interleaved cycles only: a read inside the table's lag, a write by the live events or the catalogue load between a read and a write, or an earlier adjustment that timed out and lands late, still gives a result the user did not expect.
   * The console is refused until the table is ACTIVE, as the loads are.
   * It reads the table with a Global key whose behaviour on a Standard cluster is unverified (checklist item 3 for the query account, item 11 for the console's).
   * A control task replaced by an update has no console state to lose: the limits refill at start.
