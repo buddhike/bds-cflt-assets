@@ -1,9 +1,10 @@
 <script>
   import { onMount } from 'svelte'
-  import { GetState, GetLatency, ChangeEvents, ChangeQueries, LoadCatalogue } from './api.js'
+  import { GetState, GetLatency, ChangeEvents, ChangeQueries, ChangeCatalogueSize, LoadCatalogue } from './api.js'
   import Logo from './Logo.svelte'
   import Notice from './Notice.svelte'
   import LoadPanel from './LoadPanel.svelte'
+  import CataloguePanel from './CataloguePanel.svelte'
   import Chart from './Chart.svelte'
   import MetricsPanel from './MetricsPanel.svelte'
   import InventoryPanel from './InventoryPanel.svelte'
@@ -63,6 +64,7 @@
   }
   const changeEvents = (c) => act(() => ChangeEvents(c))
   const changeQueries = (c) => act(() => ChangeQueries(c))
+  const changeSize = (z) => act(() => ChangeCatalogueSize(z))
   const loadCatalogue = () => act(LoadCatalogue)
 
   const phase = $derived(state?.table.phase ?? '')
@@ -120,31 +122,7 @@
         {#if state.table.error}<Notice tone="warn" title="Lightning Table.">{state.table.error}</Notice>{/if}
         {#if phase === 'FAILED'}<Notice tone="danger" title="The Lightning Table failed.">{state.table.message || 'No reason was given.'}</Notice>{/if}
 
-        <section class="panel">
-          <div class="panel-head">
-            <h2>Catalogue</h2>
-            <span class="pill" class:ok={cat.status === 'loaded'} class:busy={cat.status === 'loading'}>
-              {cat.status === 'loaded' ? 'Loaded' : cat.status === 'loading' ? 'Loading…' : 'Not loaded'}
-            </span>
-          </div>
-          <div class="stack">
-            <p class="muted">
-              {n(cat.skus)} SKUs at {n(cat.locations)} locations, each SKU stocked at about 10: some 10 million positions, produced once to <code>{state.topic}</code>.
-            </p>
-            {#if cat.status !== 'not_loaded'}
-              <div role="progressbar" aria-label="Catalogue loaded" aria-valuemin="0" aria-valuemax={cat.shards_total} aria-valuenow={cat.shards_done} class="bar">
-                <div class="fill" style={`width: ${(100 * cat.shards_done) / cat.shards_total}%`}></div>
-              </div>
-              <span class="hint">{cat.shards_done} of {cat.shards_total} parts, {n(cat.records)} records sent{cat.errors ? `, ${n(cat.errors)} errors` : ''}.</span>
-            {/if}
-            <div class="row">
-              <button class="primary" disabled={busy || !active || cat.status === 'loading'} onclick={loadCatalogue}>
-                {cat.status === 'loaded' ? 'Load again' : 'Load catalogue'}
-              </button>
-              {#if !active}<span class="hint">Needs the Lightning Table to be active.</span>{/if}
-            </div>
-          </div>
-        </section>
+        <CataloguePanel {cat} topic={state.topic} {active} {busy} onsize={changeSize} onload={loadCatalogue} />
 
         <LoadPanel title="Inventory events" unit="Events" load={state.events} bounds={state.events_bounds} {busy} onchange={changeEvents}>
           <div class="kpis">

@@ -1,7 +1,7 @@
 // The one place the UI talks to the Go control service: calls over HTTP. Components import
 // from here and never call fetch themselves. The browser can set only whether each load
-// runs and its rate (the server bounds both) and, for the inventory console, one position and
-// the word sell or stock.
+// runs and its rate, the catalogue's size (the server bounds all three) and, for the inventory
+// console, one position and the word sell or stock.
 
 /** A request the server refused or could not answer. Its text is the server's message. */
 export class ApiError extends Error {
@@ -48,7 +48,14 @@ export const ChangeEvents = (change) => http('POST', '/api/events', change)
 /** Starts or stops all the queries ({running}) or single scenarios ({scenarios: {by_sku: true}}), and/or sets their total rate. Resolves to the new state. */
 export const ChangeQueries = (change) => http('POST', '/api/queries', change)
 
-/** Loads the whole catalogue into the topic, once. */
+/**
+ * Chooses how many SKUs and locations (stores) the catalogue has, before it is loaded. The server
+ * bounds both and refuses a change once the catalogue has started to load or the events have run.
+ * Resolves to the new state.
+ */
+export const ChangeCatalogueSize = ({ skus, locations }) => http('POST', '/api/catalogue/size', { skus, locations })
+
+/** Loads the whole catalogue (at the size the server holds) into the topic. */
 export const LoadCatalogue = () => http('POST', '/api/catalogue/load')
 
 /** Picks a random position that the catalogue stocks. Resolves to {sku, location_id}. */
