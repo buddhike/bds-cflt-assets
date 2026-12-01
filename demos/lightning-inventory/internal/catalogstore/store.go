@@ -79,10 +79,16 @@ func (r Record) Normalised() Record {
 	return r
 }
 
+// ErrNotUsable marks a saved record that no control wrote: it is damaged, or of another layout.
+// Reading it again will not help, unlike a store that could not be reached, so a caller that
+// retries must not retry this.
+var ErrNotUsable = errors.New("the catalogue's saved state is not usable")
+
 // Store keeps one Record.
 type Store interface {
 	// Load returns the record, or found false when none was ever saved (a demo that has not been
-	// asked anything yet). An error is a record that cannot be read or is not valid.
+	// asked anything yet). An error is a store that could not be read, or a record that is not
+	// valid (ErrNotUsable).
 	Load(ctx context.Context) (r Record, found bool, err error)
 	// Save replaces the record.
 	Save(ctx context.Context, r Record) error

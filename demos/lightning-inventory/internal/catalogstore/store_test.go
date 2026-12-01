@@ -168,8 +168,13 @@ func TestErrorsAreWrappedAndKeepTheirCause(t *testing.T) {
 	d, api := newDynamo()
 	boom := errors.New("AccessDeniedException: not allowed")
 	api.getErr, api.putErr = boom, boom
-	if _, _, err := d.Load(context.Background()); !errors.Is(err, boom) || !strings.Contains(err.Error(), "could not read") {
+	_, _, err := d.Load(context.Background())
+	if !errors.Is(err, boom) || !strings.Contains(err.Error(), "could not read") {
 		t.Errorf("Load: %v", err)
+	}
+	// A store that could not be reached may answer next time: it is not a record that is not usable.
+	if errors.Is(err, ErrNotUsable) {
+		t.Error("an unreachable store was reported as a record that is not usable")
 	}
 	if err := d.Save(context.Background(), sample()); !errors.Is(err, boom) || !strings.Contains(err.Error(), "could not save") {
 		t.Errorf("Save: %v", err)
@@ -226,8 +231,14 @@ func TestACorruptItemIsRefused(t *testing.T) {
 		mutate(m)
 		d, api := newDynamo()
 		api.items = map[string]map[string]types.AttributeValue{"catalogue": m}
-		if _, found, err := d.Load(context.Background()); err == nil || found {
+		_, found, err := d.Load(context.Background())
+		if err == nil || found {
 			t.Errorf("%s: read as found=%v, err=%v", name, found, err)
+			continue
+		}
+		// Reading it again will not help, and the log line is one line.
+		if !errors.Is(err, ErrNotUsable) || strings.Contains(err.Error(), "\n") {
+			t.Errorf("%s: %q is not a one-line ErrNotUsable", name, err)
 		}
 	}
 }

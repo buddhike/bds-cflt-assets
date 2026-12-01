@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -80,7 +81,7 @@ func (d *Dynamo) Load(ctx context.Context) (Record, bool, error) {
 	}
 	r, err := decode(out.Item)
 	if err != nil {
-		return Record{}, false, fmt.Errorf("the catalogue's saved state is not usable: %w", err)
+		return Record{}, false, fmt.Errorf("%w: %v", ErrNotUsable, err)
 	}
 	return r, true, nil
 }
@@ -134,25 +135,27 @@ func encode(r Record, now time.Time) map[string]types.AttributeValue {
 	return item
 }
 
+// decode reads an item back into a Record. Every problem it finds is reported, in one line.
 func decode(item map[string]types.AttributeValue) (Record, error) {
 	var r Record
-	var err error
+	var problems []string
+	problem := func(format string, args ...any) { problems = append(problems, fmt.Sprintf(format, args...)) }
 	intOf := func(name string) int64 {
 		v, ok := item[name].(*types.AttributeValueMemberN)
 		if !ok {
-			err = errors.Join(err, fmt.Errorf("%s is missing or not a number", name))
+			problem("%s is missing or not a number", name)
 			return 0
 		}
-		n, perr := strconv.ParseInt(v.Value, 10, 64)
-		if perr != nil {
-			err = errors.Join(err, fmt.Errorf("%s is not a whole number", name))
+		n, err := strconv.ParseInt(v.Value, 10, 64)
+		if err != nil {
+			problem("%s is not a whole number", name)
 		}
 		return n
 	}
 	boolOf := func(name string) bool {
 		v, ok := item[name].(*types.AttributeValueMemberBOOL)
 		if !ok {
-			err = errors.Join(err, fmt.Errorf("%s is missing or not a boolean", name))
+			problem("%s is missing or not a boolean", name)
 		}
 		return ok && v.Value
 	}
@@ -167,12 +170,12 @@ func decode(item map[string]types.AttributeValue) (Record, error) {
 	if v, ok := item[attrShardsDone]; ok {
 		ns, isSet := v.(*types.AttributeValueMemberNS)
 		if !isSet {
-			err = errors.Join(err, fmt.Errorf("%s is not a number set", attrShardsDone))
+			problem("%s is not a number set", attrShardsDone)
 		} else {
 			for _, s := range ns.Value {
-				n, perr := strconv.Atoi(s)
-				if perr != nil {
-					err = errors.Join(err, fmt.Errorf("%s holds %q", attrShardsDone, s))
+				n, err := strconv.Atoi(s)
+				if err != nil {
+					problem("%s holds %q", attrShardsDone, s)
 					continue
 				}
 				r.ShardsDone = append(r.ShardsDone, n)
@@ -183,18 +186,18 @@ func decode(item map[string]types.AttributeValue) (Record, error) {
 	if v, ok := item[attrStarted]; ok {
 		s, isStr := v.(*types.AttributeValueMemberS)
 		if !isStr {
-			err = errors.Join(err, fmt.Errorf("%s is not a string", attrStarted))
-		} else if t, perr := time.Parse(time.RFC3339Nano, s.Value); perr != nil {
-			err = errors.Join(err, fmt.Errorf("%s is not a time", attrStarted))
+			problem("%s is not a string", attrStarted)
+		} else if t, err := time.Parse(time.RFC3339Nano, s.Value); err != nil {
+			problem("%s is not a time", attrStarted)
 		} else {
 			r.Started = t
 		}
 	}
-	if err != nil {
-		return Record{}, err
+	if len(problems) > 0 {
+		return Record{}, errors.New(strings.Join(problems, "; "))
 	}
-	if verr := r.Validate(); verr != nil {
-		return Record{}, verr
+	if err := r.Validate(); err != nil {
+		return Record{}, err
 	}
 	return r, nil
 }
