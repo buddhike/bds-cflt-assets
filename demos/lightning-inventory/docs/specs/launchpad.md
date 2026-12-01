@@ -528,7 +528,7 @@ Scope: this section covers the size, its lock and the saved state. It does not c
 | Positions | Set by the size and the density. Shown in the UI once the size is applied: about 10 million at the full size, 288 at 100 SKUs and 5 locations (density 10) |
 | Who bounds it | Control (`catalog.Size.Validate`). The browser sends two integers and nothing else |
 | Endpoint | `POST /api/catalogue/size`, body `{"skus": n, "locations": n}`, both required. Same gate and strict JSON as the other changes. Answers with the state |
-| Rate | 2 changes per second, burst 5 (`MaxSizeChangesPerSec`), then 429. The size already in force (200) and a fixed size (409) are answered first and are not counted |
+| Rate | 2 changes per second, burst 5 (`MaxSizeChangesPerSec`), then 429 with `Retry-After: 1`. The size already in force (200) and a fixed size (409) are answered first and are not counted |
 
 * The full size makes the very keys it always made. A smaller size is **another population, not a subset**: a SKU's locations depend on the number of locations.
 * The size reaches the workers in every plan (`skus`, `locations`). A worker that gets none (an older control) uses the full size.
@@ -592,7 +592,7 @@ sequenceDiagram
     C->>D: PutItem (load progress, at most once a second, only if changed)
 ```
 
-* **Kept first, then applied.** A change that cannot be saved does not happen. The browser gets 502 with a fixed message. The cause is in the log, the first time and then once for every 60 failures in a row.
+* **Kept first, then applied.** A change that cannot be saved does not happen. The browser gets 502 with a fixed message. The cause is in the log, the first time and then once for every 60 failures in a row. A run of failures ends after a minute without one. Each write has its own 10 s deadline, because a write holds the lock every change waits behind.
 * **Progress is flushed by a loop.** Heartbeats only mark it changed, so they never wait for DynamoDB. A failed flush is retried every second. While changed progress is not in the store the state shows `save_error`. A refused change does not set it: it was not made, and its answer said so.
 * **Lost progress is harmless.** A flush lost at a stop is loaded again by the producers. A shard's records are the same every time.
 * **One writer.** There is one control task, and the old one stops before the new one starts (`deployment_minimum_healthy_percent = 0`). Writes are unconditional.
@@ -607,7 +607,9 @@ Control restores the state before it serves anything.
 | Nothing saved | It saves the starting state (full size, not fixed, no load). That shows a missing permission at once |
 | A record | The size, its lock and the load are taken as they were. The epoch is the saved one, so producers part-way through carry on |
 | A record that is not valid (negative count, shard out of range, a load on a free size, another layout) | The restore fails at once (`ErrNotUsable`) and the task exits. The task does not guess, and reading the record again would not mend it |
-| DynamoDB cannot be reached | Tried 4 times, 3 s apart. At worst that is 49 s, inside the 60 s health check grace. Then the task exits and ECS starts another |
+| DynamoDB cannot be reached | Tried 4 times, 3 s apart. At worst that is 49 s. Then the task exits and ECS starts another |
+
+The control service's health check grace is 120 s (`health_check_grace_period_seconds`, raised from 60). The restore, at worst 49 s, and then two good load balancer checks 15 s apart (30 s) must fit in it, or ECS stops a task that is slow but fine. `cmd/server/main_test.go` reads all three limits from `tf/` and fails if they stop fitting.
 
 * **A record that is not usable needs a person.** ECS keeps restarting the control task. Delete the item with `id = catalogue` from the table to start over. Control then starts with the full size, not fixed, no load recorded. That is wrong if the catalogue was loaded: see the limit about a catalogue loaded before the state was saved.
 * After a restore the shards that were saved done are not leased again.
@@ -766,6 +768,7 @@ Adding the catalogue size and its saved state to a running demo (an apply over i
 | DynamoDB table `<name>-catalogue` and the `control_catalogue` policy | Created. Nothing the topic or the table depends on changes. Confirm in `terraform plan` |
 | Control task definition | New variable `LIGHTNING_CATALOGUE_TABLE`. The control service is redeployed with it. A new control needs it, or it exits at start naming it |
 | First start of the new control | Nothing is saved, so it saves the full size, not fixed. See the limit above for a catalogue that was already loaded |
+| Control service | `health_check_grace_period_seconds` goes from 60 to 120. It changes in place |
 | Workers | They follow the size in the plan. An older worker ignores it and uses the full size, so do not choose another size while old and new tasks run together |
 
 Moving a running demo from the earlier design (app-enabled table) to this one:
