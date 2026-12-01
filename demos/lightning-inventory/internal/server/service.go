@@ -54,7 +54,9 @@ type Options struct {
 	Tables                             Tables
 	Latency                            LatencyReader
 	Usage                              UsageReader
-	// Catalog is the population the console accepts positions from, the same as the producers'.
+	// Catalog is the density of the population the console accepts positions from, the same as
+	// the producers' and at the full size. The size in use is the one the operator chose
+	// (catalogueSize), which control also tells the workers in every plan.
 	Catalog catalog.Catalog
 	// Positions and Writer are the console's look-up and write. The console answers 503 while
 	// either is nil.
@@ -101,6 +103,7 @@ type Service struct {
 	queries queryLoad
 	workers map[string]*workerInfo
 	buckets map[int64]*bucket
+	cat     catalogueSize
 	seed    struct {
 		epoch   int // loads started so far; reports of an older one are ignored
 		active  bool
@@ -161,6 +164,9 @@ func New(o Options) *Service {
 	// and could reuse an epoch a producer already holds, which that producer would take for the
 	// same load. Counting from the start time makes a restart's epochs new ones.
 	svc.seed.epoch = int(o.Now().Unix())
+	// The catalogue is the full one until the operator chooses a smaller one.
+	svc.cat.size = catalog.FullSize
+	svc.cat.positions = svc.positionsAt(catalog.FullSize)
 	return svc
 }
 
@@ -223,7 +229,8 @@ func (s *Service) Heartbeat(hb protocol.Heartbeat) (protocol.Plan, error) {
 			}
 		}
 		n := len(s.aliveLocked("producer", now))
-		plan := protocol.Plan{Run: s.events.running, Rate: float64(s.events.rate) / float64(max(n, 1)), Workers: n}
+		plan := protocol.Plan{Run: s.events.running, Rate: float64(s.events.rate) / float64(max(n, 1)), Workers: n,
+			SKUs: s.cat.size.SKUs, Locations: s.cat.size.Locations}
 		if s.seed.active {
 			s.assignSeedLocked(now)
 			var mine []int
@@ -245,7 +252,8 @@ func (s *Service) Heartbeat(hb protocol.Heartbeat) (protocol.Plan, error) {
 				on = append(on, sc)
 			}
 		}
-		return protocol.Plan{Run: len(on) > 0, Scenarios: on, Rate: float64(s.queries.rate) / float64(max(n, 1)), Workers: n}, nil
+		return protocol.Plan{Run: len(on) > 0, Scenarios: on, Rate: float64(s.queries.rate) / float64(max(n, 1)), Workers: n,
+			SKUs: s.cat.size.SKUs, Locations: s.cat.size.Locations}, nil
 	}
 }
 
@@ -342,6 +350,11 @@ func (s *Service) change(l *load, c LoadChange, maxRate int) error {
 	}
 	if c.Running != nil {
 		l.running = *c.Running
+		if l == &s.events && l.running {
+			// The events write positions of the catalogue as it is now: from here on it is that
+			// one, whatever the load of the catalogue does later.
+			s.lockSizeLocked()
+		}
 	}
 	return nil
 }
@@ -415,6 +428,7 @@ func (s *Service) StartSeed() error {
 	case len(s.aliveLocked("producer", s.o.Now())) == 0:
 		return fmt.Errorf("%w: no producer task is running", ErrConflict)
 	}
+	s.lockSizeLocked()
 	s.seed.epoch++
 	s.seed.active = true
 	s.seed.shards = [catalog.Shards]shard{}

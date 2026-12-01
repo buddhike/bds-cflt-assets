@@ -194,14 +194,14 @@ func (s *Service) SelectPosition() (Position, error) {
 	if !s.console.lookup.allow(s.o.Now()) {
 		return Position{}, tooMany(fmt.Sprintf("at most %d queries or selections per second", MaxLookupsPerSec))
 	}
-	sku, loc := s.o.Catalog.Pick(rand.IntN)
+	sku, loc := s.sizedCatalog().Pick(rand.IntN)
 	return Position{SKU: sku, LocationID: loc}, nil
 }
 
 // checkPosition refuses a sku and location the catalogue does not stock. It runs before any
 // SQL or record is built from them.
 func (s *Service) checkPosition(sku, location string) error {
-	if !s.o.Catalog.Stocks(sku, location) {
+	if !s.sizedCatalog().Stocks(sku, location) {
 		return fmt.Errorf("%w: that position is not in the catalogue", ErrInvalid)
 	}
 	return nil

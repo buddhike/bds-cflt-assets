@@ -38,6 +38,7 @@ func (s *Service) Handler(assets fs.FS) http.Handler {
 	mux.HandleFunc("GET /api/latency", s.handleLatency)
 	mux.HandleFunc("POST /api/events", s.handleLoad(s.ChangeEvents))
 	mux.HandleFunc("POST /api/queries", s.handleLoad(s.ChangeQueries))
+	mux.HandleFunc("POST /api/catalogue/size", s.handleCatalogueSize)
 	mux.HandleFunc("POST /api/catalogue/load", func(w http.ResponseWriter, _ *http.Request) {
 		if err := s.StartSeed(); err != nil {
 			writeError(w, statusFor(err), err)
@@ -177,6 +178,18 @@ func (s *Service) handleLoad(apply func(LoadChange) error) http.HandlerFunc {
 		}
 		writeJSON(w, http.StatusOK, s.State())
 	}
+}
+
+func (s *Service) handleCatalogueSize(w http.ResponseWriter, r *http.Request) {
+	var c SizeChange
+	if !decode(w, r, &c) {
+		return
+	}
+	if err := s.ChangeCatalogueSize(c); err != nil {
+		writeError(w, statusFor(err), err)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.State())
 }
 
 func statusFor(err error) int {

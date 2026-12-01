@@ -49,8 +49,15 @@ type CatalogueView struct {
 	ShardsTotal int    `json:"shards_total"`
 	Records     int64  `json:"records"`
 	Errors      int64  `json:"errors"`
-	SKUs        int    `json:"skus"`
-	Locations   int    `json:"locations"`
+	// SKUs and Locations are the catalogue's size: the one chosen, which the load sends.
+	SKUs      int `json:"skus"`
+	Locations int `json:"locations"`
+	// Positions is how many records the load sends at that size.
+	Positions int64 `json:"positions"`
+	// SizeLocked says the size can no longer change: the load has started or the events have run.
+	SizeLocked      bool   `json:"size_locked"`
+	SKUsBounds      Bounds `json:"skus_bounds"`
+	LocationsBounds Bounds `json:"locations_bounds"`
 }
 
 // TableView is the Lightning Table's state.
@@ -151,7 +158,11 @@ func (s *Service) State() State {
 			status = "loaded"
 		}
 	}
-	st.Catalogue = CatalogueView{Status: status, ShardsDone: done, ShardsTotal: catalog.Shards, Records: s.seed.loaded, Errors: s.seed.errors, SKUs: catalog.MaxSKUs, Locations: catalog.MaxLocations}
+	st.Catalogue = CatalogueView{Status: status, ShardsDone: done, ShardsTotal: catalog.Shards, Records: s.seed.loaded, Errors: s.seed.errors,
+		SKUs: s.cat.size.SKUs, Locations: s.cat.size.Locations, Positions: s.cat.positions, SizeLocked: s.cat.locked,
+		SKUsBounds:      Bounds{Min: 1, Max: catalog.MaxSKUs, Default: catalog.MaxSKUs},
+		LocationsBounds: Bounds{Min: 1, Max: catalog.MaxLocations, Default: catalog.MaxLocations},
+	}
 	return st
 }
 
