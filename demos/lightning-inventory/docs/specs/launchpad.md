@@ -20,6 +20,8 @@ The API they build on the Lightning Table answers two questions. The demo measur
 2. **By locations** (`by_locations`): the inventory of one SKU at a given set of 1 to 50 `location_id`s. See "Interpretation of the second scenario".
 3. **By key** (`by_key`): a primary key look-up, the one position (`quantity`) of one `sku` at one `location_id`. At most one row.
 
+A fourth part is not a load: the **inventory console** shows read-after-write for one position. The user selects a position, queries it, sells or stocks one unit (a write to Kafka), and queries again to watch the table catch up. See "Inventory console".
+
 ## Verified facts about Lightning Tables
 
 Facts verified from Confluent's documentation pages under `https://docs.confluent.io/cloud/current/`, read 2026-11-27, and from AWS docs. The table gives each fact and its source.
@@ -29,14 +31,15 @@ Facts verified from Confluent's documentation pages under `https://docs.confluen
 | A Lightning Table materialises a topic for low-latency SQL queries. It is updated within 100 ms of data arriving in the topic. Enabling it takes several minutes. | `lightning-tables/overview.html`, `lightning-tables/manage.html` |
 | Available on Basic, Standard, Enterprise and Dedicated clusters, **AWS only**, in some regions. Per the region tables (`clusters/regions.html`): us-east-1, us-east-2, us-west-2, ap-northeast-1, ap-northeast-2, ap-southeast-2, ap-south-1, ap-southeast-1, eu-central-1, eu-west-1, eu-west-2. `tf/` rejects any other `aws_region` in a precondition. | `lightning-tables/limitations.html`, `clusters/regions.html` |
 | The topic needs a registered schema (Avro, Protobuf or JSON Schema). | `lightning-tables/limitations.html` |
-| **Modes**: append (default) or **upsert**, chosen automatically from the topic's `cleanup.policy`. With `compact` the table keeps the latest record per Kafka record key, which is the primary key. The key may be raw bytes or schema-based. A record with a null value deletes the key. | `lightning-tables/limitations.html` |
+| **Modes**: append (default) or **upsert**, chosen automatically from the topic's `cleanup.policy`. With `compact` the table keeps the latest record per Kafka record key, which is the primary key. The key may be raw bytes or schema-based. Last write wins: a later record with the same key replaces the earlier one. A record with a null value deletes the key, and a later record adds it back. | `lightning-tables/limitations.html` |
 | **Enable (REST)** (documented; the app does **not** call it, Terraform does it): `POST https://api.confluent.cloud/rtce/v1/rtce-topics`. Auth: HTTP Basic with a Cloud or Global API key. Body: `{"spec":{"cloud":"AWS","region":..,"topic_name":..,"environment":{"id":..},"kafka_cluster":{"id":..},"description":..}}`. Answers **202** (being created) or **409** if it is already there. `topic_name` must match `^[a-zA-Z][a-zA-Z0-9_]*$` (no hyphen). | `lightning-tables/manage.html`, API reference `ccloud/create-rtce-v-1-rtce-topic/` |
 | **Read**: the app reads the **list**, `GET /rtce/v1/rtce-topics?environment=<env>&spec.kafka_cluster=<lkc>`. It picks its topic from `data[]` by `spec.topic_name`. Answer: 200 with `data[].status.phase` in PENDING, PROVISIONING, ACTIVE, DELETING, FAILED, UNAVAILABLE (and `status.error_message`). A topic that is not in the list has no table. The by-name `GET /rtce/v1/rtce-topics/{topic_name}` is documented, and answered 403 for the status account's key on a live account while the list worked. A table is queryable only when ACTIVE. Paging: a `metadata.next` URL is followed (same host only, at most 10 pages). That field is the usual Confluent list shape, not verified for this API. | live account (list), API reference `ccloud/list-rtce-v-1-rtce-topics/`, `lightning-tables/manage.html` |
 | **Disable (REST)** (documented; not called by the app): `DELETE /rtce/v1/rtce-topics/{topic_name}?environment=<env>&spec.kafka_cluster=<lkc>`. Answers **204** (being deleted), or 404 when there is none. | API reference `ccloud/delete-rtce-v-1-rtce-topic/` |
 | **Terraform enables and disables the table**: `resource "confluent_rtce_topic"`. Arguments: `cloud` ("AWS"), `region`, `topic_name`, `description`, `environment { id }`, `kafka_cluster { id }`, plus a `timeouts { create, delete }` block. All arguments are required in provider 2.96.0, where `description` is required although the manage page calls it optional (schema of the provider binary). It exports `api_version`, `kind`, `resource_name`. It has no `credentials` block: it uses the provider's own Cloud API key. To disable, remove the resource and apply. The provider docs mark it General Availability. | `lightning-tables/manage.html` ("Terraform" under enable and disable), provider docs `docs/resources/confluent_rtce_topic.md`, `terraform providers schema` of 2.96.0 |
 | **Who may manage a table** (enable, disable, edit the description): `OrganizationAdmin`, `EnvironmentAdmin`, `CloudClusterAdmin`, or `ResourceOwner` on the topic. The page says: "A Cloud API key or Global API key for Terraform access." Here Terraform runs with the launching user's Cloud API key (Launchpad's `confluent_cloud_api_key`). | `lightning-tables/access-control.html`, `lightning-tables/manage.html` (Prerequisites) |
 | **Who may query**: `OrganizationAdmin`, `EnvironmentAdmin`, `CloudClusterAdmin` or `DeveloperRead` (cluster or topic scope). For MCP the table lists DeveloperRead on the cluster or the topic as "Query data". The OAuth path names DeveloperRead on the Kafka cluster and on the Schema Registry cluster. | `lightning-tables/access-control.html` |
-| **Query (REST)**: `POST https://sql.<region>.aws.confluent.cloud/query/v1`. Auth: HTTP Basic with a **Global API key**. Body: `{"catalog_name":"<env id>","database_name":"<lkc id>","query":"<SQL>","options":{"max_result_rows":N,"result_format":"JSON"}}`. The table is named by the topic name (backticks when it has non-alphanumerics). **200** returns the result inline (`result.data` is an array of rows of strings). **202** means the server decided the result is large or slow: poll it (`/query/v1/jobs/.../status`) and download it from a presigned URL. The client cannot choose which. 404 = table not available yet. 429 = rate limit. | `lightning-tables/query/api.html` |
+| **Query (REST)**: `POST https://sql.<region>.aws.confluent.cloud/query/v1`. Auth: HTTP Basic with a **Global API key**. Body: `{"catalog_name":"<env id>","database_name":"<lkc id>","query":"<SQL>","options":{"max_result_rows":N,"result_format":"JSON"}}`. The table is named by the topic name (backticks when it has non-alphanumerics). **200** returns the result inline (shape in the next row). **202** means the server decided the result is large or slow: poll it (`/query/v1/jobs/.../status`) and download it from a presigned URL. The client cannot choose which. 404 = table not available yet. 429 = rate limit. | `lightning-tables/query/api.html` |
+| **Query response shape** (JSON result format, the one the demo asks for): `{"api_version":"query/v1","kind":"Statement","result":{"result_format":"JSON","schema":{"columns":[{"name":"ORDER_ID","type":{"type":"VARCHAR","nullable":false,"length":2147483647}}, ...]},"data":[["ORD-4521","completed","128.50"]]}}`. `result.schema.columns[].name` names the columns, in the order of the values of each row. `result.data` is an array of rows, each an array of string-encoded values (under JSON "column values are strings"; `ROW`, `ARRAY` and `MAP` are nested arrays). `options.max_result_rows` limits the rows, and with no limit all rows return. The page's key look-up example is `SELECT * FROM orders_topic WHERE ORDER_ID = 'ORD-4521'`, a key with a schema, not raw bytes. | `lightning-tables/query/api.html` ("Query request", "Query response"; the page is dated Nov 16, 2026), read 2026-12-01 |
 | **SQL** supported: key lookups, `=`, `!=`, comparisons, `IN`, `NOT IN`, `IS NULL`, `LIKE`, `BETWEEN`, `AND`/`OR`, column selection, `ORDER BY`, `LIMIT`. Not supported: aggregates, `GROUP BY`, joins, subqueries. | `lightning-tables/query/sql-reference.html` |
 | **Auth for queries**: a Global API key owned by a principal with `DeveloperRead` on the topic and on the Schema Registry cluster. The page says a Global API key works on all supported cluster types "including Basic and Standard". The general Global API key page says Global keys do not support Basic and Standard Kafka clusters. That statement concerns the Kafka data plane. This demo uses the Kafka key, not the Global key, for Kafka. | `lightning-tables/access-control.html`, `security/.../api-keys/overview.html` |
 | **Global API key from Terraform**: `confluent_api_key` with `managed_resource { id = "global", api_version = "global/v1", kind = "Global" }`. A service account owns it (two per account at most). | provider docs `docs/resources/confluent_api_key.md`, CHANGELOG |
@@ -68,6 +71,14 @@ Facts verified from Confluent's documentation pages under `https://docs.confluen
    * See the first-launch checklist.
 7. **Whether the topic can be deleted the moment the table's delete returns.** Terraform destroys the table first (the workers wait on it, it waits on the topic), then a `time_sleep` of 60 s, then the topic.
 8. Cost: only "usage-based billing" (compute, scanned bytes, storage). Scanned bytes grow with query rate and with how many rows a query scans.
+9. **How a raw-bytes key appears in `SELECT *`**, and whether `WHERE key = x'<hex>'` is accepted.
+   * The `by_key` SQL is the owner's example, not a documented one. The documented key example filters on a column of a schema-based key.
+   * The console reads `quantity` by its name in `result.schema.columns`, never by place, so the key column's presence or order does not matter.
+   * An answer with no `quantity` column in its schema, or a value that is not a whole number, is an error naming the problem (502), never a guess.
+10. **How soon the table shows a write.** The overview says the table is updated within 100 ms of data arriving in the topic. That is not a figure for a query after an acknowledgement.
+    * The console states no delay. Its response says only that Kafka acknowledged the write, and that the table may still return the previous quantity.
+    * The user's repeated **Query** clicks measure it.
+11. **Whether `DeveloperWrite` on the topic is enough for the console's Kafka key** to produce with the default idempotent producer, as for the producers (checklist item 9).
 
 ## Decision on who enables the table
 
@@ -105,6 +116,7 @@ Facts verified from Confluent's documentation pages under `https://docs.confluen
 Browser ─HTTPS─► CloudFront ─VPC origin─► internal ALB :80 ─► ECS service "control" (1 task, :8080)
                                                               UI, control API, access gate
                                                               reads the table's status, CloudWatch + Metrics API (read-only)
+                                                              console: looks one position up, writes one record (own account's keys)
                                                                 ▲  poll /internal/heartbeat (worker token, via the ALB)
                               ┌─────────────────────────────────┴───────────────┐
         ECS service "producer" (1..N tasks)                         ECS service "query" (1..N tasks)
@@ -119,7 +131,7 @@ One image, one binary. `LIGHTNING_ROLE` is `control`, `producer` or `query`.
 
 ### Control
 
-* Control is its own service, not part of a worker. Scaling workers therefore never restarts the UI, and one place holds the rates.
+* Control is its own service, not part of a worker. It also serves the inventory console (see that section): a look-up of one position in the table and one record to the topic per click, inside the request. Scaling workers therefore never restarts the UI, and one place holds the rates.
 * It holds state in memory. A replaced task starts from the defaults: loads stopped, default rates, catalogue not loaded.
 * Workers reach control through the internal ALB (security group rule from the worker group only).
 * The `/internal/` paths refuse a request that came through CloudFront.
@@ -193,6 +205,115 @@ One image, one binary. `LIGHTNING_ROLE` is `control`, `producer` or `query`.
 * So `by_locations` is **one SKU at a set of 1..50 locations** (size uniform): `WHERE sku = '…' AND (location_id IN (…) OR location_id IN (…))`, with at most 19 values in a list (see item 3 of "Not documented").
 * This reads as an inventory check ("how much of this item do these stores have").
 * If the owner wants the literal reading, change `internal/lightning/queries.go`. Expect 202 responses, which the client counts as errors (it does not poll them).
+
+## Inventory console (read-after-write)
+
+The console shows what a streaming-fed table does after a write. It works on one position at a time, from the browser, in four steps:
+
+| Step | What happens |
+|---|---|
+| **Select** | The server picks a random position the catalogue stocks (a SKU, then one of its locations). |
+| **Query** | The server looks the position up in the table by primary key (`by_key` SQL) and returns the quantity and the client-side latency. |
+| **Sell** | The server reads the quantity from the table, produces one record with quantity minus 1, and waits for Kafka's acknowledgement. |
+| **Stock** | The same with quantity plus 1. |
+
+The user clicks **Query** again after **Sell** or **Stock** to see the table reflect the write. That gap is the demo.
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant C as Control task
+    participant T as Lightning Table
+    participant K as Kafka topic
+    B->>C: POST /api/inventory/adjust (sku, location_id, action)
+    C->>C: position in the catalogue? (400 if not)
+    C->>T: by_key look-up (console Global key)
+    T-->>C: quantity (previous)
+    C->>K: produce quantity -1 or +1 (acks all)
+    K-->>C: ack (partition, offset)
+    C-->>B: previous, written, ack_ms, partition, offset
+    Note over B,T: the table may still return the previous quantity
+    B->>C: POST /api/inventory/query
+    C->>T: by_key look-up
+    T-->>C: quantity (new, once the table has caught up)
+    C-->>B: found, quantity, latency_ms
+```
+
+### Who decides
+
+The server holds the authority, never the browser.
+
+* The browser sends a `sku` and a `location_id` (Query), and the word `sell` or `stock` (Adjust). It never sends a quantity, a delta, a topic, a table or an endpoint.
+* Strict JSON refuses any other field and any trailing data.
+* The server checks the pair with `catalog.Stocks` before it builds any SQL or record. A pair the catalogue does not stock is refused with 400. The check is pure, so it needs no shared state.
+* The SQL is `lightning.KeyQuery`: it carries only the hex of the key `catalog.Key(sku, location)`, so no text from the request is in it.
+* The record is built by the code the producers use (`Codec.Record`): key `catalog.Key`, Avro value in the Confluent wire format with the schema id Terraform registered.
+
+### API
+
+All three are `POST`, behind the access cookie and the `X-LIGHTNING` header, with `Content-Type: application/json`. Errors are `{"error": "<message>"}`.
+
+| Endpoint | Request | Response |
+|---|---|---|
+| `/api/inventory/select` | none (a body is ignored) | `{"sku", "location_id"}` |
+| `/api/inventory/query` | `{"sku", "location_id"}` | `{"sku", "location_id", "found", "quantity", "latency_ms", "queried_at"}` |
+| `/api/inventory/adjust` | `{"sku", "location_id", "action"}` | `{"sku", "location_id", "action", "previous_quantity", "written_quantity", "ack_ms", "partition", "offset", "written_at", "note"}` |
+
+Fields of the responses:
+
+| Field | Meaning |
+|---|---|
+| `found` | `false` when the table has no row for the position. `quantity` is then `null`, not 0. |
+| `latency_ms` | Client-side: the request sent to the answer read, as the load generator measures it. |
+| `queried_at`, `written_at` | UTC, RFC 3339. `written_at` is when the acknowledgement reached the control task. |
+| `previous_quantity` | What the table said just before the write. It may itself lag an earlier write. |
+| `written_quantity` | What was produced to the topic. |
+| `ack_ms` | Time from handing the record to the Kafka client to its acknowledgement. The first write after the task starts also connects. |
+| `partition`, `offset` | Where Kafka wrote the record (from the produce result). |
+| `note` | States that Kafka acknowledged the write and that the table may still return the previous quantity. |
+
+An adjust response says what Kafka did. **It does not claim the table shows the write.** A read right after a write may return the old quantity. Two clicks inside that gap both read the old quantity, so the second writes the same value as the first. The responses show it (same `previous_quantity`).
+
+### Refusals
+
+| Status | When |
+|---|---|
+| 400 | Body not the exact JSON shape, unknown field, trailing data, a pair the catalogue does not stock, or an action other than `sell` or `stock`. Nothing is looked up or written. |
+| 401, 403 | No access cookie, or no `X-LIGHTNING: 1` header. |
+| 404 | Adjust: the position is not in the table. The message says to load the catalogue first. |
+| 409 | The table is not ACTIVE, or the query endpoint answered 404 (table not available yet). Or an adjustment the rules refuse (below). |
+| 429 | Over the server's rate (with `Retry-After: 1`), or the table answered 429. |
+| 502 | The table refused the query, answered 202 (not followed) or answered something that is not the documented shape. Or Kafka did not acknowledge the write. |
+| 503 | The control task was not given the console's configuration (a misconfigured task only). |
+| 504 | No answer in 10 s, the wait for another adjustment included. |
+
+Rules of Sell and Stock, after the table is read:
+
+| Quantity read | Sell | Stock |
+|---|---|---|
+| Not in the table | 404 | 404 |
+| Outside 0 to 500 | 409 | 409 |
+| 0 | 409 (no negative stock) | writes 1 |
+| 1 to 499 | writes quantity - 1 | writes quantity + 1 |
+| 500 (`catalog.MaxQuantity`) | writes 499 | 409 (the shelf is full) |
+
+* **Choice on the upper bound:** Stock stops at `catalog.MaxQuantity` (500). That is the largest quantity the simulator and the catalogue load write, so a position never leaves the range 0 to 500. It also keeps the value far from the `int` limit of the Avro schema.
+* `worker.Writer` refuses a quantity outside 0 to 500 as well, before it sends anything.
+
+### Bounds (server code, never the browser)
+
+| Bound | Value |
+|---|---|
+| Sell and Stock together | 5 per second, burst 5 (token bucket), then 429 |
+| Query | 20 per second, burst 20, then 429 |
+| One console request | 10 s, the wait for another adjustment included |
+| Adjustments at once | 1 (see below) |
+
+* Adjustments run **one at a time** in the control task. Two concurrent clicks cannot both read one quantity and write the same result because of a race in the server. A request waits for its turn inside its 10 s.
+* There is exactly one control task (`desired_count = 1`, never two at once), so one task serialises them all. Two control tasks would not serialise against each other. The catalogue check is stateless, so it would work with any number of them.
+* An adjustment that has started is finished or abandoned within the timeout even if the browser leaves, because its read and write belong together.
+* A write that gets no acknowledgement in time returns 504 or 502 and says the record **may or may not** have been written. Query shows what the table has. The write is an absolute quantity, so a retry is harmless.
+* The browser cannot raise any of these. The console works only while the table is ACTIVE.
 
 ## Queries and what is measured
 
@@ -275,7 +396,7 @@ Each query task publishes every second:
 * Secrets come from Secrets Manager (one secret `<name>/config`). Each role gets only its own.
 * The provisioner's keys, which Terraform uses to create the topic and the schema, are not in it.
 * What shrank with the hook gone:
-  * Control lost the Global key.
+  * Control lost the Global key of the query account. It now holds the console account's own Kafka and Global keys (see "Confluent permissions").
   * The access token is held by control only and is used only by the access gate. It no longer authenticates a teardown call.
   * The worker token is unchanged (workers still poll control).
 
@@ -313,8 +434,11 @@ Bounds that are code, not configuration (the cluster is billed):
 | Seed rate | 25,000 per second |
 | Locations per query | 1..50 (`IN` lists of at most 19) |
 | Queries in flight | 512 per task |
+| Console: Sell and Stock | 5 per second (burst 5), one at a time |
+| Console: Query | 20 per second (burst 20) |
+| Console: one request | 10 s |
 
-The browser sets only the two rates, and whether each load runs.
+The browser sets only the two rates, and whether each load runs. For the console it sets a position and, for Sell and Stock, the word `sell` or `stock`.
 
 ## Access
 
@@ -323,7 +447,7 @@ As in the demo-builder skill:
 * The per-launch token in `launchpad_url` (sensitive).
 * A `Secure; HttpOnly` cookie.
 * 401 for everything but `/healthz`.
-* Header `X-LIGHTNING` on state changes.
+* Header `X-LIGHTNING` on state changes. That includes the three `POST /api/inventory/*` endpoints.
 * `/internal/*` with the worker token, and never via CloudFront.
 * There is no `/shutdown`.
 
@@ -382,7 +506,12 @@ Service accounts, their roles and keys:
   * The one shared secret and the shared execution role can still read it, as they can every other key.
   * It is a separate account so the control account's Cloud key keeps only `MetricsViewer`. The cluster holds only this demo's topic.
   * `ResourceOwner` on the topic, the narrowest documented management role, was suggested but is not known to work.
-* The query account reads every subject of the registry.
+* The query account reads every subject of the registry. So does the console account.
+* **The control task, which people reach through the UI, holds a key that can write the topic** (the console's Kafka key, `DeveloperWrite` on the topic).
+  * The code writes one position the catalogue stocks, with a quantity of 0 to 500, at most 5 times per second.
+  * A compromised control task could write other records to this topic. The key is confined to that topic and cannot create or delete anything.
+  * The console's Global key is read-only (`DeveloperRead`), like the query tasks'.
+  * Both are in the control task's definition only, injected from Secrets Manager, and are the console account's alone.
 
 ## Launchpad contract
 
@@ -428,6 +557,13 @@ Service accounts, their roles and keys:
   * A producer keeps checking the lease during the flush (up to 30 s).
   * A flush that fails counts in the UI's error count.
 
+* **Console.**
+  * A read right after a write may return the old quantity: the lag is the demo, and no delay is stated (item 10 of "Not documented").
+  * Adjustments are serialised inside one control task, and there is only one.
+  * The console is refused until the table is ACTIVE, as the loads are.
+  * It reads the table with a Global key whose behaviour on a Standard cluster is unverified (checklist item 3 for the query account, item 11 for the console's).
+  * A control task replaced by an update has no console state to lose: the limits refill at start.
+
 ## Effect of an update on a running demo
 
 An update is `terraform apply` over the live demo. **The table is in Terraform now, so `terraform plan` shows it.**
@@ -444,6 +580,16 @@ Other changes:
 | `cleanup.policy` | Changes in place. |
 | Table `description`, `region` or `topic_name` | Read the plan. Whether the provider updates these in place or replaces the table is not documented. |
 | `.avsc` (value schema) | A new schema version, registered before the topic. Make compatible changes only. |
+
+Adding the console to a running demo (an apply over it):
+
+| Change | Effect |
+|---|---|
+| Console service account, three role bindings, two API keys | Created. Nothing the topic, the schema or the table depends on changes, so they are not replaced. This follows from the dependency chain: confirm it in `terraform plan` before applying. |
+| Secret `<name>/config` | A new version with four more entries. |
+| Control task definition | New environment and secrets (Kafka bootstrap, schema id, catalogue density, the console's keys). The control service is redeployed with it. |
+| Effect of the replaced control task | State is in memory: loads stop, rates return to default, and the UI forgets that the catalogue was loaded. The workers and the table keep their data. |
+| Image | The tag follows the commit (`launchpad_ref`), so the new control image and its new variables arrive together. An old control image ignores the new variables. A new one needs them, or it exits at start naming each one. |
 
 Moving a running demo from the earlier design (app-enabled table) to this one:
 
@@ -466,3 +612,7 @@ Moving a running demo from the earlier design (app-enabled table) to this one:
 8. Teardown: `terraform destroy` finishes with no human. The table goes, then (after the 60 s pause) the topic deletes without complaint.
 9. The producers' key (`DeveloperWrite` on the topic only) can produce, with the cluster-scoped key.
 10. CloudWatch shows `Latency` percentiles at 1 s for two tasks together.
+11. **Console look-up.** The console's Global key (`DeveloperRead` on the topic and the subjects) authenticates to the query endpoint. `WHERE key = x'<hex>'` is accepted. The answer's schema has a `quantity` column and one row for a loaded position (item 9 of "Not documented"). A failure shows in the console's error, which names what is wrong.
+12. **Console write.** The console's Kafka key (`DeveloperWrite` on the topic only, cluster-scoped) can produce one record with acks from all replicas from the control task, and the response has a partition and an offset. The first write includes the connection, so its `ack_ms` is higher.
+13. **Read-after-write.** Click Sell, then Query repeatedly. Note how long the table takes to show the new quantity. Nothing documents it (item 10 of "Not documented").
+14. **Console refusals.** Sell at 0 and Stock at 500 answer 409. A position not yet loaded answers 404.

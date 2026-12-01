@@ -11,6 +11,8 @@ The demo asks the table two questions at a rate you set, and charts how long eac
 - **By SKU**: the inventory of all locations for one SKU.
 - **By locations**: one SKU at a set of 1 to 50 locations.
 
+A second part shows **read-after-write** for one position: select it, query it, sell or stock one unit (a write to Kafka), and query again to watch the table catch up.
+
 It is a [Launchpad](../launchpad/README.md) demo. Launch it from Launchpad and open the link.
 [docs/specs/launchpad.md](docs/specs/launchpad.md) covers how it fits together, what was verified in Confluent's documentation and what was not.
 
@@ -24,6 +26,13 @@ It is a [Launchpad](../launchpad/README.md) demo. Launch it from Launchpad and o
    - The charts show p50, p95 and p99 per second for 5, 15 or 60 minutes.
    - A few percent of queries ask for SKUs that do not exist.
 5. **Reported by Confluent** shows the table's compute, scanned bytes and storage from the Metrics API. It is usage, not latency, and arrives minutes late.
+6. **Inventory console**: read-after-write of one position. It needs the catalogue loaded.
+   - **Select** picks a random store and SKU that the catalogue stocks.
+   - **Query** reads the position's quantity from the table by primary key, and shows the latency.
+   - **Sell** and **Stock** write the quantity minus or plus 1 to Kafka. The result shows the quantity read, the quantity written, the acknowledgement time, the partition and the offset.
+   - Query again to see the table reflect the write. A read right after a write may still return the old quantity: that lag is what the demo shows.
+   - Sell at 0 and Stock at 500 are refused. At most 5 adjustments per second.
+   - The API is `POST /api/inventory/select|query|adjust` (see the design doc). The page does not have these buttons yet.
 
 - Nothing starts by itself.
 - The query tasks measure latency from request sent to answer fully read.
@@ -35,7 +44,7 @@ Three ECS services run one image:
 
 | Service | Role |
 |---|---|
-| `control` | UI, API, the table's status |
+| `control` | UI, API, the table's status, the inventory console |
 | `producer` | Produces events and the catalogue load |
 | `query` | Runs the query load |
 
@@ -44,7 +53,8 @@ Three ECS services run one image:
 ## The Lightning Table
 
 - Terraform creates the table (`confluent_rtce_topic`) and removes it on destroy. There is no Launchpad shutdown hook.
-- The control task only reads the table's status. It shows it and keeps the loads off until the table is active.
+- The control task reads the table's status. It shows it and keeps the loads off until the table is active.
+- For the console, the control task also looks one position up in the table and writes one record at a time. It does so with the keys of its own service account (`console`), not the producers' or the query tasks'.
 - Six Confluent service accounts keep each task to what it uses. See "Confluent permissions" in the design doc.
 
 ## The image

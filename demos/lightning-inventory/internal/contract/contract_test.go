@@ -576,3 +576,27 @@ func TestDemoJSONAndImage(t *testing.T) {
 		t.Error("the image workflow must not have a path filter")
 	}
 }
+
+// The console's endpoints are the ones the docs describe: a route that is added, renamed or
+// dropped changes the API the page is written against, so the design doc and CLAUDE.md follow it.
+func TestConsoleEndpointsAreDocumented(t *testing.T) {
+	routes := regexp.MustCompile(`"POST (/api/inventory/\w+)"`).FindAllStringSubmatch(readFile(t, "../server/http.go"), -1)
+	if len(routes) != 3 {
+		t.Fatalf("http.go registers %d console routes, want select, query and adjust", len(routes))
+	}
+	doc := readFile(t, "../../docs/specs/launchpad.md")
+	claude := readFile(t, "../../CLAUDE.md")
+	for _, m := range routes {
+		if !strings.Contains(doc, "`"+m[1]+"`") {
+			t.Errorf("docs/specs/launchpad.md does not describe %s", m[1])
+		}
+		if !strings.Contains(claude, strings.TrimPrefix(m[1], "/api/inventory/")) {
+			t.Errorf("CLAUDE.md does not mention %s", m[1])
+		}
+	}
+	// the console is behind the gate like every state change: the routes are in the gated mux
+	src := readFile(t, "../server/http.go")
+	if strings.Index(src, `"POST /api/inventory/select"`) > strings.Index(src, `root.Handle("/", securityHeaders(s.gate(mux)))`) {
+		t.Error("the console routes are not registered on the gated mux")
+	}
+}
