@@ -19,7 +19,12 @@ It is a [Launchpad](../launchpad/README.md) demo. Launch it from Launchpad and o
 ## Using it
 
 1. Wait for **Table: Active** in the top bar. Terraform creates the table during the launch. It can take a few minutes more to become active.
-2. **Load catalogue** produces the whole population once, in about 7 minutes: 1 million SKUs at 2,000 locations, each SKU stocked at about 10 of them, some 10 million positions.
+2. **Catalogue**: choose its size, then **Load catalogue**.
+   - The default and the maximum are 1,000,000 SKUs at 2,000 locations (stores), each SKU stocked at about 10 of them: some 10 million positions, loaded in about 7 minutes.
+   - Set fewer SKUs or locations (for example 100 SKUs at 5 locations, 288 positions) and click **Apply**. The panel shows how many positions that makes.
+   - At the default density a SKU is stocked at 1 to 19 locations (mean 10), and never at more than the catalogue has.
+   - **The size is fixed** once the catalogue starts to load or the events start. The table keeps its rows, so launch the demo again for another size.
+   - The size and the load's progress are saved in DynamoDB, so a replaced control task still knows the catalogue was loaded.
 3. **Inventory events**: set events per second (1 to 200, default 10) and **Start**. They update random positions of the catalogue.
 4. **Queries**: set queries per second (1 to 1000, default 1) and **Start**.
    - The rate is split evenly between the three scenarios.
@@ -56,6 +61,7 @@ Three ECS services run one image:
 
 - Terraform creates the table (`confluent_rtce_topic`) and removes it on destroy. There is no Launchpad shutdown hook.
 - The control task reads the table's status. It shows it and keeps the loads off until the table is active.
+- The control task keeps the catalogue's size and the load's progress in a DynamoDB table that Terraform makes and removes. It may read and write one item of it and nothing else in DynamoDB.
 - For the console, the control task also looks one position up in the table and writes one record at a time. It does so with the keys of its own service account (`console`), not the producers' or the query tasks'.
 - Six Confluent service accounts keep each task to what it uses. See "Confluent permissions" in the design doc.
 

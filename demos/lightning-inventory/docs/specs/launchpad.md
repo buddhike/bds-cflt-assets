@@ -109,7 +109,7 @@ Facts verified from Confluent's documentation pages under `https://docs.confluen
     6. The service accounts' keys and roles.
   * The control service has no dependency on the table. It stays up and shows DELETING.
 * **Nothing the app creates blocks `terraform destroy`.**
-  * The app's only side effects are records in the topic (deleted with it), CloudWatch metric data (a namespace, not a resource, so nothing to delete), log lines (in a log group Terraform owns) and in-memory state.
+  * The app's only side effects are records in the topic (deleted with it), CloudWatch metric data (a namespace, not a resource, so nothing to delete), log lines (in a log group Terraform owns), one item in the catalogue's DynamoDB table (a table Terraform owns, removed with the demo) and in-memory state.
   * It creates no Confluent, AWS or other resource.
   * Teardown therefore needs no human and no call to the app. It works when the app is already gone.
 
@@ -135,7 +135,8 @@ One image, one binary. `LIGHTNING_ROLE` is `control`, `producer` or `query`.
 ### Control
 
 * Control is its own service, not part of a worker. It also serves the inventory console (see that section): a look-up of one position in the table and one record to the topic per click, inside the request. Scaling workers therefore never restarts the UI, and one place holds the rates.
-* It holds state in memory. A replaced task starts from the defaults: loads stopped, default rates, catalogue not loaded.
+* It holds the rates, the loads and the workers' heartbeats in memory. A replaced task starts from the defaults: loads stopped, default rates.
+* It keeps the catalogue's size and the catalogue load's progress in DynamoDB (see "Catalogue size and its saved state"). A replaced task takes them back.
 * Workers reach control through the internal ALB (security group rule from the worker group only).
 * The `/internal/` paths refuse a request that came through CloudFront.
 
@@ -181,24 +182,27 @@ One image, one binary. `LIGHTNING_ROLE` is `control`, `producer` or `query`.
 * **Value** schema `lightning.inventory.InventoryPosition`: `sku` string, `location_id` string, `quantity` int, all required.
   * Defined in `tf/inventory-value.avsc`, checked against the Go schema by `contract_test.go`.
   * Wire format: magic byte 0, the 4-byte schema id Terraform passes in `LIGHTNING_VALUE_SCHEMA_ID`, Avro binary.
-* **Catalogue**: 1,000,000 SKUs (`SKU-0000000`..`SKU-0999999`) and 2,000 locations (`LOC-0000`..`LOC-1999`).
+* **Catalogue**: up to 1,000,000 SKUs (`SKU-0000000`..`SKU-0999999`) and 2,000 locations (`LOC-0000`..`LOC-1999`).
+  * The operator may choose a smaller size before loading (see "Catalogue size and its saved state"). The default and the maximum are the full size.
   * Dense would be 2 billion pairs, which is neither loadable nor useful.
-  * So each SKU is **stocked at 1..(2n-1) locations (mean `locations_per_sku`, default 10, so about 10 million pairs)**, chosen by a fixed hash.
+  * So each SKU is **stocked at 1..min(2n-1, locations) locations (mean `locations_per_sku`, default 10, so about 10 million pairs at the full size)**, chosen by a fixed hash.
+  * With few locations a SKU has fewer positions than the density says. At 5 locations a SKU is stocked at 1 to 5 of them.
   * **Deviation from the brief ("pre-generate and bake into the image")**: a deterministic function (`internal/catalog`) generates the catalogue. It is not stored.
   * Benefits of the function:
     * It is the same on every task.
     * It costs 0 bytes in the image (a stored pair list would be about 20 MB at 2 bytes per location, plus an index).
     * It needs no load step at start.
     * Any worker can answer "which locations does SKU N stock" without a lookup.
-  * A test pins its first values so a change is noticed.
+  * A test pins its first values so a change is noticed. Another compares the full-size catalogue with the formula it had before sizes existed.
 * **Loading** (the "Load catalogue" button, allowed when the table is ACTIVE):
-  * The 10 million records are produced once, in 64 shards that control leases to producer tasks.
+  * The records (about 10 million at the full size) are produced once, in 64 shards that control leases to producer tasks.
+  * A catalogue with fewer than 64 SKUs has empty shards. Each loads at once, sends nothing and is reported done.
   * The rate is fixed server-side at 25,000 records/s in total (bound 50,000), so about 7 minutes.
   * This is the one place the producer exceeds 200 events/s. The 200 events/s bound applies to the live stream the operator sets. The load is fixed in code, one-shot, and the browser cannot change it.
   * Reloading is harmless (upsert) but repeats the cost.
 * **Live events**: each picks a random catalogue pair and a new quantity (0..500).
 * **Queries** draw from the catalogue, so a key exists once the catalogue is loaded.
-  * A fixed fraction uses a SKU that is not in the catalogue (`SKU-1000000` and above), to measure misses.
+  * A fixed fraction uses a SKU that is not in the catalogue (the numbers from the catalogue's SKU count up, `SKU-1000000` and above at the full size), to measure misses.
   * The fraction is `LIGHTNING_MISS_RATIO`: default 0.02, at most 0.2. It is a Terraform variable, not the browser's.
 
 ### Interpretation of the second scenario
@@ -483,6 +487,7 @@ Bounds that are code, not configuration (the cluster is billed):
 | Events | 1..200 per second (default 10) |
 | Queries | 1..1000 per second (default 1) |
 | Seed rate | 25,000 per second |
+| Catalogue size | 1..1,000,000 SKUs, 1..2,000 locations; 2 changes per second (burst 5) |
 | Locations per query | 1..50 (`IN` lists of at most 19) |
 | Queries in flight | 512 per task |
 | Console: Sell and Stock | 5 per second (burst 5), one at a time |
@@ -490,7 +495,7 @@ Bounds that are code, not configuration (the cluster is billed):
 | Console: request body | 4 KiB |
 | Console: one request | 10 s |
 
-The browser sets only the two rates, and whether each load runs. For the console it sets a position and, for Sell and Stock, the word `sell` or `stock`.
+The browser sets only the two rates, whether each load runs, and the catalogue's size (two integers, until it is fixed). For the console it sets a position and, for Sell and Stock, the word `sell` or `stock`.
 
 ## Access
 
@@ -499,7 +504,7 @@ As in the demo-builder skill:
 * The per-launch token in `launchpad_url` (sensitive).
 * A `Secure; HttpOnly` cookie.
 * 401 for everything but `/healthz`.
-* Header `X-LIGHTNING` on state changes. That includes the three `POST /api/inventory/*` endpoints.
+* Header `X-LIGHTNING` on state changes. That includes `POST /api/catalogue/size` and the three `POST /api/inventory/*` endpoints.
 * `/internal/*` with the worker token, and never via CloudFront.
 * There is no `/shutdown`.
 
@@ -507,6 +512,108 @@ JSON bodies:
 
 * They refuse unknown fields and trailing data.
 * Exception: `/internal/heartbeat` ignores unknown fields, so a worker of a newer version can run beside an older control during a rolling deploy. Its counts are bounded either way.
+
+## Catalogue size and its saved state
+
+The operator chooses how big the catalogue is before loading it. Control keeps that choice, and the load's progress, in DynamoDB.
+
+Scope: this section covers the size, its lock and the saved state. It does not change the key, the schema or the load's rate.
+
+### The size
+
+| Item | Value |
+|---|---|
+| SKUs | 1..1,000,000 (default 1,000,000) |
+| Locations (stores) | 1..2,000 (default 2,000) |
+| Positions | Set by the size and the density. Shown in the UI once the size is applied: about 10 million at the full size, 288 at 100 SKUs and 5 locations (density 10) |
+| Who bounds it | Control (`catalog.Size.Validate`). The browser sends two integers and nothing else |
+| Endpoint | `POST /api/catalogue/size`, body `{"skus": n, "locations": n}`, both required. Same gate and strict JSON as the other changes. Answers with the state |
+| Rate | 2 changes per second, burst 5 (`MaxSizeChangesPerSec`), then 429. The size already in force (200) and a fixed size (409) are answered first and are not counted |
+
+* The full size makes the very keys it always made. A smaller size is **another population, not a subset**: a SKU's locations depend on the number of locations.
+* The size reaches the workers in every plan (`skus`, `locations`). A worker that gets none (an older control) uses the full size.
+* The console checks a position against the chosen size.
+* The workers need no setting for it.
+* The density (`LIGHTNING_LOCATIONS_PER_SKU`) is control's own, not the console's. With the console off, the positions count and the size choice still work.
+
+### When the size is fixed
+
+The table keeps every row it was given, and a new size would leave rows that no catalogue accounts for. So the size is fixed from the moment keys of it may be in the table.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Free: control starts, nothing saved
+    Free --> Free: size chosen
+    Free --> Fixed: catalogue load starts
+    Free --> Fixed: live events started
+    Fixed --> Fixed: same size asked again (no change)
+```
+
+| Action | Locks the size |
+|---|---|
+| Choose a size | No |
+| Load catalogue (accepted) | Yes |
+| Load catalogue (refused: table not active, no producer) | No |
+| Start the live events | Yes. Stopping them does not free it |
+| Change only the events' rate, or run the queries | No. The queries only read |
+| The console's Sell and Stock | No. They only write positions already in the table |
+
+* A refused change answers 409 with the reason. The only way to another size is to launch the demo again.
+* Asking for the size that is already in force is not a change, so it answers 200.
+
+### What is saved
+
+One item in the DynamoDB table `<name>-catalogue` (`tf/catalogue.tf`), key `id` = `catalogue`, written whole (`internal/catalogstore`).
+
+| Attribute | Meaning |
+|---|---|
+| `skus`, `locations` | The size |
+| `size_locked` | Whether it is fixed |
+| `active`, `epoch` | A load was started, and its epoch (0 until then) |
+| `shards_done`, `loaded`, `errors`, `started` | The load's progress. `shards_done` is absent while empty |
+| `version`, `updated` | Layout (1) and the time of the write |
+
+* The table is on-demand, has no deletion protection and no backup. Terraform removes it with the demo.
+* The workers never read it. Only control does.
+
+### How it is kept
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant C as Control
+    participant D as DynamoDB
+    B->>C: choose size, start load, start events
+    C->>D: PutItem (the new state)
+    D-->>C: ok
+    C->>C: apply in memory
+    C-->>B: state
+    Note over C,D: a failed PutItem: nothing applied, 502
+    C->>D: PutItem (load progress, at most once a second, only if changed)
+```
+
+* **Kept first, then applied.** A change that cannot be saved does not happen. The browser gets 502 with a fixed message. The cause is in the log, the first time and then once for every 60 failures in a row.
+* **Progress is flushed by a loop.** Heartbeats only mark it changed, so they never wait for DynamoDB. A failed flush is retried every second. While changed progress is not in the store the state shows `save_error`. A refused change does not set it: it was not made, and its answer said so.
+* **Lost progress is harmless.** A flush lost at a stop is loaded again by the producers. A shard's records are the same every time.
+* **One writer.** There is one control task, and the old one stops before the new one starts (`deployment_minimum_healthy_percent = 0`). Writes are unconditional.
+* **Reads are strongly consistent.**
+
+### Restore
+
+Control restores the state before it serves anything.
+
+| Case | Result |
+|---|---|
+| Nothing saved | It saves the starting state (full size, not fixed, no load). That shows a missing permission at once |
+| A record | The size, its lock and the load are taken as they were. The epoch is the saved one, so producers part-way through carry on |
+| A record that is not valid (negative count, shard out of range, a load on a free size, another layout) | The restore fails at once (`ErrNotUsable`) and the task exits. The task does not guess, and reading the record again would not mend it |
+| DynamoDB cannot be reached | Tried 4 times, 3 s apart. At worst that is 49 s, inside the 60 s health check grace. Then the task exits and ECS starts another |
+
+* **A record that is not usable needs a person.** ECS keeps restarting the control task. Delete the item with `id = catalogue` from the table to start over. Control then starts with the full size, not fixed, no load recorded. That is wrong if the catalogue was loaded: see the limit about a catalogue loaded before the state was saved.
+* After a restore the shards that were saved done are not leased again.
+* A shard a producer finished but control had not yet saved has no owner after a restore, so the first report of it is ignored. The shard is leased again. If its owner is the producer that finished it, that producer reports it again and it is counted once. If it goes to another producer, that one loads it again, which is harmless.
+* Up to a second of progress, and what is reported during shutdown, is lost at a stop. The producers load those shards again.
+* The next load is the saved epoch plus one. Before this change control counted epochs from its start time, because a restart lost them.
 
 ## AWS permissions of the tasks (a deliberate exception)
 
@@ -516,9 +623,12 @@ The skill says the app gets no AWS permissions unless it truly needs them. Two r
 |---|---|---|
 | query | `cloudwatch:PutMetricData` on `*` with condition `StringEquals cloudwatch:namespace = LightningInventory/<name>` | Publish the latency distribution. `PutMetricData` has no resource-level scoping; the namespace condition is the restriction |
 | control | `cloudwatch:GetMetricData` on `*` | Read the charts. `GetMetricData` supports no resource or namespace condition |
+| control | `dynamodb:GetItem`, `dynamodb:PutItem` on the ARN of the catalogue's table, in a policy of its own (`control_catalogue`) | Restore and keep the catalogue's state. No other action, no other table, no index |
 | producer | none | |
 
 The execution role (image pull, secrets) is separate and unchanged from the other demos.
+
+The role that runs Terraform must be allowed to make and remove the table. Launchpad's default role (`AdministratorAccess`) is. A role narrowed with `DemoDeployPolicyArn` needs the AWS provider's table calls: create, describe, tag, update and delete a DynamoDB table.
 
 ## Confluent permissions (six service accounts)
 
@@ -581,7 +691,8 @@ Service accounts, their roles and keys:
 
 ## Known limits
 
-* State is in memory. Replacing the control task resets the rates, stops the loads and forgets that the catalogue was loaded. The table keeps the data.
+* The rates, the running loads and the workers' heartbeats are in memory. Replacing the control task resets the rates and stops the live events and the queries. The catalogue's size and the catalogue load's progress are kept in DynamoDB, so the UI still knows the catalogue was loaded. The table keeps the data.
+* A demo launched before the catalogue state was saved has no item. Its first start saves the full size, **not fixed**, with no load recorded. The UI then shows "Not loaded" for a catalogue that is in the table. Do not choose another size on such a demo. The server cannot tell it from a new one, because both have no item. No demo has been launched yet (first launch checklist), so none is in this state today.
 * The control task reads the table's status with a key whose role for that call is not documented (item 6 above).
   * If the read is refused, the UI shows the error and the loads stay blocked.
   * Backoff for the status read, in this order:
@@ -602,7 +713,7 @@ Service accounts, their roles and keys:
 * Scaling is CPU-driven and has a floor of one task per worker service.
 * Not verified against a live Confluent Cloud: everything in "Not documented", the Global key on a Standard cluster, and the real table behaviour. They are the first things to check on a first launch (below).
 * **Catalogue load epochs.** Each click of **Load catalogue** starts a load with a new epoch (control's counter, in the plan and in every producer report).
-  * Control's counter starts at its start time in seconds, so a restarted control never announces an epoch an earlier one used.
+  * Control's counter starts at its start time in seconds when nothing is saved. Once a load has started, the saved epoch is restored and the next load is that plus one, so a restarted control never announces an epoch an earlier one used and producers part-way through carry on.
   * A producer follows any different non-zero epoch (0 means no load).
   * A producer that sees a new epoch forgets the shards it finished and its error count. A second load really produces the records again, and nothing of the old load is reported under the new epoch.
   * Control ignores a report that belongs to another epoch.
@@ -645,8 +756,17 @@ Adding the console to a running demo (an apply over it):
 | Console service account, three role bindings, two API keys | Created. Nothing the topic, the schema or the table depends on changes, so they are not replaced. This follows from the dependency chain: confirm it in `terraform plan` before applying. |
 | Secret `<name>/config` | A new version with four more entries. |
 | Control task definition | New environment and secrets (Kafka bootstrap, schema id, catalogue density, the console's keys). The control service is redeployed with it. |
-| Effect of the replaced control task | State is in memory: loads stop, rates return to default, and the UI forgets that the catalogue was loaded. The workers and the table keep their data. |
+| Effect of the replaced control task | The rates return to default and the live events and queries stop. The catalogue's size and the load's progress are restored from DynamoDB. The workers and the table keep their data. |
 | Image | The tag follows the commit (`launchpad_ref`), so the new control image and its new variables arrive together. An old control image ignores the new variables. A new one needs them, or it exits at start naming each one. |
+
+Adding the catalogue size and its saved state to a running demo (an apply over it):
+
+| Change | Effect |
+|---|---|
+| DynamoDB table `<name>-catalogue` and the `control_catalogue` policy | Created. Nothing the topic or the table depends on changes. Confirm in `terraform plan` |
+| Control task definition | New variable `LIGHTNING_CATALOGUE_TABLE`. The control service is redeployed with it. A new control needs it, or it exits at start naming it |
+| First start of the new control | Nothing is saved, so it saves the full size, not fixed. See the limit above for a catalogue that was already loaded |
+| Workers | They follow the size in the plan. An older worker ignores it and uses the full size, so do not choose another size while old and new tasks run together |
 
 Moving a running demo from the earlier design (app-enabled table) to this one:
 
