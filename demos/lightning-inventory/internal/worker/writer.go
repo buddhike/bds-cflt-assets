@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -31,6 +32,12 @@ type Ack struct {
 // the catalogue's largest.
 var ErrQuantity = errors.New("quantity out of range")
 
+// ErrNotSent is a write that ended before the record was handed to the sender, because the context
+// had already ended. Kafka was never contacted, so the record was not written: unlike a write that
+// timed out in flight, which may or may not have been. It wraps the context's error as well, so
+// errors.Is(err, context.DeadlineExceeded) still holds.
+var ErrNotSent = errors.New("the record was not sent")
+
 // ErrEncode is a record that could not be built. Nothing was sent: it is a fault in the code or
 // the schema, not in the cluster, and the record was not written.
 var ErrEncode = errors.New("could not encode the record")
@@ -45,6 +52,15 @@ type Writer struct {
 	// default when nil, taken when Write starts, so a write that outlives its caller (or its
 	// test) logs where it began.
 	Logger *slog.Logger
+}
+
+// oneLine returns s on a single line, at most 300 runes: what a broker said, kept short for the log.
+func oneLine(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if r := []rune(s); len(r) > 300 {
+		s = string(r[:300]) + "…"
+	}
+	return s
 }
 
 func (w *Writer) logger() *slog.Logger {
@@ -71,8 +87,9 @@ func (w *Writer) logger() *slog.Logger {
 // success, not a loss); if Write gave up first, the goroutine logs what became of the record, with
 // its position, so a "may or may not have been written" can be traced.
 //
-// A ctx that has ended before Write starts sends nothing: the caller has been told it timed out,
-// and a record must not still be written behind that answer.
+// A ctx that has ended before Write starts sends nothing, and the error is ErrNotSent (wrapping
+// ctx's): the caller has been told it timed out, a record must not still be written behind that
+// answer, and the caller can say that nothing was written.
 //
 // The quantity is 0..catalog.MaxQuantity, the range of every other writer of the topic, and
 // the sku and location are not checked here: the caller decides what it may write.
@@ -85,7 +102,7 @@ func (w *Writer) Write(ctx context.Context, sku, location string, quantity int32
 		return Ack{}, fmt.Errorf("%w: %v", ErrEncode, err)
 	}
 	if err := ctx.Err(); err != nil {
-		return Ack{}, err
+		return Ack{}, fmt.Errorf("%w: %w", ErrNotSent, err)
 	}
 	lg := w.logger().With("sku", sku, "location", location, "quantity", quantity)
 	type outcome struct {
@@ -100,7 +117,10 @@ func (w *Writer) Write(ctx context.Context, sku, location string, quantity int32
 	)
 	var state atomic.Int32
 	start := time.Now()
-	done := make(chan outcome, 1) // buffered: the sender never waits for a caller that left
+	// One slot, so the sender can post its outcome and end without waiting for Write to take it.
+	// It is the compare-and-swap, not this buffer, that stops a sender from posting to a caller
+	// that has left: it posts only when it has won.
+	done := make(chan outcome, 1)
 	go func() {
 		p, o, err := w.Sender.SendSync(ctx, key, value)
 		if state.CompareAndSwap(inFlight, senderWon) {
@@ -109,7 +129,7 @@ func (w *Writer) Write(ctx context.Context, sku, location string, quantity int32
 		}
 		after := time.Since(start).Round(time.Millisecond).String()
 		if err != nil {
-			lg.Warn("A write failed after its request gave up", "error", err, "after", after)
+			lg.Warn("A write failed after its request gave up", "error", oneLine(err.Error()), "after", after)
 			return
 		}
 		lg.Warn("A write was acknowledged after its request gave up", "partition", p, "offset", o, "after", after)

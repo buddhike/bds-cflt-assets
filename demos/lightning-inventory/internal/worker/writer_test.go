@@ -439,10 +439,11 @@ func TestWriterSendsNothingForAnEndedContext(t *testing.T) {
 	defer cancel2()
 	<-expired.Done()
 	for i := 0; i < 200; i++ {
-		if _, err := w.Write(cancelled, "SKU-0000001", "LOC-0002", 5); !errors.Is(err, context.Canceled) {
+		// nothing was sent, and the error says so, and is still the context's
+		if _, err := w.Write(cancelled, "SKU-0000001", "LOC-0002", 5); !errors.Is(err, ErrNotSent) || !errors.Is(err, context.Canceled) {
 			t.Fatalf("cancelled: %v", err)
 		}
-		if _, err := w.Write(expired, "SKU-0000001", "LOC-0002", 5); !errors.Is(err, context.DeadlineExceeded) {
+		if _, err := w.Write(expired, "SKU-0000001", "LOC-0002", 5); !errors.Is(err, ErrNotSent) || !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("expired: %v", err)
 		}
 	}
@@ -488,4 +489,37 @@ type gatedSync struct{ release chan struct{} }
 func (g *gatedSync) SendSync(context.Context, string, []byte) (int32, int64, error) {
 	<-g.release
 	return 1, 1, nil
+}
+
+// A write that failed after its caller gave up is logged on one line of at most 300 runes, whatever
+// the broker's error held.
+func TestALateFailureIsLoggedOnOneShortLine(t *testing.T) {
+	logs := &lockedBuffer{}
+	codec, _ := NewCodec(1)
+	long := "NOT_ENOUGH_REPLICAS:\n\t" + strings.Repeat("é", 400)
+	w := &Writer{Codec: codec, Sender: &lateFail{err: errors.New(long)}, Logger: slog.New(slog.NewTextHandler(logs, nil))}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { time.Sleep(20 * time.Millisecond); cancel() }()
+	if _, err := w.Write(ctx, "SKU-0000001", "LOC-0002", 5); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	line := waitForLog(t, logs, "A write failed after its request gave up")
+	if strings.Contains(line, "\n") || strings.Contains(line, "\\n") || strings.Contains(line, "\\t") {
+		t.Fatalf("the error runs over lines: %s", line)
+	}
+	if strings.Count(line, "é") > 300 {
+		t.Fatalf("the error is longer than 300 runes: %d", strings.Count(line, "é"))
+	}
+	if !strings.Contains(line, "…") {
+		t.Fatalf("a cut error is marked: %s", line)
+	}
+}
+
+// lateFail fails after its context has ended, with err.
+type lateFail struct{ err error }
+
+func (l *lateFail) SendSync(ctx context.Context, _ string, _ []byte) (int32, int64, error) {
+	<-ctx.Done()
+	time.Sleep(20 * time.Millisecond) // after Write has given up
+	return 0, 0, l.err
 }
