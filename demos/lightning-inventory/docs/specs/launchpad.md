@@ -291,7 +291,7 @@ An adjust response says what Kafka did. **It does not claim the table shows the 
 | 503 | The console is off: one of its settings is present and wrong (see "Known limits"). |
 | 504 | The table or Kafka did not answer in 10 s. For a write, the record may or may not have been written. |
 
-The text of an error is a fixed message for the kind of failure, plus the HTTP status when the table refused. **What the other side said is not in the response**: Confluent's detail, a network error with its addresses, a Kafka client error with its brokers. It goes to the control task's log, on one line of at most 300 characters. The messages for 502 point there.
+The text of an error is a fixed message for the kind of failure, plus the HTTP status when the table refused. **What the other side said is not in the response**: Confluent's detail, a network error with its addresses, a Kafka client error with its brokers. It goes to the control task's log, on one line of at most 300 characters. The messages for 502 point there. Each line says which position it was for (`sku`, `location`, `action`, and for a write the quantity read and the one written), so a "may or may not have been written" can be traced to a position.
 
 Rules of Sell and Stock, after the table is read:
 

@@ -245,7 +245,7 @@ func (s *Service) QueryPosition(ctx context.Context, p Position) (QueryResult, e
 	qty, found, err := s.o.Positions.Lookup(ctx, s.o.Topic, p.SKU, p.LocationID)
 	elapsed := time.Since(start)
 	if err != nil {
-		return QueryResult{}, s.lookupFailure(err)
+		return QueryResult{}, s.lookupFailure(err, "operation", "query", "sku", p.SKU, "location", p.LocationID)
 	}
 	res := QueryResult{SKU: p.SKU, LocationID: p.LocationID, Found: found, LatencyMS: ms(elapsed), QueriedAt: s.o.Now().UTC()}
 	if found {
@@ -280,6 +280,8 @@ func (s *Service) AdjustPosition(ctx context.Context, req AdjustRequest) (Adjust
 	if !s.console.adjust.allow(s.o.Now()) {
 		return AdjustResult{}, tooMany(fmt.Sprintf("at most %d adjustments per second", MaxAdjustmentsPerSec))
 	}
+	// which position and action this is, for every log line of a failure of it
+	at := []any{"operation", "adjust", "sku", req.SKU, "location", req.LocationID, "action", req.Action}
 	deadline := time.Now().Add(s.console.timeout)
 	waitCtx, cancelWait := context.WithDeadline(ctx, deadline)
 	defer cancelWait()
@@ -292,7 +294,7 @@ func (s *Service) AdjustPosition(ctx context.Context, req AdjustRequest) (Adjust
 		}
 		// Busy is ours, not Confluent's: it is the same answer as the rate bound, and the browser
 		// may ask again at once.
-		slog.Info("A console adjustment gave up waiting for another to finish", "timeout", s.console.timeout.String())
+		slog.With(at...).Info("A console adjustment gave up waiting for another to finish", "timeout", s.console.timeout.String())
 		return AdjustResult{}, tooMany("another adjustment is still running")
 	}
 	// With the browser gone and the turn free, both cases of the select were ready and Go picks
@@ -304,7 +306,7 @@ func (s *Service) AdjustPosition(ctx context.Context, req AdjustRequest) (Adjust
 	// is started and then cut off at the deadline is the worst answer there is ("may or may not").
 	// It is the same busy answer as a turn that never came, and nothing has been read yet.
 	if left := time.Until(deadline); left < s.minBudget() {
-		slog.Info("A console adjustment had too little time left to start", "left", left.Round(time.Millisecond).String(), "timeout", s.console.timeout.String())
+		slog.With(at...).Info("A console adjustment had too little time left to start", "left", left.Round(time.Millisecond).String(), "timeout", s.console.timeout.String())
 		return AdjustResult{}, tooMany("there was too little time left to start")
 	}
 	// It has its turn: from here on the read and the write are not tied to the browser.
@@ -313,7 +315,7 @@ func (s *Service) AdjustPosition(ctx context.Context, req AdjustRequest) (Adjust
 
 	prev, found, err := s.o.Positions.Lookup(ctx, s.o.Topic, req.SKU, req.LocationID)
 	if err != nil {
-		return AdjustResult{}, s.lookupFailure(err)
+		return AdjustResult{}, s.lookupFailure(err, at...)
 	}
 	switch {
 	case !found:
@@ -328,7 +330,7 @@ func (s *Service) AdjustPosition(ctx context.Context, req AdjustRequest) (Adjust
 	next := prev + delta
 	ack, err := s.o.Writer.Write(ctx, req.SKU, req.LocationID, int32(next))
 	if err != nil {
-		return AdjustResult{}, s.writeFailure(err)
+		return AdjustResult{}, s.writeFailure(err, append(at, "previous", prev, "quantity", next)...)
 	}
 	res := AdjustResult{
 		SKU: req.SKU, LocationID: req.LocationID, Action: req.Action,
@@ -345,31 +347,37 @@ func (s *Service) AdjustPosition(ctx context.Context, req AdjustRequest) (Adjust
 // each kind of failure, with the HTTP status when the table refused. What the other side said
 // (Confluent's detail, a network error with its addresses) goes to the log only, one line and at
 // most 300 runes, so it is not handed to whoever holds the cookie.
-func (s *Service) lookupFailure(err error) error {
+//
+// at says which position the look-up was for (alternating keys and values, as slog takes them),
+// so that a failure in the log can be traced to a position and an action.
+func (s *Service) lookupFailure(err error, at ...any) error {
+	lg := slog.With(at...)
 	var se *lightning.StatusError
 	switch {
 	case errors.Is(err, context.Canceled):
-		return err // the browser went away: nobody is waiting for an answer
+		// The browser went away: nobody is waiting for an answer. The error is ours and fixed, not
+		// the upstream's, so that no text of the other side can reach a browser by this path.
+		return fmt.Errorf("request cancelled: %w", context.Canceled)
 	case errors.Is(err, context.DeadlineExceeded):
-		slog.Warn("The Lightning Table did not answer a console look-up in time", "timeout", s.console.timeout.String())
+		lg.Warn("The Lightning Table did not answer a console look-up in time", "timeout", s.console.timeout.String())
 		return fmt.Errorf("%w: the Lightning Table did not answer in %s", ErrTimeout, s.console.timeout)
 	case errors.Is(err, lightning.ErrRateLimited):
-		slog.Warn("The Lightning Table rate limited a console look-up")
+		lg.Warn("The Lightning Table rate limited a console look-up")
 		return tooMany("the Lightning Table is rate limiting queries (429)")
 	case errors.Is(err, lightning.ErrNotFound):
-		slog.Warn("The Lightning Table was not available to a console look-up (404)")
+		lg.Warn("The Lightning Table was not available to a console look-up (404)")
 		return fmt.Errorf("%w: the Lightning Table is not available yet (404)", ErrConflict)
 	case errors.Is(err, lightning.ErrAsync):
-		slog.Warn("The Lightning Table answered a console look-up asynchronously (202)")
+		lg.Warn("The Lightning Table answered a console look-up asynchronously (202)")
 		return fmt.Errorf("%w: the Lightning Table answered asynchronously (202), which the demo does not follow", ErrUpstream)
 	case errors.As(err, &se):
-		slog.Warn("The Lightning Table refused a console look-up", "status", se.Status, "error", oneLine(err.Error()))
+		lg.Warn("The Lightning Table refused a console look-up", "status", se.Status, "error", oneLine(err.Error()))
 		return fmt.Errorf("%w: the Lightning Table refused the query (HTTP %d). The control task's log has the detail", ErrUpstream, se.Status)
 	case errors.Is(err, lightning.ErrUnexpectedAnswer):
-		slog.Warn("The Lightning Table answered a console look-up with an unexpected shape", "error", oneLine(err.Error()))
+		lg.Warn("The Lightning Table answered a console look-up with an unexpected shape", "error", oneLine(err.Error()))
 		return fmt.Errorf("%w: the Lightning Table's answer is not the documented shape. The control task's log has the detail", ErrUpstream)
 	}
-	slog.Warn("Could not reach the Lightning Table for a console look-up", "error", oneLine(err.Error()))
+	lg.Warn("Could not reach the Lightning Table for a console look-up", "error", oneLine(err.Error()))
 	return fmt.Errorf("%w: could not reach the Lightning Table. The control task's log has the detail", ErrUpstream)
 }
 
@@ -377,18 +385,21 @@ func (s *Service) lookupFailure(err error) error {
 // lookupFailure does. A write that ended with no acknowledgement may still be in the topic, and
 // the message says so. A record that could not be built was never sent, and the message says
 // that instead.
-func (s *Service) writeFailure(err error) error {
+//
+// at says which position and action the write was for, and what it would have written.
+func (s *Service) writeFailure(err error, at ...any) error {
+	lg := slog.With(at...)
 	switch {
 	case errors.Is(err, context.Canceled):
-		return err
+		return fmt.Errorf("request cancelled: %w", context.Canceled)
 	case errors.Is(err, context.DeadlineExceeded):
-		slog.Warn("A console write was not acknowledged in time", "timeout", s.console.timeout.String())
+		lg.Warn("A console write was not acknowledged in time", "timeout", s.console.timeout.String())
 		return fmt.Errorf("%w: Kafka did not acknowledge the write in %s. The record may or may not have been written: query to see what the table has", ErrTimeout, s.console.timeout)
 	case errors.Is(err, worker.ErrQuantity), errors.Is(err, worker.ErrEncode):
-		slog.Error("A console record could not be built", "error", oneLine(err.Error()))
+		lg.Error("A console record could not be built", "error", oneLine(err.Error()))
 		return errors.New("internal error: the record could not be built, and nothing was written")
 	}
-	slog.Warn("Kafka did not acknowledge a console write", "error", oneLine(err.Error()))
+	lg.Warn("Kafka did not acknowledge a console write", "error", oneLine(err.Error()))
 	return fmt.Errorf("%w: Kafka did not acknowledge the write. The record may or may not have been written: query to see what the table has. The control task's log has the detail", ErrUpstream)
 }
 

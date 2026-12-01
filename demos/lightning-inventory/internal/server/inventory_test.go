@@ -882,9 +882,31 @@ func TestEveryConsoleFailureIsLogged(t *testing.T) {
 		c.table.err = tc.lookupErr
 		c.w.err = tc.writeErr
 		c.adjust("sell")
-		if !strings.Contains(logs.String(), tc.want) {
+		line := logLine(logs.String(), tc.want)
+		if line == "" {
 			t.Errorf("%s: no log line %q:\n%s", name, tc.want, logs.String())
+			continue
 		}
+		// the line says which position, so a failure can be traced to it
+		for _, attr := range []string{"sku=" + c.sku, "location=" + c.loc, "action=sell", "operation=adjust"} {
+			if !strings.Contains(line, attr) {
+				t.Errorf("%s: the log line lacks %s: %s", name, attr, line)
+			}
+		}
+		// and a failed write, what it was to write
+		if tc.writeErr != nil && !(strings.Contains(line, "quantity=9") && strings.Contains(line, "previous=10")) {
+			t.Errorf("%s: the log line of a failed write lacks previous=10 and quantity=9: %s", name, line)
+		}
+	}
+
+	// a failed Query is traced to its position too
+	qlogs := captureLogs(t)
+	qc := newConsole(t)
+	qc.table.err = lightning.ErrRateLimited
+	qc.query()
+	if line := logLine(qlogs.String(), "The Lightning Table rate limited a console look-up"); !strings.Contains(line, "operation=query") ||
+		!strings.Contains(line, "sku="+qc.sku) || !strings.Contains(line, "location="+qc.loc) {
+		t.Errorf("a failed query does not say which position: %q", line)
 	}
 
 	// a wait that gave up is logged too
@@ -901,15 +923,28 @@ func TestEveryConsoleFailureIsLogged(t *testing.T) {
 	}
 }
 
+// logLine returns the first line of logs that holds msg, or "".
+func logLine(logs, msg string) string {
+	for _, line := range strings.Split(logs, "\n") {
+		if strings.Contains(line, msg) {
+			return line
+		}
+	}
+	return ""
+}
+
 // The browser leaving is not a failure of the table or Kafka: nothing is logged and the error
 // is the context's, so the handler stays silent.
 func TestABrowserThatLeftIsNotAFailure(t *testing.T) {
 	logs := captureLogs(t)
 	c := newConsole(t)
-	if err := c.s.lookupFailure(fmt.Errorf("post: %w", context.Canceled)); !errors.Is(err, context.Canceled) {
+	// the error is the context's and a fixed text: what upstream wrapped it in (a URL, a broker)
+	// cannot reach a browser by this path
+	upstream := fmt.Errorf(`Post "https://sql.us-east-1.aws.confluent.cloud/query/v1": dial tcp 10.0.3.17:443: %w`, context.Canceled)
+	if err := c.s.lookupFailure(upstream); !errors.Is(err, context.Canceled) || err.Error() != "request cancelled: context canceled" {
 		t.Fatalf("lookupFailure: %v", err)
 	}
-	if err := c.s.writeFailure(fmt.Errorf("produce: %w", context.Canceled)); !errors.Is(err, context.Canceled) {
+	if err := c.s.writeFailure(fmt.Errorf("produce to b0-pkc-abc12.us-east-1.aws.confluent.cloud:9092: %w", context.Canceled)); !errors.Is(err, context.Canceled) || err.Error() != "request cancelled: context canceled" {
 		t.Fatalf("writeFailure: %v", err)
 	}
 	if out := logs.String(); out != "" {
