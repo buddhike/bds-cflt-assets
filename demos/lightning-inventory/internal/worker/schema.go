@@ -5,6 +5,8 @@ import (
 	"fmt"
 
 	"github.com/hamba/avro/v2"
+
+	"lightninginv/internal/catalog"
 )
 
 // SchemaJSON is the Avro value schema of the topic. tf/inventory-value.avsc is the same
@@ -56,4 +58,16 @@ func (c *Codec) Encode(p Position) ([]byte, error) {
 	out := make([]byte, 5, 5+len(body))
 	binary.BigEndian.PutUint32(out[1:], c.id)
 	return append(out, body...), nil
+}
+
+// Record returns the Kafka key and value of one position: the key is catalog.Key, the value is
+// what Encode returns. Everything that writes to the topic, the live events, the catalogue load
+// and the console's single writes (Writer), builds its record here, so that they cannot
+// disagree on the key (which the table's primary key and the partition come from) or the format.
+func (c *Codec) Record(sku, location string, quantity int32) (key string, value []byte, err error) {
+	value, err = c.Encode(Position{SKU: sku, LocationID: location, Quantity: quantity})
+	if err != nil {
+		return "", nil, err
+	}
+	return catalog.Key(sku, location), value, nil
 }

@@ -53,6 +53,8 @@ func NewKafkaSender(bootstrap, key, secret, topic string) (*KafkaSender, error) 
 		kgo.DialTLSConfig(&tls.Config{MinVersion: tls.VersionTLS12}),
 		kgo.SASL(plain.Auth{User: key, Pass: secret}.AsMechanism()),
 		kgo.DefaultProduceTopic(topic),
+		// The default, stated: a write is acknowledged once every in-sync replica has it.
+		kgo.RequiredAcks(kgo.AllISRAcks()),
 		kgo.ProducerLinger(5*time.Millisecond),
 		kgo.ProducerBatchCompression(kgo.Lz4Compression()),
 		// A slow or unreachable cluster must show as ProduceErrors, not as records that wait
@@ -77,6 +79,19 @@ func (k *KafkaSender) Send(ctx context.Context, key string, value []byte, done f
 
 // Flush waits for queued records.
 func (k *KafkaSender) Flush(ctx context.Context) error { return k.cl.Flush(ctx) }
+
+// SendSync produces one record and returns when the brokers have acknowledged it (all
+// in-sync replicas: RequiredAcks is set so in NewKafkaSender) or it failed, with the partition
+// and offset it was written at. ctx bounds the wait. When it ends first the record may or may
+// not have been written: the error says only that no ack came. The client's linger is cut
+// short for a synchronous produce, so it does not add to the time the caller measures.
+func (k *KafkaSender) SendSync(ctx context.Context, key string, value []byte) (partition int32, offset int64, err error) {
+	r, err := k.cl.ProduceSync(ctx, &kgo.Record{Key: []byte(key), Value: value}).First()
+	if err != nil {
+		return 0, 0, err
+	}
+	return r.Partition, r.Offset, nil
+}
 
 // Close closes the client.
 func (k *KafkaSender) Close() { k.cl.Close() }
@@ -119,12 +134,12 @@ func (p *Producer) send(ctx context.Context, sku, loc string, qty int, ok, bad, 
 			bad.Add(1)
 		}
 	}
-	val, err := p.Codec.Encode(Position{SKU: sku, LocationID: loc, Quantity: int32(qty)})
+	key, val, err := p.Codec.Record(sku, loc, int32(qty))
 	if err != nil {
 		fail(false)
 		return
 	}
-	p.Sender.Send(ctx, catalog.Key(sku, loc), val, func(err error) {
+	p.Sender.Send(ctx, key, val, func(err error) {
 		if err != nil {
 			// Cancelled, or the client closed at stop: the task or the shard ending, not a
 			// failed record, for the heartbeat's count. (The shard's own count includes it:
