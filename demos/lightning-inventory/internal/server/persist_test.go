@@ -710,6 +710,13 @@ func TestStartingTheEventsBehindALoadWritesNothingMore(t *testing.T) {
 	yes := true
 	events := make(chan error, 1)
 	go func() { events <- s.ChangeEvents(LoadChange{Running: &yes}) }()
+	// Wait until the events are queued behind the load, so what they do next is what they do
+	// after the load has fixed the size, and not before it.
+	select {
+	case err := <-events:
+		t.Fatalf("the events started while the load was being kept: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
 	release()
 	if err := settles(t, "the load", started); err != nil {
 		t.Fatal(err)
@@ -841,4 +848,54 @@ func TestARecordThatIsNotValidIsNotUsable(t *testing.T) {
 	if err := s.Restore(context.Background()); err == nil || errors.Is(err, catalogstore.ErrNotUsable) {
 		t.Fatalf("%v", err)
 	}
+}
+
+// A failure an hour after another is a new outage and is logged as the first of its run, not as
+// the second; and the 429 on a size change says when to try again, as the console's do.
+func TestAnOutageAfterALongQuietIsLoggedAtOnce(t *testing.T) {
+	l := &captured{}
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(l, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+
+	st := &fakeStore{}
+	s, clock := newStoredSvc(t, st)
+	st.failWith(errors.New("throttled"))
+	if err := s.ChangeCatalogueSize(SizeChange{SKUs: ptr(100), Locations: ptr(5)}); !errors.Is(err, ErrUpstream) {
+		t.Fatal(err)
+	}
+	*clock = clock.Add(2 * time.Second) // the same outage: not logged again
+	s.ChangeCatalogueSize(SizeChange{SKUs: ptr(101), Locations: ptr(5)})
+	if n := strings.Count(l.String(), "Could not save the catalogue's state"); n != 1 {
+		t.Fatalf("%d lines for two failures a moment apart, want 1:\n%s", n, l.String())
+	}
+	*clock = clock.Add(time.Hour) // another outage
+	s.ChangeCatalogueSize(SizeChange{SKUs: ptr(102), Locations: ptr(5)})
+	if n := strings.Count(l.String(), "Could not save the catalogue's state"); n != 2 || !strings.Contains(l.String(), "failures_in_a_row=1") {
+		t.Fatalf("a failure an hour later was not logged as a new one:\n%s", l.String())
+	}
+}
+
+// The store has a deadline of the service's own, whatever the store does with its context.
+func TestAWriteToTheStoreHasADeadline(t *testing.T) {
+	st := &deadlineStore{}
+	s, _ := newStoredSvc(t, nil)
+	s.o.Store = st
+	if err := s.ChangeCatalogueSize(SizeChange{SKUs: ptr(100), Locations: ptr(5)}); err != nil {
+		t.Fatal(err)
+	}
+	if !st.sawDeadline {
+		t.Fatal("the write had no deadline")
+	}
+}
+
+type deadlineStore struct{ sawDeadline bool }
+
+func (d *deadlineStore) Load(context.Context) (catalogstore.Record, bool, error) {
+	return catalogstore.Record{}, false, nil
+}
+
+func (d *deadlineStore) Save(ctx context.Context, _ catalogstore.Record) error {
+	_, d.sawDeadline = ctx.Deadline()
+	return nil
 }

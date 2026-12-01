@@ -62,10 +62,21 @@ func (s *Service) positionsAt(z catalog.Size) int64 {
 	return c.Pairs()
 }
 
-// MaxSizeChangesPerSec bounds how often the browser may change the size (a token bucket with the
-// same burst). A change counts positions and writes to the store, so it is not free; a person
-// choosing a size needs far less.
-const MaxSizeChangesPerSec = 2
+// MaxSizeChangesPerSec bounds how often the browser may change the size: a token bucket of this
+// rate and a burst of sizeChangeBurst. A change counts positions and writes to the store, so it is
+// not free; a person choosing a size needs far less.
+const (
+	MaxSizeChangesPerSec = 2
+	sizeChangeBurst      = 5
+)
+
+// saveTimeout bounds one write to the store, whatever the store does: a write holds saveMu, and
+// everything that changes the catalogue waits behind it.
+const saveTimeout = 10 * time.Second
+
+// saveFailuresReset is how long without a failed write ends a run of them: a failure an hour after
+// another is a new outage, and is logged as the first of its run.
+const saveFailuresReset = time.Minute
 
 // ChangeCatalogueSize chooses the catalogue's size, for the catalogue load and the events that
 // follow. It is refused once the size is locked (see catalogueSize), unless it is the size already
@@ -182,7 +193,14 @@ func (s *Service) save(r catalogstore.Record) error {
 	if s.o.Store == nil {
 		return nil
 	}
-	if err := s.o.Store.Save(context.Background(), r); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), saveTimeout)
+	defer cancel()
+	if err := s.o.Store.Save(ctx, r); err != nil {
+		now := s.o.Now()
+		if now.Sub(s.lastSaveFailure) > saveFailuresReset {
+			s.saveFailures = 0
+		}
+		s.lastSaveFailure = now
 		if s.saveFailures++; s.saveFailures == 1 || s.saveFailures%60 == 0 {
 			slog.Error("Could not save the catalogue's state", "error", oneLine(err.Error()), "failures_in_a_row", s.saveFailures)
 		}

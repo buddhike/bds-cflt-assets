@@ -3,7 +3,9 @@ package server
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -240,6 +242,14 @@ func TestTheSizeEndpoint(t *testing.T) {
 	}
 	if got := c.s.State().Catalogue; got.SKUs != 100 || got.Locations != 5 {
 		t.Fatalf("a refused request changed the size: %+v", got)
+	}
+	// Asked faster than a person chooses, it answers 429 and says when to try again.
+	var limited *httptest.ResponseRecorder
+	for i := 0; i < 10 && (limited == nil || limited.Code != http.StatusTooManyRequests); i++ {
+		limited = c.post("/api/catalogue/size", fmt.Sprintf(`{"skus":%d,"locations":5}`, 200+i))
+	}
+	if limited.Code != http.StatusTooManyRequests || limited.Header().Get("Retry-After") != "1" {
+		t.Errorf("a size changed over and over: %d, Retry-After %q", limited.Code, limited.Header().Get("Retry-After"))
 	}
 	// Like every state change it needs the access cookie and the header.
 	if rec := do(c.h, "POST", "/api/catalogue/size", nil, `{"skus":100,"locations":5}`); rec.Code != http.StatusUnauthorized {

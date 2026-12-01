@@ -186,6 +186,9 @@ func (s *Service) handleCatalogueSize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.ChangeCatalogueSize(c); err != nil {
+		if errors.Is(err, ErrTooMany) {
+			w.Header().Set("Retry-After", "1")
+		}
 		writeError(w, statusFor(err), err)
 		return
 	}
