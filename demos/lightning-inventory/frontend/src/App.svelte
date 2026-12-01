@@ -6,6 +6,7 @@
   import LoadPanel from './LoadPanel.svelte'
   import Chart from './Chart.svelte'
   import MetricsPanel from './MetricsPanel.svelte'
+  import InventoryPanel from './InventoryPanel.svelte'
   import { n } from './format.js'
 
   let state = $state(null)
@@ -15,7 +16,9 @@
   let error = $state('')
   let busy = $state(false)
   let minutes = $state(5)
-  let metricsOpen = $state(false)
+  // One drawer at a time ('' | 'metrics' | 'inventory'), so the charts keep their room.
+  let drawer = $state('')
+  const toggleDrawer = (name) => (drawer = drawer === name ? '' : name)
 
   async function refresh() {
     try {
@@ -77,6 +80,7 @@
   const active = $derived(phase === 'ACTIVE')
   const cat = $derived(state?.catalogue)
   const queriesBlock = $derived(active ? '' : 'Needs the Lightning Table to be active.')
+  const consoleBlock = $derived(active ? '' : 'Query, Sell and Stock need the Lightning Table to be active.')
   const scenarioNames = { by_sku: 'By SKU', by_locations: 'By locations', by_key: 'By key' }
 </script>
 
@@ -96,13 +100,20 @@
   {:else}
     <div class="workbench">
       <nav class="rail" aria-label="Panels">
-        <button aria-expanded={metricsOpen} aria-controls="metrics-drawer" class:active={metricsOpen} onclick={() => (metricsOpen = !metricsOpen)}>
+        <button aria-expanded={drawer === 'metrics'} aria-controls="metrics-drawer" class:active={drawer === 'metrics'} onclick={() => toggleDrawer('metrics')}>
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20V4" /><path d="M4 20h16" /><path d="M8 15l4-5 3 3 5-7" /></svg>
           <span>Metrics</span>
         </button>
+        <button aria-label="Inventory console" aria-expanded={drawer === 'inventory'} aria-controls="inventory-drawer" class:active={drawer === 'inventory'} onclick={() => toggleDrawer('inventory')}>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7.5 12 3l9 4.5-9 4.5z" /><path d="M3 7.5v9L12 21l9-4.5v-9" /><path d="M12 12v9" /></svg>
+          <span>Console</span>
+        </button>
       </nav>
-      <aside id="metrics-drawer" class="drawer" aria-label="Metrics" hidden={!metricsOpen}>
+      <aside id="metrics-drawer" class="drawer" aria-label="Metrics" hidden={drawer !== 'metrics'}>
         <MetricsPanel usage={state.usage} />
+      </aside>
+      <aside id="inventory-drawer" class="drawer" aria-label="Inventory console" hidden={drawer !== 'inventory'}>
+        <InventoryPanel disabledReason={consoleBlock} />
       </aside>
       <aside class="controls" aria-label="Controls">
         {#if error}<Notice tone="danger" alert>{error}</Notice>{/if}
