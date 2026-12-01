@@ -1,6 +1,21 @@
 // The one place the UI talks to the Go control service: calls over HTTP. Components import
 // from here and never call fetch themselves. The browser can set only whether each load
-// runs and its rate: the server bounds both.
+// runs and its rate (the server bounds both) and, for the inventory console, one position and
+// the word sell or stock.
+
+/** A request the server refused or could not answer. Its text is the server's message. */
+export class ApiError extends Error {
+  constructor(message, status) {
+    super(message)
+    this.name = 'ApiError'
+    /** The HTTP status, so a component can tell a rate limit (429) from a failure. */
+    this.status = status
+  }
+  // Components show String(err), which must be the message itself.
+  toString() {
+    return this.message
+  }
+}
 
 async function http(method, path, body) {
   const res = await fetch(path, {
@@ -16,8 +31,7 @@ async function http(method, path, body) {
     // Reported by status below.
   }
   if (!res.ok) {
-    // Components show String(err), so reject with the message itself.
-    throw (data && data.error) || `The request failed (${res.status})`
+    throw new ApiError((data && data.error) || `The request failed (${res.status})`, res.status)
   }
   return data
 }
@@ -36,3 +50,22 @@ export const ChangeQueries = (change) => http('POST', '/api/queries', change)
 
 /** Loads the whole catalogue into the topic, once. */
 export const LoadCatalogue = () => http('POST', '/api/catalogue/load')
+
+/** Picks a random position that the catalogue stocks. Resolves to {sku, location_id}. */
+export const SelectPosition = () => http('POST', '/api/inventory/select')
+
+/**
+ * Reads one position's quantity from the Lightning Table, by primary key. Resolves to
+ * {sku, location_id, found, quantity, latency_ms, queried_at}. When found is false the table has
+ * no row for the position and quantity is null: that is not a quantity of 0.
+ */
+export const QueryPosition = ({ sku, location_id }) => http('POST', '/api/inventory/query', { sku, location_id })
+
+/**
+ * Sells ('sell') or stocks ('stock') one unit of a position: the server reads the quantity from
+ * the table and writes it minus or plus 1 to Kafka. The browser sends only the action, never a
+ * quantity. Resolves to {sku, location_id, action, previous_quantity, written_quantity, ack_ms,
+ * partition, offset, written_at, note}: what Kafka acknowledged, which says nothing about whether
+ * the table shows it yet.
+ */
+export const AdjustPosition = ({ sku, location_id, action }) => http('POST', '/api/inventory/adjust', { sku, location_id, action })
