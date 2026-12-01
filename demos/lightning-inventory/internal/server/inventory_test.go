@@ -1021,8 +1021,8 @@ func TestConsoleRequestsAreBounded(t *testing.T) {
 
 // Waiting behind another adjustment is part of the request's time: it ends with the timeout.
 // The adjustment that was running has the same limit, from its own start, so one that is stuck
-// (here, a table that ignores its context) ends at its deadline too and writes nothing, and the
-// place in line is free again.
+// (here, a table that ignores its context) is over its deadline when its read returns. It sends
+// nothing, answers that nothing was written, and the place in line is free again.
 func TestWaitingForAnotherAdjustmentIsBounded(t *testing.T) {
 	c := newConsole(t)
 	c.s.console.timeout = 200 * time.Millisecond
@@ -1049,8 +1049,8 @@ func TestWaitingForAnotherAdjustmentIsBounded(t *testing.T) {
 		t.Fatal("the waiting adjustment read the table before its turn")
 	}
 	close(release)
-	if rec := within(t, 5*time.Second, func() *httptest.ResponseRecorder { return <-first }); rec.Code != 504 {
-		t.Fatalf("the stuck adjustment ends at its own deadline: %d %s", rec.Code, rec.Body.String())
+	if rec := within(t, 5*time.Second, func() *httptest.ResponseRecorder { return <-first }); rec.Code != 429 || !strings.Contains(rec.Body.String(), "nothing was written") {
+		t.Fatalf("the stuck adjustment, over its deadline when its read returned: %d %s", rec.Code, rec.Body.String())
 	}
 	if w := c.w.all(); len(w) != 0 {
 		t.Fatalf("written %v: a request past its deadline writes nothing", w)
@@ -1444,5 +1444,65 @@ func TestTheWaitAndTheWorkShareOneDeadline(t *testing.T) {
 	}
 	if rec := within(t, 5*time.Second, func() *httptest.ResponseRecorder { return <-first }); rec.Code != 200 {
 		t.Fatalf("the adjustment ahead: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// notSentAnswer checks the answer for a write that was never sent: the busy 429, saying nothing
+// was written, and never the "may or may not have been written" of a write that timed out in
+// flight; and a log line that does not claim a missed ack.
+func notSentAnswer(t *testing.T, name string, rec *httptest.ResponseRecorder, logs string) {
+	t.Helper()
+	body := rec.Body.String()
+	if rec.Code != 429 || rec.Header().Get("Retry-After") != "1" || !strings.Contains(body, "nothing was written") {
+		t.Errorf("%s: %d %v %s", name, rec.Code, rec.Header(), body)
+	}
+	for _, claim := range []string{"may or may not", "Kafka did not acknowledge", "did not answer"} {
+		if strings.Contains(body, claim) {
+			t.Errorf("%s: the response claims %q though nothing was sent: %s", name, claim, body)
+		}
+	}
+	if !strings.Contains(logs, "A console write was not sent") {
+		t.Errorf("%s: no log line for a write that was not sent:\n%s", name, logs)
+	}
+	for _, claim := range []string{"A console write was not acknowledged in time", "Kafka did not acknowledge a console write"} {
+		if strings.Contains(logs, claim) {
+			t.Errorf("%s: the log says %q though Kafka was never contacted:\n%s", name, claim, logs)
+		}
+	}
+	if line := logLine(logs, "A console write was not sent"); !strings.Contains(line, "operation=adjust") || !strings.Contains(line, "action=sell") {
+		t.Errorf("%s: the line does not name the position: %s", name, line)
+	}
+}
+
+// A read that returns at the deadline leaves no time to write. Nothing is sent, the response says
+// nothing was written (it does not say "may or may not"), and the log does not claim a missed ack:
+// Kafka was never contacted.
+func TestAReadThatEndsAtTheDeadlineWritesNothingAndSaysSo(t *testing.T) {
+	logs := captureLogs(t)
+	c := newConsole(t)
+	c.s.console.timeout = 300 * time.Millisecond
+	c.table.put(c.sku, c.loc, 10)
+	c.table.onLookup = func(ctx context.Context, _ int) { <-ctx.Done() } // the read answers at the deadline
+	rec := within(t, 5*time.Second, func() *httptest.ResponseRecorder { return c.adjust("sell") })
+	notSentAnswer(t, "read at the deadline", rec, logs.String())
+	if w := c.w.all(); len(w) != 0 {
+		t.Fatalf("a write was sent: %v", w)
+	}
+}
+
+// The writer's own answer for a context that had ended is read the same way: ErrNotSent wraps
+// DeadlineExceeded, and the console must not answer it as a write that timed out in flight.
+func TestAWriteThatWasNotSentIsNotMaybeWritten(t *testing.T) {
+	logs := captureLogs(t)
+	c := newConsole(t)
+	c.table.put(c.sku, c.loc, 10)
+	c.w.err = fmt.Errorf("%w: %w", worker.ErrNotSent, context.DeadlineExceeded)
+	notSentAnswer(t, "not sent", c.adjust("sell"), logs.String())
+	// and a write that timed out in flight is still the maybe, with its 504
+	c = newConsole(t)
+	c.table.put(c.sku, c.loc, 10)
+	c.w.err = context.DeadlineExceeded
+	if rec := c.adjust("sell"); rec.Code != 504 || !strings.Contains(rec.Body.String(), "may or may not") {
+		t.Fatalf("a write that timed out in flight: %d %s", rec.Code, rec.Body.String())
 	}
 }

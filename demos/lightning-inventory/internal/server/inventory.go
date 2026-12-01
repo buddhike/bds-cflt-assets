@@ -328,6 +328,12 @@ func (s *Service) AdjustPosition(ctx context.Context, req AdjustRequest) (Adjust
 		return AdjustResult{}, fmt.Errorf("%w: the shelf is full: the quantity is %d, the most the demo writes", ErrConflict, catalog.MaxQuantity)
 	}
 	next := prev + delta
+	// A slow read can leave a sliver of time. A write started with that is doomed: cut off at the
+	// deadline it would be answered "may or may not have been written", and it is better not to send
+	// it. Nothing has been written, and the answer says so.
+	if left := time.Until(deadline); left < s.minBudget() {
+		return AdjustResult{}, s.notSent(append(at, "previous", prev, "quantity", next, "left", left.Round(time.Millisecond).String())...)
+	}
 	ack, err := s.o.Writer.Write(ctx, req.SKU, req.LocationID, int32(next))
 	if err != nil {
 		return AdjustResult{}, s.writeFailure(err, append(at, "previous", prev, "quantity", next)...)
@@ -381,6 +387,15 @@ func (s *Service) lookupFailure(err error, at ...any) error {
 	return fmt.Errorf("%w: could not reach the Lightning Table. The control task's log has the detail", ErrUpstream)
 }
 
+// notSent is the answer when the time ran out after the read and before the write was sent. Kafka
+// was never contacted, so nothing was written (unlike a write that timed out in flight, which may
+// or may not have been). It is the busy 429, the same condition as a turn that came too late, and
+// the browser may ask again at once. at says which position, as for the other failures.
+func (s *Service) notSent(at ...any) error {
+	slog.With(at...).Warn("A console write was not sent: the time ran out after the read", "timeout", s.console.timeout.String())
+	return tooMany("the time ran out after the read and before the write was sent, so nothing was written")
+}
+
 // writeFailure turns an error of the write into one for the browser, with a fixed message as
 // lookupFailure does. A write that ended with no acknowledgement may still be in the topic, and
 // the message says so. A record that could not be built was never sent, and the message says
@@ -392,6 +407,10 @@ func (s *Service) writeFailure(err error, at ...any) error {
 	switch {
 	case errors.Is(err, context.Canceled):
 		return fmt.Errorf("request cancelled: %w", context.Canceled)
+	case errors.Is(err, worker.ErrNotSent):
+		// The context had ended before the record was handed over, so Kafka was never contacted. It
+		// wraps DeadlineExceeded, and must not be answered like a write that timed out in flight.
+		return s.notSent(at...)
 	case errors.Is(err, context.DeadlineExceeded):
 		lg.Warn("A console write was not acknowledged in time", "timeout", s.console.timeout.String())
 		return fmt.Errorf("%w: Kafka did not acknowledge the write in %s. The record may or may not have been written: query to see what the table has", ErrTimeout, s.console.timeout)
