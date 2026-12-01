@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -692,23 +693,22 @@ func TestConsoleBoundsAreTheDocumentedOnes(t *testing.T) {
 	}
 }
 
-// What the table or Kafka does wrong is told to the browser with a status of its own, in words
-// that do not claim the write went through, and never with the endpoint's address.
+// What the table or Kafka does wrong is told to the browser with a status of its own and a
+// fixed message for the kind of failure, in words that do not claim the write went through. What
+// the other side said, an address included, is not in the response: the log has it.
 func TestConsoleFailures(t *testing.T) {
 	for name, tc := range map[string]struct {
 		err    error
 		status int
 		want   string
-		not    string
 	}{
-		"rate limited":  {lightning.ErrRateLimited, 429, "rate limiting", ""},
-		"not available": {lightning.ErrNotFound, 409, "not available yet", ""},
-		"asynchronous":  {lightning.ErrAsync, 502, "asynchronously", ""},
-		"refused":       {&lightning.StatusError{Status: 403, Detail: "user_unauthorized: the 'DeveloperRead' role is missing"}, 502, "403: user_unauthorized: the 'DeveloperRead' role is missing", ""},
-		"a bad answer":  {errors.New("the result has no quantity column in its schema"), 502, "no quantity column", ""},
-		"the network": {&url.Error{Op: "Post", URL: "https://sql.us-east-1.aws.confluent.cloud/query/v1", Err: errors.New("dial tcp: connection refused")},
-			502, "connection refused", "https://sql"},
-		"too slow": {context.DeadlineExceeded, 504, "did not answer in", ""},
+		"rate limited":  {lightning.ErrRateLimited, 429, "the Lightning Table is rate limiting queries (429)"},
+		"not available": {lightning.ErrNotFound, 409, "the Lightning Table is not available yet (404)"},
+		"asynchronous":  {lightning.ErrAsync, 502, "answered asynchronously (202)"},
+		"refused":       {&lightning.StatusError{Status: 403, Detail: "user_unauthorized: the 'DeveloperRead' role is missing"}, 502, "refused the query (HTTP 403)"},
+		"a bad answer":  {fmt.Errorf("%w: no quantity column in the result schema", lightning.ErrUnexpectedAnswer), 502, "not the documented shape"},
+		"unreachable":   {errors.New("something went wrong"), 502, "could not reach the Lightning Table"},
+		"too slow":      {context.DeadlineExceeded, 504, "did not answer in"},
 	} {
 		for _, path := range []string{"query", "sell"} {
 			c := newConsole(t)
@@ -721,10 +721,15 @@ func TestConsoleFailures(t *testing.T) {
 				rec = c.adjust("sell")
 			}
 			body := rec.Body.String()
-			if rec.Code != tc.status || !strings.Contains(body, tc.want) || (tc.not != "" && strings.Contains(body, tc.not)) {
+			if rec.Code != tc.status || !strings.Contains(body, tc.want) {
 				t.Errorf("%s %s: %d %s", name, path, rec.Code, body)
 			}
-			if tc.status == 429 && rec.Header().Get("Retry-After") == "" {
+			for _, leak := range []string{"user_unauthorized", "DeveloperRead", "something went wrong", "no quantity column"} {
+				if strings.Contains(body, leak) {
+					t.Errorf("%s %s: the response holds what the other side said (%q): %s", name, path, leak, body)
+				}
+			}
+			if tc.status == 429 && rec.Header().Get("Retry-After") != "1" {
 				t.Errorf("%s %s: no Retry-After", name, path)
 			}
 			if len(c.w.all()) != 0 {
@@ -737,21 +742,157 @@ func TestConsoleFailures(t *testing.T) {
 		err    error
 		status int
 		want   string
+		not    string
 	}{
-		"not acknowledged": {errors.New("NOT_ENOUGH_REPLICAS: messages are rejected"), 502, "may or may not have been written"},
-		"no ack in time":   {context.DeadlineExceeded, 504, "may or may not have been written"},
+		"not acknowledged": {errors.New("NOT_ENOUGH_REPLICAS: messages are rejected"), 502, "may or may not have been written", "NOT_ENOUGH_REPLICAS"},
+		"no ack in time":   {context.DeadlineExceeded, 504, "may or may not have been written", ""},
+		"not built":        {fmt.Errorf("%w: boom", worker.ErrEncode), 500, "nothing was written", "may or may not"},
+		"bad quantity":     {fmt.Errorf("%w: 501", worker.ErrQuantity), 500, "nothing was written", "may or may not"},
 	} {
 		c := newConsole(t)
 		c.table.put(c.sku, c.loc, 10)
 		c.w.err = tc.err
 		rec := c.adjust("sell")
 		body := rec.Body.String()
-		if rec.Code != tc.status || !strings.Contains(body, tc.want) {
+		if rec.Code != tc.status || !strings.Contains(body, tc.want) || (tc.not != "" && strings.Contains(body, tc.not)) {
 			t.Errorf("%s: %d %s", name, rec.Code, body)
 		}
 		if strings.Contains(body, "written_quantity") || strings.Contains(body, "offset") {
 			t.Errorf("%s: a failed write reads like a success: %s", name, body)
 		}
+	}
+}
+
+// The errors of a real network are in the log and not in the response: the response must not
+// give whoever holds the cookie the address of a broker, an IP of the VPC or Confluent's detail.
+func TestConsoleResponsesHoldNoAddressOrUpstreamText(t *testing.T) {
+	opErr := &net.OpError{Op: "dial", Net: "tcp", Addr: &net.TCPAddr{IP: net.IPv4(10, 0, 3, 17), Port: 443}, Err: errors.New("connect: connection refused")}
+	for name, tc := range map[string]struct {
+		lookupErr, writeErr error
+	}{
+		"a network error": {
+			lookupErr: &url.Error{Op: "Post", URL: "https://sql.us-east-1.aws.confluent.cloud/query/v1", Err: opErr},
+			writeErr:  &net.OpError{Op: "dial", Net: "tcp", Addr: &net.TCPAddr{IP: net.IPv4(10, 0, 3, 17), Port: 9092}, Err: errors.New("i/o timeout")},
+		},
+		"a Kafka client error": {
+			lookupErr: &lightning.StatusError{Status: 403, Detail: "user_unauthorized: the user 'sa-123456' is not allowed to access the 'lkc-9z8y7' cluster"},
+			writeErr:  errors.New("unable to dial: dial tcp 10.0.3.17:9092: i/o timeout (b0-pkc-abc12.us-east-1.aws.confluent.cloud:9092, SASL user sa-123456)"),
+		},
+	} {
+		logs := captureLogs(t)
+		c := newConsole(t)
+		c.table.put(c.sku, c.loc, 10)
+		var bodies []string
+		c.table.err = tc.lookupErr
+		bodies = append(bodies, c.query().Body.String(), c.adjust("sell").Body.String())
+		c.table.err = nil
+		c.w.err = tc.writeErr
+		bodies = append(bodies, c.adjust("sell").Body.String())
+		for _, body := range bodies {
+			if !strings.Contains(body, `"error"`) {
+				t.Errorf("%s: not an error: %s", name, body)
+			}
+			for _, leak := range []string{"10.0.3.17", "confluent.cloud", "9092", ":443", "dial", "tcp", "i/o timeout", "connection refused", "sa-123456", "lkc-9z8y7", "user_unauthorized", "SASL"} {
+				if strings.Contains(body, leak) {
+					t.Errorf("%s: the response holds %q: %s", name, leak, body)
+				}
+			}
+		}
+		// what was left out of the response is in the log, for whoever runs the demo
+		out := logs.String()
+		if !strings.Contains(out, "10.0.3.17") || (name == "a Kafka client error" && !strings.Contains(out, "user_unauthorized")) {
+			t.Errorf("%s: the log does not hold the detail:\n%s", name, out)
+		}
+	}
+}
+
+// Every way the look-up or the write can fail leaves a line in the log, sentence case and one
+// line, with nothing secret in it.
+func TestEveryConsoleFailureIsLogged(t *testing.T) {
+	for name, tc := range map[string]struct {
+		lookupErr, writeErr error
+		want                string
+	}{
+		"timeout":     {lookupErr: context.DeadlineExceeded, want: "The Lightning Table did not answer a console look-up in time"},
+		"rate limit":  {lookupErr: lightning.ErrRateLimited, want: "The Lightning Table rate limited a console look-up"},
+		"404":         {lookupErr: lightning.ErrNotFound, want: "The Lightning Table was not available to a console look-up (404)"},
+		"202":         {lookupErr: lightning.ErrAsync, want: "The Lightning Table answered a console look-up asynchronously (202)"},
+		"refused":     {lookupErr: &lightning.StatusError{Status: 403, Detail: "x"}, want: "The Lightning Table refused a console look-up"},
+		"unexpected":  {lookupErr: fmt.Errorf("%w: x", lightning.ErrUnexpectedAnswer), want: "unexpected shape"},
+		"unreachable": {lookupErr: errors.New("boom"), want: "Could not reach the Lightning Table for a console look-up"},
+		"write late":  {writeErr: context.DeadlineExceeded, want: "A console write was not acknowledged in time"},
+		"write fails": {writeErr: errors.New("boom"), want: "Kafka did not acknowledge a console write"},
+		"not built":   {writeErr: fmt.Errorf("%w: x", worker.ErrEncode), want: "A console record could not be built"},
+	} {
+		logs := captureLogs(t)
+		c := newConsole(t)
+		c.table.put(c.sku, c.loc, 10)
+		c.table.err = tc.lookupErr
+		c.w.err = tc.writeErr
+		c.adjust("sell")
+		if !strings.Contains(logs.String(), tc.want) {
+			t.Errorf("%s: no log line %q:\n%s", name, tc.want, logs.String())
+		}
+	}
+
+	// a wait that gave up is logged too
+	logs := captureLogs(t)
+	c := newConsole(t)
+	c.s.console.timeout = 50 * time.Millisecond
+	c.s.console.slot <- struct{}{} // another adjustment holds the turn
+	c.table.put(c.sku, c.loc, 10)
+	if rec := within(t, 5*time.Second, func() *httptest.ResponseRecorder { return c.adjust("sell") }); rec.Code != 429 {
+		t.Fatalf("%d", rec.Code)
+	}
+	if !strings.Contains(logs.String(), "A console adjustment gave up waiting for another to finish") {
+		t.Errorf("no log line for a wait that gave up:\n%s", logs.String())
+	}
+}
+
+// The browser leaving is not a failure of the table or Kafka: nothing is logged and the error
+// is the context's, so the handler stays silent.
+func TestABrowserThatLeftIsNotAFailure(t *testing.T) {
+	logs := captureLogs(t)
+	c := newConsole(t)
+	if err := c.s.lookupFailure(fmt.Errorf("post: %w", context.Canceled)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("lookupFailure: %v", err)
+	}
+	if err := c.s.writeFailure(fmt.Errorf("produce: %w", context.Canceled)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("writeFailure: %v", err)
+	}
+	if out := logs.String(); out != "" {
+		t.Fatalf("a browser that left was logged as a failure:\n%s", out)
+	}
+	// and through the handler: a query whose request context has ended gets no answer
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	c.table.put(c.sku, c.loc, 10)
+	c.table.ctxErr = true
+	hdr := cookieHdr()
+	hdr[CSRFHeader] = "1"
+	req := httptest.NewRequest("POST", "/api/inventory/query", strings.NewReader(c.body(c.sku, c.loc))).WithContext(ctx)
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	c.h.ServeHTTP(rec, req)
+	if rec.Body.Len() != 0 {
+		t.Fatalf("a request whose browser left was answered: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// What is logged of what upstream said is one line and at most 300 runes.
+func TestOneLineIsShort(t *testing.T) {
+	if got := oneLine("a\n  b\t\tc \r\n d"); got != "a b c d" {
+		t.Fatalf("%q", got)
+	}
+	long := strings.Repeat("é", 400)
+	got := oneLine(long)
+	if r := []rune(got); len(r) != 301 || string(r[:300]) != strings.Repeat("é", 300) || r[300] != '…' {
+		t.Fatalf("%d runes", len(r))
+	}
+	if got := oneLine(strings.Repeat("x", 300)); got != strings.Repeat("x", 300) {
+		t.Fatal("300 runes are kept whole")
 	}
 }
 
@@ -812,8 +953,10 @@ func TestWaitingForAnotherAdjustmentIsBounded(t *testing.T) {
 	go func() { first <- c.adjust("sell") }()
 	<-started
 	rec := within(t, 5*time.Second, func() *httptest.ResponseRecorder { return c.adjust("sell") })
-	if rec.Code != 504 || !strings.Contains(rec.Body.String(), "another adjustment is still running") {
-		t.Fatalf("%d %s", rec.Code, rec.Body.String())
+	// busy is ours, not a gateway timeout: the browser may ask again at once
+	if rec.Code != 429 || rec.Header().Get("Retry-After") != "1" || !strings.Contains(rec.Body.String(), "another adjustment is still running") ||
+		strings.Contains(rec.Body.String(), "did not answer") {
+		t.Fatalf("%d %v %s", rec.Code, rec.Header(), rec.Body.String())
 	}
 	if c.table.lookupCount() != 1 {
 		t.Fatal("the waiting adjustment read the table before its turn")
@@ -984,10 +1127,7 @@ func TestConsoleWithTheRealQuerier(t *testing.T) {
 // Nothing the console logs holds a token, a cookie or a key: a position, an action and
 // quantities, and the errors of Confluent.
 func TestConsoleLogsHoldNoSecrets(t *testing.T) {
-	var buf bytes.Buffer
-	old := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
-	defer slog.SetDefault(old)
+	buf := captureLogs(t)
 
 	c := newConsole(t)
 	c.table.put(c.sku, c.loc, 10)
@@ -1009,6 +1149,35 @@ func TestConsoleLogsHoldNoSecrets(t *testing.T) {
 			t.Fatalf("the log holds %q:\n%s", secret, out)
 		}
 	}
+}
+
+// logBuffer is a log destination that other goroutines (a write that finishes late) may write
+// to meanwhile.
+type logBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *logBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *logBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
+
+// captureLogs sends slog's default logger to a buffer until the test ends.
+func captureLogs(t *testing.T) *logBuffer {
+	t.Helper()
+	buf := &logBuffer{}
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(old) })
+	return buf
 }
 
 // within runs f and fails the test if it has not returned in d, so a regression that makes a

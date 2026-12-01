@@ -31,6 +31,10 @@ type Ack struct {
 // the catalogue's largest.
 var ErrQuantity = errors.New("quantity out of range")
 
+// ErrEncode is a record that could not be built. Nothing was sent: it is a fault in the code or
+// the schema, not in the cluster, and the record was not written.
+var ErrEncode = errors.New("could not encode the record")
+
 // Writer produces single positions and waits for each acknowledgement, where Producer queues
 // a stream of them. The console's Sell and Stock use it. It builds the record with the
 // Producer's own Codec.Record, so a key and value are the ones the Lightning Table expects.
@@ -59,7 +63,7 @@ func (w *Writer) Write(ctx context.Context, sku, location string, quantity int32
 	}
 	key, value, err := w.Codec.Record(sku, location, quantity)
 	if err != nil {
-		return Ack{}, fmt.Errorf("could not encode the record: %w", err)
+		return Ack{}, fmt.Errorf("%w: %v", ErrEncode, err)
 	}
 	type outcome struct {
 		partition int32

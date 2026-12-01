@@ -313,7 +313,8 @@ func TestLookup(t *testing.T) {
 		}
 	}
 
-	// an answer that is not what was documented is an error, never a guess
+	// an answer that is not the documented shape is an error, and one of a kind callers can tell
+	// from a network failure; it never yields a quantity
 	for name, b := range map[string]string{
 		"not json":            `<html>`,
 		"rows are not arrays": `{"result":{"data":[{"quantity":1}]}}`,
@@ -329,7 +330,7 @@ func TestLookup(t *testing.T) {
 		"two rows":            answer([]string{"quantity"}, `["1"]`, `["2"]`),
 	} {
 		body = b
-		if _, found, err := q.Lookup(ctx, "t", "SKU-0000001", "LOC-0002"); err == nil || found {
+		if _, found, err := q.Lookup(ctx, "t", "SKU-0000001", "LOC-0002"); err == nil || found || !errors.Is(err, ErrUnexpectedAnswer) {
 			t.Errorf("%s: found=%v err=%v", name, found, err)
 		}
 	}

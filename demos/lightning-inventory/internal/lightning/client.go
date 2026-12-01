@@ -27,6 +27,10 @@ var (
 	// ErrNotFound is a 404: for a query, the table is not available yet; for a status
 	// call, there is none.
 	ErrNotFound = errors.New("not found (404)")
+	// ErrUnexpectedAnswer is a 200 whose body is not the documented shape (Lookup only). It is
+	// told apart from a network error so that a caller can say which it was without printing
+	// what the other side sent.
+	ErrUnexpectedAnswer = errors.New("the answer is not the documented shape")
 )
 
 // StatusError is any other non-success answer. Detail is what Confluent said was wrong
@@ -207,26 +211,26 @@ func quantityOf(raw []byte) (quantity int, found bool, err error) {
 		} `json:"result"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return 0, false, fmt.Errorf("the response is not the documented JSON: %w", err)
+		return 0, false, fmt.Errorf("%w: the response is not the documented JSON: %v", ErrUnexpectedAnswer, err)
 	}
 	rows := out.Result.Data
 	switch {
 	case len(rows) == 0:
 		return 0, false, nil
 	case len(rows) > 1:
-		return 0, false, errors.New("the table returned more than one row for a primary key")
+		return 0, false, fmt.Errorf("%w: more than one row for a primary key", ErrUnexpectedAnswer)
 	}
 	col := -1
 	for i, c := range out.Result.Schema.Columns {
 		if strings.EqualFold(c.Name, "quantity") {
 			if col >= 0 {
-				return 0, false, errors.New("the result has more than one quantity column")
+				return 0, false, fmt.Errorf("%w: more than one quantity column", ErrUnexpectedAnswer)
 			}
 			col = i
 		}
 	}
 	if col < 0 || col >= len(rows[0]) {
-		return 0, false, errors.New("the result has no quantity column in its schema")
+		return 0, false, fmt.Errorf("%w: no quantity column in the result schema", ErrUnexpectedAnswer)
 	}
 	q, err := parseQuantity(rows[0][col])
 	if err != nil {
@@ -241,12 +245,12 @@ func parseQuantity(cell json.RawMessage) (int, error) {
 	s := strings.TrimSpace(string(cell))
 	if strings.HasPrefix(s, `"`) {
 		if err := json.Unmarshal(cell, &s); err != nil {
-			return 0, errors.New("the quantity is not a whole number")
+			return 0, fmt.Errorf("%w: the quantity is not a whole number", ErrUnexpectedAnswer)
 		}
 	}
 	n, err := strconv.ParseInt(s, 10, 32)
 	if err != nil {
-		return 0, errors.New("the quantity is not a whole number")
+		return 0, fmt.Errorf("%w: the quantity is not a whole number", ErrUnexpectedAnswer)
 	}
 	return int(n), nil
 }

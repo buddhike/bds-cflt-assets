@@ -302,3 +302,17 @@ func TestWriterInTimeLogsNothingAboutGivingUp(t *testing.T) {
 		t.Fatal(logs.String())
 	}
 }
+
+// A record that cannot be built is its own kind of error, and nothing is sent.
+func TestWriterSaysWhenARecordCannotBeBuilt(t *testing.T) {
+	codec := &Codec{schema: avro.MustParse(`"int"`), id: 1} // not the topic's schema: encoding fails
+	fs := &fakeSync{}
+	w := &Writer{Codec: codec, Sender: fs}
+	_, err := w.Write(context.Background(), "SKU-0000001", "LOC-0002", 5)
+	if !errors.Is(err, ErrEncode) || errors.Is(err, ErrQuantity) {
+		t.Fatalf("%v", err)
+	}
+	if n := len(fs.records()); n != 0 {
+		t.Fatalf("%d records sent for a record that could not be built", n)
+	}
+}

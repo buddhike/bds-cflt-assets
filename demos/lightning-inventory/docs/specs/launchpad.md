@@ -74,7 +74,7 @@ Facts verified from Confluent's documentation pages under `https://docs.confluen
 9. **How a raw-bytes key appears in `SELECT *`**, and whether `WHERE key = x'<hex>'` is accepted.
    * The `by_key` SQL is the owner's example, not a documented one. The documented key example filters on a column of a schema-based key.
    * The console reads `quantity` by its name in `result.schema.columns`, never by place, so the key column's presence or order does not matter.
-   * An answer with no `quantity` column in its schema, or a value that is not a whole number, is an error naming the problem (502), never a guess.
+   * An answer with no `quantity` column in its schema, or a value that is not a whole number, gives no quantity. It is a 502 that says the answer is not the documented shape. The control task's log has what was wrong.
 10. **How soon the table shows a write.** The overview says the table is updated within 100 ms of data arriving in the topic. That is not a figure for a query after an acknowledgement.
     * The console states no delay. Its response says only that Kafka acknowledged the write, and that the table may still return the previous quantity.
     * The user's repeated **Query** clicks measure it.
@@ -282,10 +282,13 @@ An adjust response says what Kafka did. **It does not claim the table shows the 
 | 401, 403 | No access cookie, or no `X-LIGHTNING: 1` header. |
 | 404 | Adjust: the position is not in the table. The message says to load the catalogue first. |
 | 409 | The table is not ACTIVE, or the query endpoint answered 404 (table not available yet). Or an adjustment the rules refuse (below). |
-| 429 | Over the server's rate (with `Retry-After: 1`), or the table answered 429. |
-| 502 | The table refused the query, answered 202 (not followed) or answered something that is not the documented shape. Or Kafka did not acknowledge the write. |
+| 429 | Always with `Retry-After: 1`. Over the server's rate; or another adjustment was still running when the wait for its turn ended (the text says so); or the table answered 429. |
+| 500 | The record could not be built (a fault in the code). Nothing was written, and the text says so. |
+| 502 | The table refused the query (the text gives its HTTP status), answered 202 (not followed), answered something that is not the documented shape, or could not be reached. Or Kafka did not acknowledge the write. |
 | 503 | The control task was not given the console's configuration (a misconfigured task only). |
-| 504 | No answer in 10 s, the wait for another adjustment included. |
+| 504 | The table or Kafka did not answer in 10 s. For a write, the record may or may not have been written. |
+
+The text of an error is a fixed message for the kind of failure, plus the HTTP status when the table refused. **What the other side said is not in the response**: Confluent's detail, a network error with its addresses, a Kafka client error with its brokers. It goes to the control task's log, on one line of at most 300 characters. The messages for 502 point there.
 
 Rules of Sell and Stock, after the table is read:
 
@@ -612,7 +615,7 @@ Moving a running demo from the earlier design (app-enabled table) to this one:
 8. Teardown: `terraform destroy` finishes with no human. The table goes, then (after the 60 s pause) the topic deletes without complaint.
 9. The producers' key (`DeveloperWrite` on the topic only) can produce, with the cluster-scoped key.
 10. CloudWatch shows `Latency` percentiles at 1 s for two tasks together.
-11. **Console look-up.** The console's Global key (`DeveloperRead` on the topic and the subjects) authenticates to the query endpoint. `WHERE key = x'<hex>'` is accepted. The answer's schema has a `quantity` column and one row for a loaded position (item 9 of "Not documented"). A failure shows in the console's error, which names what is wrong.
+11. **Console look-up.** The console's Global key (`DeveloperRead` on the topic and the subjects) authenticates to the query endpoint. `WHERE key = x'<hex>'` is accepted. The answer's schema has a `quantity` column and one row for a loaded position (item 9 of "Not documented"). A failure shows in the console's error as a kind (refused with its HTTP status, not the documented shape, unreachable). The control task's log has the detail.
 12. **Console write.** The console's Kafka key (`DeveloperWrite` on the topic only, cluster-scoped) can produce one record with acks from all replicas from the control task, and the response has a partition and an offset. The first write includes the connection, so its `ack_ms` is higher.
 13. **Read-after-write.** Click Sell, then Query repeatedly. Note how long the table takes to show the new quantity. Nothing documents it (item 10 of "Not documented").
 14. **Console refusals.** Sell at 0 and Stock at 500 answer 409. A position not yet loaded answers 404.

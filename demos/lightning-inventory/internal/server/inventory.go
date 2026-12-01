@@ -22,7 +22,6 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -53,11 +52,12 @@ const (
 var (
 	// ErrNotFound is a position that is not in the table (404).
 	ErrNotFound = errors.New("not found")
-	// ErrTooMany is a request over the server's rate for it (429).
+	// ErrTooMany is a request over the server's rate for it, or one that gave up waiting behind
+	// another adjustment, or a 429 from the table (429, with Retry-After).
 	ErrTooMany = errors.New("too many requests")
 	// ErrUpstream is Confluent (the table or Kafka) failing or refusing (502).
 	ErrUpstream = errors.New("upstream error")
-	// ErrTimeout is Confluent not answering in InventoryTimeout (504).
+	// ErrTimeout is Confluent (the table or Kafka) not answering in InventoryTimeout (504).
 	ErrTimeout = errors.New("timed out")
 )
 
@@ -267,7 +267,10 @@ func (s *Service) AdjustPosition(ctx context.Context, req AdjustRequest) (Adjust
 		if ctx.Err() != nil {
 			return AdjustResult{}, ctx.Err() // the browser left while it waited: nothing is read or written
 		}
-		return AdjustResult{}, fmt.Errorf("%w: another adjustment is still running", ErrTimeout)
+		// Busy is ours, not Confluent's: it is the same answer as the rate bound, and the browser
+		// may ask again at once.
+		slog.Info("A console adjustment gave up waiting for another to finish", "timeout", s.console.timeout.String())
+		return AdjustResult{}, tooMany("another adjustment is still running")
 	}
 	// It has its turn: from here on the read and the write are not tied to the browser.
 	ctx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
@@ -303,57 +306,59 @@ func (s *Service) AdjustPosition(ctx context.Context, req AdjustRequest) (Adjust
 	return res, nil
 }
 
-// lookupFailure turns an error of the look-up into one for the browser. What Confluent said
-// about a refusal is shown (a 403 names the missing role, as for the table's status); network
-// errors are shown without the address. The full error is logged.
+// lookupFailure turns an error of the look-up into one for the browser: a fixed message for
+// each kind of failure, with the HTTP status when the table refused. What the other side said
+// (Confluent's detail, a network error with its addresses) goes to the log only, one line and at
+// most 300 runes, so it is not handed to whoever holds the cookie.
 func (s *Service) lookupFailure(err error) error {
 	var se *lightning.StatusError
 	switch {
 	case errors.Is(err, context.Canceled):
 		return err // the browser went away: nobody is waiting for an answer
 	case errors.Is(err, context.DeadlineExceeded):
+		slog.Warn("The Lightning Table did not answer a console look-up in time", "timeout", s.console.timeout.String())
 		return fmt.Errorf("%w: the Lightning Table did not answer in %s", ErrTimeout, s.console.timeout)
 	case errors.Is(err, lightning.ErrRateLimited):
+		slog.Warn("The Lightning Table rate limited a console look-up")
 		return tooMany("the Lightning Table is rate limiting queries (429)")
 	case errors.Is(err, lightning.ErrNotFound):
+		slog.Warn("The Lightning Table was not available to a console look-up (404)")
 		return fmt.Errorf("%w: the Lightning Table is not available yet (404)", ErrConflict)
 	case errors.Is(err, lightning.ErrAsync):
+		slog.Warn("The Lightning Table answered a console look-up asynchronously (202)")
 		return fmt.Errorf("%w: the Lightning Table answered asynchronously (202), which the demo does not follow", ErrUpstream)
 	case errors.As(err, &se):
-		slog.Warn("The Lightning Table refused a console look-up", "error", err)
-		return fmt.Errorf("%w: the Lightning Table refused the query: %s", ErrUpstream, oneLine(err.Error()))
+		slog.Warn("The Lightning Table refused a console look-up", "status", se.Status, "error", oneLine(err.Error()))
+		return fmt.Errorf("%w: the Lightning Table refused the query (HTTP %d). The control task's log has the detail", ErrUpstream, se.Status)
+	case errors.Is(err, lightning.ErrUnexpectedAnswer):
+		slog.Warn("The Lightning Table answered a console look-up with an unexpected shape", "error", oneLine(err.Error()))
+		return fmt.Errorf("%w: the Lightning Table's answer is not the documented shape. The control task's log has the detail", ErrUpstream)
 	}
-	slog.Warn("Could not look a position up in the Lightning Table", "error", err)
-	return fmt.Errorf("%w: could not read the Lightning Table: %s", ErrUpstream, oneLine(withoutURL(err).Error()))
+	slog.Warn("Could not reach the Lightning Table for a console look-up", "error", oneLine(err.Error()))
+	return fmt.Errorf("%w: could not reach the Lightning Table. The control task's log has the detail", ErrUpstream)
 }
 
-// writeFailure turns an error of the write into one for the browser. A write that ended with no
-// acknowledgement may still be in the topic, and the message says so.
+// writeFailure turns an error of the write into one for the browser, with a fixed message as
+// lookupFailure does. A write that ended with no acknowledgement may still be in the topic, and
+// the message says so. A record that could not be built was never sent, and the message says
+// that instead.
 func (s *Service) writeFailure(err error) error {
 	switch {
 	case errors.Is(err, context.Canceled):
 		return err
 	case errors.Is(err, context.DeadlineExceeded):
-		slog.Warn("A console write was not acknowledged in time", "error", err)
+		slog.Warn("A console write was not acknowledged in time", "timeout", s.console.timeout.String())
 		return fmt.Errorf("%w: Kafka did not acknowledge the write in %s. The record may or may not have been written: query to see what the table has", ErrTimeout, s.console.timeout)
-	case errors.Is(err, worker.ErrQuantity):
-		return err
+	case errors.Is(err, worker.ErrQuantity), errors.Is(err, worker.ErrEncode):
+		slog.Error("A console record could not be built", "error", oneLine(err.Error()))
+		return errors.New("internal error: the record could not be built, and nothing was written")
 	}
-	slog.Warn("Kafka did not acknowledge a console write", "error", err)
-	return fmt.Errorf("%w: Kafka did not acknowledge the write (it may or may not have been written): %s", ErrUpstream, oneLine(err.Error()))
+	slog.Warn("Kafka did not acknowledge a console write", "error", oneLine(err.Error()))
+	return fmt.Errorf("%w: Kafka did not acknowledge the write. The record may or may not have been written: query to see what the table has. The control task's log has the detail", ErrUpstream)
 }
 
-// withoutURL drops the address of a failed request from the error: it is the endpoint's, not
-// something to show, and the log has it.
-func withoutURL(err error) error {
-	var ue *url.Error
-	if errors.As(err, &ue) {
-		return ue.Err
-	}
-	return err
-}
-
-// oneLine returns s on a single line, at most 300 runes: Confluent's own words, kept short.
+// oneLine returns s on a single line, at most 300 runes: what upstream said, kept short for the
+// log.
 func oneLine(s string) string {
 	s = strings.Join(strings.Fields(s), " ")
 	if r := []rune(s); len(r) > 300 {
