@@ -180,17 +180,19 @@ func TestAnEventWithoutAnInstanceIsForTheDefault(t *testing.T) {
 
 func TestAnEventForAnInstanceThatIsNotThereOrNotValidDoesNothing(t *testing.T) {
 	f := newFixture(t)
-	f.run(t, f.launch(t, "plain"), 900*time.Second)
-	f.Lambda.Clear()
-	before := len(f.calls())
-	run := f.state("plain").RunID
-	for _, instance := range []string{"abc123", "../x", "a#b"} {
-		if got := f.run(t, runner.Event{DemoID: "plain", Instance: instance, RunID: run}, time.Hour); got != "stale" {
+	// The default instance is launching, and the run id below is its own. If an event for another
+	// instance were read as an event for the default, the runner would run it.
+	ev := f.launch(t, "plain")
+	for _, instance := range []string{"abc123", "../x", "a#b", "A"} {
+		if got := f.run(t, runner.Event{DemoID: "plain", Instance: instance, RunID: ev.RunID}, time.Hour); got != "stale" {
 			t.Errorf("%q: %q", instance, got)
 		}
 	}
-	if len(f.calls()) != before {
-		t.Fatalf("calls %v", f.calls())
+	if len(f.calls()) != 0 {
+		t.Fatalf("Terraform was run: %v", f.calls())
+	}
+	if st := f.state("plain"); st.Status != runs.Launching || st.RunID != ev.RunID {
+		t.Fatalf("the default instance changed: %+v", st)
 	}
 }
 

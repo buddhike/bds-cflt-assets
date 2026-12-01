@@ -85,8 +85,10 @@ Resources:
       Tags:
         - { Key: "launchpad:managed", Value: "true" }
 
-  # Terraform state of every demo, at demos/<id>/terraform.tfstate. It outlives
-  # the stack: deleting Launchpad must not orphan what a demo created.
+  # Terraform state of every instance of every demo, at demos/<id>/terraform.tfstate
+  # for the default instance and demos/<id>/instances/<instance>/terraform.tfstate for
+  # any other. It outlives the stack: deleting Launchpad must not orphan what a demo
+  # created.
   StateBucket:
     Type: AWS::S3::Bucket
     DeletionPolicy: Retain

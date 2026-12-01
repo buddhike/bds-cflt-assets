@@ -340,7 +340,7 @@ func (a *slice) do(ctx context.Context) (string, error) {
 	}
 	if result.Code != 0 && !result.Interrupted && strings.Contains(result.Output, "Error acquiring the state lock") {
 		// A previous slice was cut off before it released the lock. The run id
-		// proves no other run of this demo is active, so the lock is stale.
+		// proves no other run of this instance is active, so the lock is stale.
 		if m := lockID.FindStringSubmatch(result.Output); m != nil {
 			log.Add("Launchpad: clearing a stale state lock left by an earlier slice")
 			if _, err := tf.Run(ctx, time.Time{}, "force-unlock", "-force", m[1]); err != nil {

@@ -3,6 +3,7 @@ package api_test
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"launchpad/internal/runs"
 )
@@ -76,11 +77,13 @@ func TestInstancesAreLaunchedAndListedBesideTheDefault(t *testing.T) {
 		t.Fatalf("listed %v", listed)
 	}
 
+	a.Advance(time.Minute)
 	r = a.call("POST", "/demos/plain/launch", nil, token)
 	if def := instanceOf(t, r); def["instance"] != runs.Default || def["status"] != "launching" {
 		t.Fatalf("default %v", def)
 	}
-	if got := instancesOf(t, r); len(got) != 2 || got[0]["instance"] != runs.Default && got[0]["instance"] != id {
+	// Oldest first: the instance made before the default one comes first.
+	if got := instancesOf(t, r); len(got) != 2 || got[0]["instance"] != id || got[1]["instance"] != runs.Default {
 		t.Fatalf("instances %v", got)
 	}
 
@@ -145,7 +148,7 @@ func TestAnInstanceThatIsNotDeployedIsA404(t *testing.T) {
 		{"POST", "/demos/plain/instances/abc123/update"},
 		{"POST", "/demos/plain/instances/abc123/teardown"},
 		{"GET", "/demos/plain/instances/A"},
-		{"POST", "/demos/plain/instances/a%23b/teardown"},
+		{"POST", "/demos/plain/instances/a#b/teardown"},
 		{"POST", "/demos/plain/instances/-x/update"},
 		{"POST", "/demos/nope/instances"},
 		{"GET", "/demos/nope/instances/abc123"},
@@ -158,7 +161,8 @@ func TestAnInstanceThatIsNotDeployedIsA404(t *testing.T) {
 	if got := a.demoInList(token, "plain")["instances"].([]any); len(got) != 1 {
 		t.Fatalf("instances %v", got)
 	}
-	// The default instance is deployed, and a launch of it that has not happened answers as before.
+	// Naming the default instance of a demo that has none is a 404 too. Only the route that names
+	// no instance answers 200 with no state.
 	if r := a.call("GET", "/demos/pims/instances/default", nil, token); r.Status != 404 {
 		t.Fatalf("a default instance that is not deployed answered %d", r.Status)
 	}
