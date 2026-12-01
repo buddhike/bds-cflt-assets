@@ -416,71 +416,183 @@ func TestConsoleAccountHasOnlyTheTopicRoles(t *testing.T) {
 	}
 }
 
-// Which key reaches which task: a task is given only keys of the accounts of its own role. The
-// chain is checked end to end: the environment variable, the Secrets Manager entry it is injected
-// from, the API key stored in that entry, and the service account that owns the key.
-func TestEachTaskGetsOnlyItsOwnAccountsKeys(t *testing.T) {
+// chain is where a task's credential comes from: the Secrets Manager entry it is injected from,
+// the API key resource (and its attribute) stored in that entry, and the service account that
+// owns the key.
+type chain struct{ entry, resource, attr, owner string }
+
+// Which key reaches which task, exactly. The chain is followed end to end for every credential
+// of every role: the environment variable, the Secrets Manager entry it is injected from, the
+// API key and attribute stored in that entry, and the service account that owns the key. The
+// whole map is compared, so a variable pointed at another account's entry (say, the console's
+// Global key at the status account's CloudClusterAdmin key) fails, whichever roles hold both.
+func TestEachTaskGetsExactlyItsOwnKeys(t *testing.T) {
 	ecs := readFile(t, "../../tf/ecs.tf")
 	secrets := code(readFile(t, "../../tf/secrets.tf"))
 	conf := code(readFile(t, "../../tf/confluent.tf"))
 
-	// secret entry -> API key resource, from secrets.tf
-	entry := map[string]string{}
-	for _, m := range regexp.MustCompile(`(?m)^\s*([A-Z_]+)\s*=\s*confluent_api_key\.(\w+)\.(?:id|secret)\s*$`).FindAllStringSubmatch(secrets, -1) {
-		entry[m[1]] = m[2]
+	type stored struct{ resource, attr string }
+	entry := map[string]stored{} // secret entry -> API key resource and attribute, from secrets.tf
+	for _, m := range regexp.MustCompile(`(?m)^\s*([A-Z_]+)\s*=\s*confluent_api_key\.(\w+)\.(id|secret)\s*$`).FindAllStringSubmatch(secrets, -1) {
+		entry[m[1]] = stored{m[2], m[3]}
 	}
-	// API key resource -> owning service account, from confluent.tf
-	owner := map[string]string{}
+	owner := map[string]string{} // API key resource -> owning service account, from confluent.tf
 	for _, m := range regexp.MustCompile(`(?s)resource "confluent_api_key" "(\w+)" \{(.*?)\n}\n`).FindAllStringSubmatch(conf, -1) {
-		if o := regexp.MustCompile(`confluent_service_account\.(\w+)\.id`).FindStringSubmatch(m[2]); o != nil {
+		if o := regexp.MustCompile(`owner \{\s*id\s*=\s*confluent_service_account\.(\w+)\.id`).FindStringSubmatch(m[2]); o != nil {
 			owner[m[1]] = o[1]
 		}
 	}
 	if len(entry) != 12 {
 		t.Fatalf("secrets.tf stores %d API key values (%v), want 12: the parse is wrong or a key was added without a test", len(entry), entry)
 	}
-	// the accounts whose keys each role may hold
-	allowed := map[string][]string{
-		config.RoleControl:  {"control", "status", "console"},
-		config.RoleProducer: {"producer"},
-		config.RoleQuery:    {"query"},
+
+	want := map[string]map[string]chain{
+		config.RoleControl: {
+			"LIGHTNING_CONSOLE_KAFKA_API_KEY":     {"CONSOLE_KAFKA_API_KEY", "console_kafka", "id", "console"},
+			"LIGHTNING_CONSOLE_KAFKA_API_SECRET":  {"CONSOLE_KAFKA_API_SECRET", "console_kafka", "secret", "console"},
+			"LIGHTNING_CONSOLE_GLOBAL_API_KEY":    {"CONSOLE_GLOBAL_API_KEY", "console_global", "id", "console"},
+			"LIGHTNING_CONSOLE_GLOBAL_API_SECRET": {"CONSOLE_GLOBAL_API_SECRET", "console_global", "secret", "console"},
+			"LIGHTNING_STATUS_API_KEY":            {"STATUS_API_KEY", "status_global", "id", "status"},
+			"LIGHTNING_STATUS_API_SECRET":         {"STATUS_API_SECRET", "status_global", "secret", "status"},
+			"LIGHTNING_CLOUD_API_KEY":             {"CLOUD_API_KEY", "control_cloud", "id", "control"},
+			"LIGHTNING_CLOUD_API_SECRET":          {"CLOUD_API_SECRET", "control_cloud", "secret", "control"},
+		},
+		config.RoleProducer: {
+			"LIGHTNING_KAFKA_API_KEY":    {"KAFKA_API_KEY", "producer_kafka", "id", "producer"},
+			"LIGHTNING_KAFKA_API_SECRET": {"KAFKA_API_SECRET", "producer_kafka", "secret", "producer"},
+		},
+		config.RoleQuery: {
+			"LIGHTNING_GLOBAL_API_KEY":    {"GLOBAL_API_KEY", "query_global", "id", "query"},
+			"LIGHTNING_GLOBAL_API_SECRET": {"GLOBAL_API_SECRET", "query_global", "secret", "query"},
+		},
 	}
-	held := map[string]string{} // account -> role that holds one of its keys
-	for role, accounts := range allowed {
+	// the tokens are not keys of any account
+	tokens := map[string][]string{
+		config.RoleControl:  {"LIGHTNING_ACCESS_TOKEN=ACCESS_TOKEN", "LIGHTNING_WORKER_TOKEN=WORKER_TOKEN"},
+		config.RoleProducer: {"LIGHTNING_WORKER_TOKEN=WORKER_TOKEN"},
+		config.RoleQuery:    {"LIGHTNING_WORKER_TOKEN=WORKER_TOKEN"},
+	}
+	for role, wantKeys := range want {
+		got := map[string]chain{}
+		var gotTokens []string
 		src := block(t, ecs, role+"_secrets")
-		n := 0
 		for _, m := range regexp.MustCompile(`name\s*=\s*"(LIGHTNING_[A-Z_]+)",\s*valueFrom\s*=\s*local\.from_secret\["([A-Z_]+)"\]`).FindAllStringSubmatch(src, -1) {
-			key, isKey := entry[m[2]]
+			st, isKey := entry[m[2]]
 			if !isKey {
-				continue // a token
+				gotTokens = append(gotTokens, m[1]+"="+m[2])
+				continue
 			}
-			n++
-			acct := owner[key]
-			if acct == "" {
-				t.Errorf("%s: %s comes from the key %s, which no service account owns", role, m[1], key)
-			}
-			if !slices.Contains(accounts, acct) {
-				t.Errorf("%s: %s is the %s account's key (%s), which this role must not hold", role, m[1], acct, key)
-			}
-			if prev, ok := held[acct]; ok && prev != role {
-				t.Errorf("the %s account's keys reach both %s and %s", acct, prev, role)
-			}
-			held[acct] = role
+			got[m[1]] = chain{m[2], st.resource, st.attr, owner[st.resource]}
 		}
-		if n == 0 {
-			t.Errorf("%s: no key found in %s_secrets: the parse is wrong", role, role)
+		if len(got) != len(wantKeys) {
+			t.Errorf("%s holds the credentials %v, want exactly %v", role, got, wantKeys)
 		}
-	}
-	// every account but the provisioner has its keys in one task, and the provisioner's in none
-	for _, acct := range []string{"producer", "query", "status", "control", "console"} {
-		if held[acct] == "" {
-			t.Errorf("the %s account's keys reach no task", acct)
+		for env, w := range wantKeys {
+			if g, ok := got[env]; !ok || g != w {
+				t.Errorf("%s: %s comes from %+v, want %+v", role, env, g, w)
+			}
+		}
+		slices.Sort(gotTokens)
+		wantTokens := slices.Clone(tokens[role])
+		slices.Sort(wantTokens)
+		if !slices.Equal(gotTokens, wantTokens) {
+			t.Errorf("%s holds the tokens %v, want %v", role, gotTokens, wantTokens)
 		}
 	}
-	for _, key := range entry {
-		if owner[key] == "provisioner" {
-			t.Errorf("secrets.tf stores %s, a key of the provisioner: Terraform only", key)
+	// the provisioner's keys are in no entry
+	for name, st := range entry {
+		if owner[st.resource] == "provisioner" {
+			t.Errorf("secrets.tf stores %s, a key of the provisioner: Terraform only", name)
 		}
+	}
+}
+
+// binding is one confluent_role_binding: whose, which role, on what.
+type binding struct{ account, role, scope string }
+
+// Every role binding of the demo, in every Terraform file, is one of these and nothing else: a
+// binding added anywhere (another file included), or a role or scope changed, fails here. The
+// scope is the expression as written, so a topic-wide or cluster-wide scope cannot pass for the
+// topic's.
+func TestRoleBindingsAreExactlyTheAllowList(t *testing.T) {
+	const (
+		topic    = "local.topic_crn"
+		cluster  = "confluent_kafka_cluster.demo.rbac_crn"
+		subjects = `"${data.confluent_schema_registry_cluster.demo.resource_name}/subject=*"`
+	)
+	want := map[string]binding{
+		"provisioner":          {"provisioner", "EnvironmentAdmin", "confluent_environment.demo.resource_name"},
+		"producer_write":       {"producer", "DeveloperWrite", topic},
+		"query_read":           {"query", "DeveloperRead", topic},
+		"query_schema_read":    {"query", "DeveloperRead", subjects},
+		"console_write":        {"console", "DeveloperWrite", topic},
+		"console_read":         {"console", "DeveloperRead", topic},
+		"console_schema_read":  {"console", "DeveloperRead", subjects},
+		"status_cluster_admin": {"status", "CloudClusterAdmin", cluster},
+		"control_metrics":      {"control", "MetricsViewer", cluster},
+	}
+	files, _ := filepath.Glob("../../tf/*.tf")
+	if len(files) == 0 {
+		t.Fatal("no tf files")
+	}
+	got := map[string]binding{}
+	for _, f := range files {
+		src := code(readFile(t, f))
+		for _, m := range regexp.MustCompile(`(?s)resource "confluent_role_binding" "(\w+)" \{(.*?)\n}\n`).FindAllStringSubmatch(src, -1) {
+			if _, dup := got[m[1]]; dup {
+				t.Errorf("%s: role binding %s is declared twice", f, m[1])
+			}
+			field := func(name string) string {
+				v := regexp.MustCompile(`(?m)^\s*` + name + `\s*=\s*(.+?)\s*$`).FindStringSubmatch(m[2])
+				if v == nil {
+					t.Errorf("%s: binding %s has no %s", f, m[1], name)
+					return ""
+				}
+				return v[1]
+			}
+			acct := regexp.MustCompile(`"User:\$\{confluent_service_account\.(\w+)\.id\}"`).FindStringSubmatch(field("principal"))
+			if acct == nil {
+				t.Errorf("%s: binding %s is not for one of this demo's service accounts: %s", f, m[1], field("principal"))
+				continue
+			}
+			got[m[1]] = binding{acct[1], strings.Trim(field("role_name"), `"`), field("crn_pattern")}
+		}
+		// a binding made any other way (a loop, a dynamic block) would escape the parse above
+		if n := strings.Count(src, `"confluent_role_binding"`); n != len(regexp.MustCompile(`resource "confluent_role_binding" "\w+" \{`).FindAllString(src, -1)) {
+			t.Errorf("%s names confluent_role_binding outside a plain resource block", f)
+		}
+		if strings.Contains(src, "for_each") && strings.Contains(src, "confluent_role_binding") {
+			t.Errorf("%s: role bindings from for_each are not checked: declare them one by one", f)
+		}
+	}
+	for name, w := range want {
+		if g, ok := got[name]; !ok || g != w {
+			t.Errorf("role binding %s is %+v, want %+v", name, g, w)
+		}
+	}
+	for name, g := range got {
+		if _, ok := want[name]; !ok {
+			t.Errorf("role binding %s (%+v) is not in the allow-list: add it here, and to the design doc, only if the demo needs it", name, g)
+		}
+	}
+}
+
+// The topic's CRN, which the producer, query and console roles are scoped to, ends in the
+// topic's name: a pattern ending in * would give them every topic of the cluster.
+func TestTopicScopeIsTheTopic(t *testing.T) {
+	conf := code(readFile(t, "../../tf/confluent.tf"))
+	m := regexp.MustCompile(`(?m)^\s*topic_crn\s*=\s*(".*")\s*$`).FindStringSubmatch(conf)
+	if m == nil {
+		t.Fatal("tf/confluent.tf has no topic_crn local")
+	}
+	if want := `"${confluent_kafka_cluster.demo.rbac_crn}/kafka=${confluent_kafka_cluster.demo.id}/topic=${confluent_kafka_topic.inventory.topic_name}"`; m[1] != want {
+		t.Errorf("topic_crn is %s, want %s", m[1], want)
+	}
+	if strings.Contains(m[1], "*") {
+		t.Error("topic_crn holds a wildcard")
+	}
+	if !regexp.MustCompile(`(?s)resource "confluent_kafka_topic" "inventory" \{.*?topic_name\s*=\s*local\.topic\n`).MatchString(conf) {
+		t.Error("the topic is not named by local.topic")
 	}
 }
 
