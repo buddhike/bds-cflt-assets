@@ -44,15 +44,19 @@ The contract is everything a demo can depend on. Today it is:
 * the demo directory shape: `demos/<id>/tf/` with `.tf` files, optional `demo.json`
   (`name`, `description`, `tags`), `<id>` matching `^[a-z0-9][a-z0-9-]{0,30}$`;
 * the `TF_VAR_*` variables (`aws_region`, `launchpad_tags`, `launchpad_demo_id`,
-  `launchpad_ref`, `confluent_cloud_api_key`/`_secret`) and the environment
-  `CONFLUENT_CLOUD_API_KEY/_SECRET`;
+  `launchpad_instance_id`, `launchpad_ref`, `confluent_cloud_api_key`/`_secret`) and
+  the environment `CONFLUENT_CLOUD_API_KEY/_SECRET`;
 * the outputs `launchpad_url` and `launchpad_shutdown`, and the shutdown hook's
   request, answers and meanings (any 2xx, 502/503/504 or no answer, anything else);
 * what `demoif.Check` rejects (a `backend` block, missing variables or output, only
   one of the two Confluent variables) and that it reads top-level `tf/*.tf` only;
-* the S3 backend and state key `demos/<id>/terraform.tfstate`, the pinned Terraform
-  version, run limits (15 minutes per slice, resumed up to 8 times);
-* the tags `launchpad:managed=true` and `launchpad:demo=<id>`;
+* the S3 backend and its state key, `demos/<id>/terraform.tfstate` for the `default`
+  instance and `demos/<id>/instances/<instance>/terraform.tfstate` for any other, and
+  that a demo may be deployed several times at once (instances), so its resource names
+  must be unique per instance; the pinned Terraform version, run limits (15 minutes
+  per slice, resumed up to 8 times);
+* the tags `launchpad:managed=true` and `launchpad:demo=<id>`, and
+  `launchpad:instance=<id>` on every instance but `default`;
 * the commit a demo is applied at, and that teardown uses the commit last applied.
 
 The contract is defined in four places that must always agree: `demoif.go` (and the

@@ -48,7 +48,7 @@ demos/<id>/
 
 * `variable "aws_region"` or `variable "launchpad_tags"` is missing.
 * `output "launchpad_url"` is missing.
-* a `backend "..." {` block exists. Launchpad supplies an S3 backend at `demos/<id>/terraform.tfstate`.
+* a `backend "..." {` block exists. Launchpad supplies an S3 backend, at `demos/<id>/terraform.tfstate` for the `default` instance and at `demos/<id>/instances/<instance>/terraform.tfstate` for any other.
 * only one of `confluent_cloud_api_key` / `confluent_cloud_api_secret` is declared. Declare both or neither.
 
 Launchpad passes these as `TF_VAR_*`:
@@ -56,8 +56,9 @@ Launchpad passes these as `TF_VAR_*`:
 | Variable | Notes |
 |---|---|
 | `aws_region` | Where Launchpad runs. Use it for the AWS provider **and** the Confluent cluster, and check Confluent features (for example Flink: `confluent flink region list --cloud AWS`) exist there |
-| `launchpad_tags` | `map(string)`. Put it in the AWS provider's `default_tags` so everything is tagged `launchpad:managed=true` and `launchpad:demo=<id>` |
+| `launchpad_tags` | `map(string)`. Put it in the AWS provider's `default_tags` so everything is tagged `launchpad:managed=true` and `launchpad:demo=<id>`, and `launchpad:instance=<instance>` for an instance other than `default` |
 | `launchpad_demo_id` | Optional. Give it a default equal to the directory name so `terraform validate` and tests work without Launchpad |
+| `launchpad_instance_id` | Optional. `default`, or 6 hex characters: which instance of the demo this is. Give it the default `"default"` if you declare it. A demo does not need it, because the random suffix below already tells instances apart |
 | `launchpad_ref` | Optional, default `""`. The commit SHA Launchpad downloaded the demo at. Use it as the image tag (`coalesce(var.image_tag, var.launchpad_ref, "latest")`): a `latest` tag never changes the task definition, so an update would not redeploy |
 | `confluent_cloud_api_key`, `confluent_cloud_api_secret` | Optional, `sensitive`. Declaring **both** makes Launchpad require the user to have saved a key before launching, and it sets `CONFLUENT_CLOUD_API_KEY/SECRET` in the environment too. Teardown uses the launching user's key |
 
@@ -68,7 +69,8 @@ Rules that follow from how the runner works:
 * **Idempotent and repeatable.** A run is limited to 15 minutes per Lambda invocation, but Launchpad interrupts Terraform at the limit (SIGINT) and resumes it in a new invocation, up to 8 times. A slow `apply` is fine; a non-repeatable one is not. Never use `local-exec` that cannot be re-run.
 * **No local tools.** The runner is a `provided.al2023` Lambda with Terraform downloaded to `/tmp` (the version Launchpad pins in `internal/terraform/terraform.go`; so keep `required_version = ">= 1.10.0"`, not an exact version). There is no Docker, shell tooling, `aws` CLI or Go toolchain for `local-exec` to rely on. Do everything with providers. Providers are downloaded on each run, so keep the set small (the demos use `aws`, `confluent`, `random`, and `time` where needed).
 * **Everything must be destroyable.** `terraform destroy` runs with no human. No manual resources, and set deletion so nothing lingers: for example `recovery_window_in_days = 0` on Secrets Manager secrets, a VPC of the demo's own so nothing is left behind. Prefer no NAT gateway (cost): a public IP on the task, with the security group allowing only the load balancer in.
-* **Resource names must not collide.** Confluent environment and service account names are unique per organisation, so build names from `"${var.launchpad_demo_id}-${random_id.suffix.hex}"`. Because Launchpad runs one instance per demo, AWS names collide only across Launchpads in one account; the suffix covers that too.
+* **Resource names must not collide.** Confluent environment and service account names are unique per organisation, so build names from `"${var.launchpad_demo_id}-${random_id.suffix.hex}"`. A demo can run several times at once (instances), in one AWS account and one organisation, and each instance makes its own `random_id` in its own state, so the suffix keeps them apart. Give **every** resource that has an account-wide or organisation-wide name that suffix. Never set a fixed one, such as an S3 bucket name or an IAM role name.
+* **Instances are separate deployments.** Each has its own VPC, load balancer, CloudFront distribution and, in most demos, Confluent Cloud environment, so the account's limits cap how many can run. Never keep anything in a place that two instances share, such as a fixed S3 object key.
 * **Secrets never in the task definition.** Anyone who can describe the task reads it. Put them in one Secrets Manager secret and inject them with the task's `secrets` (`<arn>:<KEY>::`). Mark outputs that carry secrets `sensitive`. Launchpad scrubs known secrets from the log tail, but do not rely on it.
 * **IAM.** The runner's role defaults to `AdministratorAccess`, but the operator may narrow it with `DemoDeployPolicyArn`. Create only what the demo needs and keep IAM to the ECS execution role (see `tf/ecs.tf`); the app itself should get no AWS permissions unless it truly needs them.
 * **Confluent ordering gotchas** (all learned in the existing demos; see their `tf` comments): API keys take ~30 s to become valid (`time_sleep`); register a topic's Avro schema **before** creating the topic when Flink will read it; the service account needs `EnvironmentAdmin` and, for Flink, `FlinkAdmin` plus `CloudClusterAdmin` on the cluster; Flink statements must `depends_on` the tables they read; delete Flink statements before the compute pool and the service before the cluster.
