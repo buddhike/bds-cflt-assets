@@ -285,13 +285,19 @@ An adjust response says what Kafka did. **It does not claim the table shows the 
 | 401, 403 | No access cookie, or no `X-LIGHTNING: 1` header. |
 | 404 | Adjust: the position is not in the table. The message says to load the catalogue first. |
 | 409 | The table is not ACTIVE, or the query endpoint answered 404 (table not available yet). Or an adjustment the rules refuse (below). |
-| 429 | Always with `Retry-After: 1`. Over the server's rate; or another adjustment was still running when the wait for its turn ended (the text says so); or the table answered 429. |
+| 429 | Always with `Retry-After: 1`. The text says which. Over the server's rate. Or another adjustment was still running when the wait for its turn ended. Or the turn came with too little time left to start ("too little time left to start"; nothing read or written). Or the time ran out after the read and before the write was sent ("nothing was written"; Kafka was never contacted). Or the table answered 429. |
 | 500 | The record could not be built (a fault in the code). Nothing was written, and the text says so. |
 | 502 | The table refused the query (the text gives its HTTP status), answered 202 (not followed), answered something that is not the documented shape, or could not be reached. Or Kafka did not acknowledge the write. |
 | 503 | The console is off: one of its settings is present and wrong (see "Known limits"). |
-| 504 | The table or Kafka did not answer in 10 s. For a write, the record may or may not have been written. |
+| 504 | The table or Kafka did not answer in 10 s. For a write that was sent, the record may or may not have been written. A write that was never sent is the 429 above, not this. |
 
-The text of an error is a fixed message for the kind of failure, plus the HTTP status when the table refused. **What the other side said is not in the response**: Confluent's detail, a network error with its addresses, a Kafka client error with its brokers. It goes to the control task's log, on one line of at most 300 characters. The messages for 502 point there. Each line says which position it was for (`sku`, `location`, `action`, and for a write the quantity read and the one written), so a "may or may not have been written" can be traced to a position.
+The text of an error is a fixed message for the kind of failure, plus the HTTP status when the table refused. **What the other side said is not in the response**: Confluent's detail, a network error with its addresses, a Kafka client error with its brokers. It goes to the control task's log, on one line of at most 300 characters. The messages for 502 point there. Each line the console logs for a failure says which position it was for:
+
+* Always `sku`, `location` and `operation` (`query` or `adjust`).
+* An adjust's lines also carry `action`, and a failed write the quantity read (`previous`) and the quantity it would write (`quantity`). A query's lines carry no `action`.
+* The writer's late lines (see below) carry `sku`, `location` and `quantity` only. They come from `worker.Writer`, which knows nothing of the request.
+
+Upstream text in these lines is cut to one line of at most 300 characters, the writer's late failure line included.
 
 Rules of Sell and Stock, after the table is read:
 
@@ -325,7 +331,7 @@ Rules of Sell and Stock, after the table is read:
 * A request that is still waiting for its turn when the browser leaves is dropped: it reads and writes nothing, and gets no answer. So is one whose browser had already left when the turn was free.
 * A turn that comes with less than a tenth of the 10 s left (at most 1 s) is not started: it answers the busy 429 ("there was too little time left to start") before anything is read. A write cut off at the deadline gives the worst answer, "may or may not have been written".
 * An adjustment that has its turn is finished or abandoned within the timeout even if the browser leaves, because its read and write belong together. The 10 s covers the wait for the turn and the work together.
-* The Kafka client cannot cancel a produce request it has already written (the producer is idempotent, and allowing cancellation would risk duplicates). `worker.Writer` therefore stops waiting at the deadline and the client's own attempt goes on in a goroutine of its own, which ends when the client gives up. If that attempt is acknowledged late, the control task logs the partition and offset ("A write finished after its request gave up").
+* The Kafka client cannot cancel a produce request it has already written (the producer is idempotent, and allowing cancellation would risk duplicates). `worker.Writer` therefore stops waiting at the deadline and the client's own attempt goes on in a goroutine of its own, which ends when the client gives up. If that attempt ends late, the control task logs it: "A write was acknowledged after its request gave up" (with the partition and offset) or "A write failed after its request gave up" (with the error).
 * A write that gets no acknowledgement in time returns 504 or 502 and says the record **may or may not** have been written. Query shows what the table has. The write is an absolute quantity, so a retry is harmless.
 * The browser cannot raise any of these. The console works only while the table is ACTIVE.
 
