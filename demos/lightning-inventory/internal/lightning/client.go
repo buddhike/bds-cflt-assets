@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -90,6 +91,24 @@ const maxResponse = 16 << 20
 type Auth struct{ Key, Secret string }
 
 func (a Auth) apply(r *http.Request) { r.SetBasicAuth(a.Key, a.Secret) }
+
+// An Auth never prints its key or its secret: not with %v, %+v, %#v or %s, not as JSON, not in a
+// struct that holds one (a Querier, Tables), and not as a log attribute. Defensive: nothing logs one today.
+const redacted = "lightning.Auth{redacted}"
+
+// String redacts the key and the secret.
+func (Auth) String() string { return redacted }
+
+// GoString redacts the key and the secret for %#v.
+func (Auth) GoString() string { return redacted }
+
+// LogValue redacts the key and the secret in a log line.
+func (Auth) LogValue() slog.Value { return slog.StringValue(redacted) }
+
+// MarshalJSON redacts the key and the secret. The JSON log handler, which the app uses, writes a
+// struct that holds an Auth (a Querier, say) through encoding/json, which ignores String and
+// LogValue.
+func (Auth) MarshalJSON() ([]byte, error) { return []byte(`"` + redacted + `"`), nil }
 
 // Querier runs SQL against one cluster's Lightning Tables.
 type Querier struct {

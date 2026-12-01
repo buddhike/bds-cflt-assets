@@ -308,8 +308,9 @@ Rules of Sell and Stock, after the table is read:
 | Bound | Value |
 |---|---|
 | Sell and Stock together | 5 per second, burst 5 (token bucket), then 429 |
-| Query | 20 per second, burst 20, then 429 |
+| Query and Select together | 20 per second, burst 20, then 429 |
 | One console request | 10 s, the wait for another adjustment included |
+| Body the console reads | 4 KiB (a longer one is refused with 400) |
 | Adjustments at once | 1 (see below) |
 
 * Adjustments run **one at a time** in the control task, so two adjustments never interleave their read-modify-write cycles. A request waits for its turn inside its 10 s. This is all the lock does. It does not make a result right:
@@ -441,7 +442,8 @@ Bounds that are code, not configuration (the cluster is billed):
 | Locations per query | 1..50 (`IN` lists of at most 19) |
 | Queries in flight | 512 per task |
 | Console: Sell and Stock | 5 per second (burst 5), one at a time |
-| Console: Query | 20 per second (burst 20) |
+| Console: Query and Select | 20 per second together (burst 20) |
+| Console: request body | 4 KiB |
 | Console: one request | 10 s |
 
 The browser sets only the two rates, and whether each load runs. For the console it sets a position and, for Sell and Stock, the word `sell` or `stock`.

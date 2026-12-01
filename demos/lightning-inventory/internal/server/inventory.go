@@ -35,11 +35,14 @@ import (
 const (
 	// MaxAdjustmentsPerSec bounds Sell and Stock together, with a burst of as many.
 	MaxAdjustmentsPerSec = 5
-	// MaxLookupsPerSec bounds Query, with a burst of as many. (Sell and Stock look the position
-	// up as well, and count against their own bound only.)
+	// MaxLookupsPerSec bounds Query and Select together, with a burst of as many. (Sell and Stock
+	// look the position up as well, and count against their own bound only.)
 	MaxLookupsPerSec = 20
 	// InventoryTimeout bounds one console request, the wait to be served included.
 	InventoryTimeout = 10 * time.Second
+	// maxConsoleBody is the largest body a console route reads. The longest request is a few
+	// hundred bytes.
+	maxConsoleBody = 4 << 10
 )
 
 // The two actions of /api/inventory/adjust.
@@ -178,10 +181,14 @@ func (s *Service) consoleReady() bool {
 	return s.o.Positions != nil && s.o.Writer != nil && s.o.Catalog != (catalog.Catalog{})
 }
 
-// SelectPosition returns a random position the catalogue stocks.
-func (s *Service) SelectPosition() Position {
+// SelectPosition returns a random position the catalogue stocks. It touches neither the table
+// nor Kafka, and shares Query's bound all the same, so the three routes are bounded alike.
+func (s *Service) SelectPosition() (Position, error) {
+	if !s.console.lookup.allow(s.o.Now()) {
+		return Position{}, tooMany(fmt.Sprintf("at most %d queries or selections per second", MaxLookupsPerSec))
+	}
 	sku, loc := s.o.Catalog.Pick(rand.IntN)
-	return Position{SKU: sku, LocationID: loc}
+	return Position{SKU: sku, LocationID: loc}, nil
 }
 
 // checkPosition refuses a sku and location the catalogue does not stock. It runs before any
@@ -372,20 +379,27 @@ func oneLine(s string) string {
 
 func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
 
-// consoleHandler wraps a console handler so that it answers 503 when the control task was not
-// given what the console needs (which only a test or a misconfigured task lacks).
+// consoleHandler wraps a console handler so that it answers 503 while the console is off (a
+// setting was wrong, or the control task was not given one), and reads at most maxConsoleBody
+// bytes of the request.
 func (s *Service) consoleHandler(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !s.consoleReady() {
-			writeError(w, http.StatusServiceUnavailable, errors.New("the inventory console is not configured"))
+			writeError(w, http.StatusServiceUnavailable, errors.New("the inventory console is not available"))
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxConsoleBody)
 		h(w, r)
 	}
 }
 
-func (s *Service) handleSelect(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, s.SelectPosition())
+func (s *Service) handleSelect(w http.ResponseWriter, r *http.Request) {
+	p, err := s.SelectPosition()
+	if err != nil {
+		s.writeConsoleError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, p)
 }
 
 func (s *Service) handleInventoryQuery(w http.ResponseWriter, r *http.Request) {

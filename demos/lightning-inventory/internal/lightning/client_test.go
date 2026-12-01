@@ -1,10 +1,12 @@
 package lightning
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -385,5 +387,33 @@ func TestQueryStillCountsRows(t *testing.T) {
 	q := &Querier{Endpoint: srv.URL, Auth: Auth{"k", "s"}, HTTP: srv.Client()}
 	if n, err := q.Query(context.Background(), "SELECT 1"); err != nil || n != 3 {
 		t.Fatal(n, err)
+	}
+}
+
+// An Auth does not print its key or its secret, whichever way it is printed or logged, and it
+// still signs a request.
+func TestAuthIsRedacted(t *testing.T) {
+	a := Auth{Key: "KEYKEYKEY1234", Secret: "SECRETSECRET5678"}
+	q := &Querier{Endpoint: "https://x", Catalog: "env-1", Database: "lkc-1", Auth: a}
+	tb := NewTables("env-1", "lkc-1", "t", a, nil)
+	var logs bytes.Buffer
+	slog.New(slog.NewTextHandler(&logs, nil)).Info("auth", "auth", a, "querier", q, "tables", tb)
+	slog.New(slog.NewJSONHandler(&logs, nil)).Info("auth", "auth", a, "querier", q)
+	for name, got := range map[string]string{
+		"%v": fmt.Sprintf("%v", a), "%+v": fmt.Sprintf("%+v", a), "%#v": fmt.Sprintf("%#v", a), "%s": fmt.Sprintf("%s", a),
+		"Sprint": fmt.Sprint(a), "querier %+v": fmt.Sprintf("%+v", q), "querier %#v": fmt.Sprintf("%#v", q),
+		"tables %+v": fmt.Sprintf("%+v", tb), "log": logs.String(),
+	} {
+		if strings.Contains(got, "KEYKEYKEY1234") || strings.Contains(got, "SECRETSECRET5678") {
+			t.Errorf("%s prints a credential: %s", name, got)
+		}
+	}
+	if !strings.Contains(fmt.Sprint(a), "redacted") || !strings.Contains(logs.String(), "redacted") {
+		t.Error("the redaction is not visible")
+	}
+	req, _ := http.NewRequest("GET", "https://x", nil)
+	a.apply(req)
+	if u, p, ok := req.BasicAuth(); !ok || u != "KEYKEYKEY1234" || p != "SECRETSECRET5678" {
+		t.Fatalf("the request is not signed: %v %v %v", u, p, ok)
 	}
 }

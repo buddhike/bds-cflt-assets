@@ -212,6 +212,7 @@ func sortStrings(s []string) []string {
 
 func TestSelectReturnsAStockedPosition(t *testing.T) {
 	c := newConsole(t)
+	c.s.console.lookup = newTokenBucket(1000, 1000, *c.clock) // 200 selections here: the bound is tested apart
 	cat, _ := catalog.New(10)
 	seen := map[string]bool{}
 	for i := 0; i < 200; i++ {
@@ -234,6 +235,57 @@ func TestSelectReturnsAStockedPosition(t *testing.T) {
 	}
 	if c.table.lookupCount() != 0 || len(c.w.all()) != 0 {
 		t.Fatal("Select touched the table or Kafka")
+	}
+}
+
+// Select is bounded with Query: it touches neither the table nor Kafka, but a loop on it is
+// still a loop, and the three routes are bounded alike.
+func TestSelectSharesQuerysBound(t *testing.T) {
+	c := newConsole(t)
+	c.table.put(c.sku, c.loc, 10)
+	for i := 0; i < MaxLookupsPerSec; i++ {
+		if rec := c.post("/api/inventory/select", ""); rec.Code != 200 {
+			t.Fatalf("select %d: %d", i, rec.Code)
+		}
+	}
+	rec := c.post("/api/inventory/select", "")
+	if rec.Code != 429 || rec.Header().Get("Retry-After") != "1" {
+		t.Fatalf("select over the bound: %d %v", rec.Code, rec.Header())
+	}
+	if rec := c.query(); rec.Code != 429 {
+		t.Fatalf("query after the selections used the bound: %d", rec.Code)
+	}
+	*c.clock = c.clock.Add(time.Second)
+	if rec := c.post("/api/inventory/select", ""); rec.Code != 200 {
+		t.Fatalf("after a second: %d", rec.Code)
+	}
+}
+
+// The console reads at most 4 KiB of a request. A body padded past it is refused, though it is
+// valid JSON that the general limit (1 MiB) would take.
+func TestConsoleBodiesAreSmall(t *testing.T) {
+	c := newConsole(t)
+	c.table.put(c.sku, c.loc, 10)
+	pad := strings.Repeat(" ", maxConsoleBody)
+	for path, body := range map[string]string{
+		"/api/inventory/query":  c.body(c.sku, c.loc),
+		"/api/inventory/adjust": fmt.Sprintf(`{"sku":%q,"location_id":%q,"action":"sell"}`, c.sku, c.loc),
+	} {
+		if rec := c.post(path, body); rec.Code != 200 {
+			t.Fatalf("%s: %d %s", path, rec.Code, rec.Body.String())
+		}
+		*c.clock = c.clock.Add(time.Minute)
+		if rec := c.post(path, body+pad); rec.Code != 400 {
+			t.Errorf("%s padded past %d bytes: %d", path, maxConsoleBody, rec.Code)
+		}
+		if rec := c.post(path, pad[:maxConsoleBody/2]+body); rec.Code != 200 {
+			t.Errorf("%s with a little padding: %d", path, rec.Code)
+		}
+		*c.clock = c.clock.Add(time.Minute)
+	}
+	// the other routes keep their own limit
+	if rec := do(c.h, "POST", "/api/events", func() map[string]string { h := cookieHdr(); h[CSRFHeader] = "1"; return h }(), `{"rate":20}`+pad); rec.Code != 200 {
+		t.Errorf("the events route took a padded body differently: %d", rec.Code)
 	}
 }
 
@@ -395,8 +447,8 @@ func TestInventoryNeedsTheGateAndTheHeader(t *testing.T) {
 	}
 }
 
-// A control task that was not given what the console needs refuses it, and the rest of the API
-// works.
+// A console that is off (a control task that was not given what it needs, or whose setting was
+// wrong) answers 503, and the rest of the API works.
 func TestInventoryIsRefusedWhenNotConfigured(t *testing.T) {
 	s, _, _, _ := newSvc(t)
 	s.setTable(lightning.PhaseActive, "", "")
