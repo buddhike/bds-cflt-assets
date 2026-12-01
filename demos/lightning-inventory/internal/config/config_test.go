@@ -13,8 +13,8 @@ func env(role string, extra map[string]string) func(string) string {
 		"LIGHTNING_ROLE": role, "LIGHTNING_AWS_REGION": "us-east-1", "LIGHTNING_DEMO_NAME": "d-1",
 		"LIGHTNING_TOPIC": "inventory_positions", "LIGHTNING_WORKER_TOKEN": tok,
 		"LIGHTNING_ENVIRONMENT_ID": "env-1", "LIGHTNING_KAFKA_CLUSTER_ID": "lkc-1",
-		"LIGHTNING_METRICS_NAMESPACE": "LightningInventory/d-1",
-		"LIGHTNING_GLOBAL_API_KEY":    "k", "LIGHTNING_GLOBAL_API_SECRET": "s",
+		"LIGHTNING_METRICS_NAMESPACE": "LightningInventory/d-1", "LIGHTNING_CATALOGUE_TABLE": "d-1-catalogue",
+		"LIGHTNING_GLOBAL_API_KEY": "k", "LIGHTNING_GLOBAL_API_SECRET": "s",
 		"LIGHTNING_ACCESS_TOKEN": tok, "LIGHTNING_STATUS_API_KEY": "st", "LIGHTNING_STATUS_API_SECRET": "sts", "LIGHTNING_CLOUD_API_KEY": "m", "LIGHTNING_CLOUD_API_SECRET": "ms",
 		"LIGHTNING_KAFKA_BOOTSTRAP": "b:9092", "LIGHTNING_KAFKA_API_KEY": "k", "LIGHTNING_KAFKA_API_SECRET": "s",
 		"LIGHTNING_VALUE_SCHEMA_ID": "100001", "LIGHTNING_CONTROL_URL": "http://alb",
@@ -151,6 +151,33 @@ func TestRedaction(t *testing.T) {
 		if strings.Contains(s, "supersecretvalue") || strings.Contains(s, "statussecretvalue") || strings.Contains(s, tok) ||
 			strings.Contains(s, "consolekafka") || strings.Contains(s, "consoleglobal") {
 			t.Fatalf("secret leaked: %s", s)
+		}
+	}
+}
+
+// Only control keeps the catalogue's state, so only control is given (and requires) its table.
+func TestOnlyControlKnowsTheCatalogueTable(t *testing.T) {
+	c, err := Load(env(RoleControl, nil))
+	if err != nil || c.CatalogueTable != "d-1-catalogue" {
+		t.Fatalf("%q, %v", c.CatalogueTable, err)
+	}
+	for _, r := range []string{RoleProducer, RoleQuery} {
+		c, err := Load(env(r, nil))
+		if err != nil || c.CatalogueTable != "" {
+			t.Errorf("%s holds the table %q (%v): it is told the catalogue's size in its plan", r, c.CatalogueTable, err)
+		}
+	}
+	if _, err := Load(env(RoleControl, map[string]string{"LIGHTNING_CATALOGUE_TABLE": ""})); err == nil || !strings.Contains(err.Error(), "LIGHTNING_CATALOGUE_TABLE is not set") {
+		t.Errorf("control started without a table: %v", err)
+	}
+	for _, name := range []string{"ab", "has space", "a/b/c", "table;drop", strings.Repeat("a", 256), "naïve-table"} {
+		if _, err := Load(env(RoleControl, map[string]string{"LIGHTNING_CATALOGUE_TABLE": name})); err == nil {
+			t.Errorf("the table name %q was accepted", name)
+		}
+	}
+	for _, name := range []string{"abc", "lightning-inventory-ab12cd-catalogue", "a_b.c-d", strings.Repeat("a", 255)} {
+		if _, err := Load(env(RoleControl, map[string]string{"LIGHTNING_CATALOGUE_TABLE": name})); err != nil {
+			t.Errorf("the table name %q was refused: %v", name, err)
 		}
 	}
 }

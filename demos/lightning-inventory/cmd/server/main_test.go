@@ -3,6 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -12,8 +15,11 @@ import (
 	"sync"
 	"testing"
 	"testing/fstest"
+	"time"
 
-	"lightninginv/internal/catalog"
+	"github.com/aws/aws-sdk-go-v2/aws"
+
+	"lightninginv/internal/catalogstore"
 	"lightninginv/internal/config"
 	"lightninginv/internal/server"
 	"lightninginv/internal/worker"
@@ -29,6 +35,7 @@ func controlConfig(t *testing.T) config.Config {
 		"LIGHTNING_TOPIC": "inventory_positions", "LIGHTNING_WORKER_TOKEN": token, "LIGHTNING_ACCESS_TOKEN": token,
 		"LIGHTNING_ENVIRONMENT_ID": "env-1", "LIGHTNING_KAFKA_CLUSTER_ID": "lkc-1",
 		"LIGHTNING_METRICS_NAMESPACE": "LightningInventory/d-1", "LIGHTNING_KAFKA_BOOTSTRAP": "b:9092",
+		"LIGHTNING_CATALOGUE_TABLE": "d-1-catalogue",
 		"LIGHTNING_VALUE_SCHEMA_ID": "100001",
 		"LIGHTNING_STATUS_API_KEY":  "st", "LIGHTNING_STATUS_API_SECRET": "sts",
 		"LIGHTNING_CLOUD_API_KEY": "m", "LIGHTNING_CLOUD_API_SECRET": "ms",
@@ -72,7 +79,7 @@ func TestConsoleIsBuiltFromAGoodConfiguration(t *testing.T) {
 	l := capture(t)
 	c := newConsole(controlConfig(t), http.DefaultClient)
 	defer c.close()
-	if c.positions == nil || c.writer == nil || c.catalog == (zeroCatalog()) {
+	if c.positions == nil || c.writer == nil {
 		t.Fatalf("the console is off: %+v\n%s", c, l.String())
 	}
 	if out := l.String(); out != "" {
@@ -86,13 +93,12 @@ func TestABadConsoleSettingTurnsTheConsoleOffNotTheTask(t *testing.T) {
 	for name, mutate := range map[string]func(*config.Config){
 		"a bootstrap that is not host:port": func(c *config.Config) { c.KafkaBootstrap = "host:notaport" },
 		"no schema id":                      func(c *config.Config) { c.ValueSchemaID = 0 },
-		"no catalogue density":              func(c *config.Config) { c.LocationsPerSKU = 0 },
 	} {
 		l := capture(t)
 		cfg := controlConfig(t)
 		mutate(&cfg)
 		c := newConsole(cfg, http.DefaultClient)
-		if c.positions != nil || c.writer != nil || c.catalog != zeroCatalog() {
+		if c.positions != nil || c.writer != nil {
 			t.Errorf("%s: the console is not off: %+v", name, c)
 		}
 		if c.close == nil {
@@ -110,8 +116,12 @@ func TestABadConsoleSettingTurnsTheConsoleOffNotTheTask(t *testing.T) {
 		}
 
 		// the task around it still serves: the console answers 503, everything else works
+		cat, err := controlCatalogue(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
 		svc := server.New(server.Options{DemoName: "d", Topic: cfg.Topic, AccessToken: token, WorkerToken: token,
-			Catalog: c.catalog, Positions: c.positions, Writer: c.writer})
+			Catalog: cat, Positions: c.positions, Writer: c.writer})
 		h := svc.Handler(fs.FS(fstest.MapFS{"index.html": {Data: []byte("ui")}}))
 		if rec := serve(h, "GET", "/healthz", nil, ""); rec.Code != 200 {
 			t.Errorf("%s: /healthz %d", name, rec.Code)
@@ -122,8 +132,23 @@ func TestABadConsoleSettingTurnsTheConsoleOffNotTheTask(t *testing.T) {
 			t.Fatalf("%s: no cookie: %d", name, login.Code)
 		}
 		hdr := map[string]string{"Cookie": cookie[0].Name + "=" + cookie[0].Value, "X-LIGHTNING": "1"}
-		if rec := serve(h, "GET", "/api/state", hdr, ""); rec.Code != 200 {
+		rec := serve(h, "GET", "/api/state", hdr, "")
+		if rec.Code != 200 {
 			t.Errorf("%s: /api/state %d", name, rec.Code)
+		}
+		// The catalogue is control's, not the console's: with the console off the page still says
+		// how many positions the catalogue has, and the size can still be chosen.
+		var st struct {
+			Catalogue struct {
+				Positions int64 `json:"positions"`
+			} `json:"catalogue"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil || st.Catalogue.Positions < 9_000_000 {
+			t.Errorf("%s: the catalogue has %d positions with the console off (%v)", name, st.Catalogue.Positions, err)
+		}
+		size := serve(h, "POST", "/api/catalogue/size", hdr, `{"skus":100,"locations":5}`)
+		if err := json.Unmarshal(size.Body.Bytes(), &st); size.Code != 200 || err != nil || st.Catalogue.Positions < 100 || st.Catalogue.Positions > 500 {
+			t.Errorf("%s: choosing a size with the console off: %d, %d positions (%v)", name, size.Code, st.Catalogue.Positions, err)
 		}
 		for _, p := range []string{"select", "query", "adjust"} {
 			if rec := serve(h, "POST", "/api/inventory/"+p, hdr, `{}`); rec.Code != 503 {
@@ -145,8 +170,6 @@ func serve(h http.Handler, method, path string, hdr map[string]string, body stri
 	h.ServeHTTP(rec, req)
 	return rec
 }
-
-func zeroCatalog() catalog.Catalog { return catalog.Catalog{} }
 
 // recordingRT answers every request with body and keeps who signed it.
 type recordingRT struct {
@@ -226,5 +249,76 @@ func TestTheHelpersBuildingTheConsoleAndStatusClientsUseTheRightKeys(t *testing.
 	}
 	if users, pass := status.signedBy(); len(users) != 1 || users[0] != "st" || pass[0] != "sts" {
 		t.Fatalf("the table's status was read with %v / %v, want the status key st / sts", users, pass)
+	}
+}
+
+// fakeRestorer fails the first n times it is asked.
+type fakeRestorer struct {
+	failFirst int
+	calls     int
+	err       error
+}
+
+func (f *fakeRestorer) Restore(context.Context) error {
+	f.calls++
+	if f.calls <= f.failFirst {
+		return f.err
+	}
+	return nil
+}
+
+func TestRestoreIsTriedAgainBeforeItGivesUp(t *testing.T) {
+	boom := errors.New("AccessDenied")
+	ok := &fakeRestorer{}
+	if err := restoreCatalogue(context.Background(), ok, 3, time.Millisecond); err != nil || ok.calls != 1 {
+		t.Fatalf("%v after %d calls", err, ok.calls)
+	}
+	later := &fakeRestorer{failFirst: 2, err: boom}
+	if err := restoreCatalogue(context.Background(), later, 3, time.Millisecond); err != nil || later.calls != 3 {
+		t.Fatalf("%v after %d calls: a permission that takes a moment must be waited for", err, later.calls)
+	}
+	never := &fakeRestorer{failFirst: 100, err: boom}
+	err := restoreCatalogue(context.Background(), never, 3, time.Millisecond)
+	if !errors.Is(err, boom) || never.calls != 3 || !strings.Contains(err.Error(), "could not be restored") {
+		t.Fatalf("%v after %d calls", err, never.calls)
+	}
+}
+
+// A saved record that is not usable is not tried again: it will read the same next time.
+func TestAnUnusableRecordIsNotRetried(t *testing.T) {
+	f := &fakeRestorer{failFirst: 100, err: fmt.Errorf("%w: skus is missing", catalogstore.ErrNotUsable)}
+	start := time.Now()
+	err := restoreCatalogue(context.Background(), f, restoreAttempts, time.Minute)
+	if !errors.Is(err, catalogstore.ErrNotUsable) || f.calls != 1 || time.Since(start) > 5*time.Second {
+		t.Fatalf("%v after %d calls in %v", err, f.calls, time.Since(start))
+	}
+}
+
+// The whole of the retries fits inside the health check's grace period, with each call at its
+// longest (a read and a first write, 5 s apiece, as catalogstore bounds them).
+func TestTheRestoreFitsInTheHealthCheckGrace(t *testing.T) {
+	worst := time.Duration(restoreAttempts)*2*catalogstore.DefaultTimeout + time.Duration(restoreAttempts-1)*restoreWait
+	if worst >= 60*time.Second {
+		t.Fatalf("the restore can take %v, past the 60 s the control service's health check allows", worst)
+	}
+}
+
+func TestRestoreStopsWhenTheTaskIsStopped(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	f := &fakeRestorer{failFirst: 100, err: errors.New("x")}
+	start := time.Now()
+	if err := restoreCatalogue(ctx, f, restoreAttempts, time.Minute); err == nil || f.calls != 1 || time.Since(start) > 5*time.Second {
+		t.Fatalf("%v after %d calls in %v", err, f.calls, time.Since(start))
+	}
+}
+
+// The store is the one table the configuration names, and its calls are the two the task's role
+// allows (the type does not offer any other).
+func TestTheCatalogueStoreUsesTheConfiguredTable(t *testing.T) {
+	cfg := controlConfig(t)
+	st, ok := newCatalogueStore(cfg, aws.Config{Region: cfg.AWSRegion}).(*catalogstore.Dynamo)
+	if !ok || st.Table != "d-1-catalogue" || st.API == nil {
+		t.Fatalf("%+v", st)
 	}
 }

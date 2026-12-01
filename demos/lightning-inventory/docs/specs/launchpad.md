@@ -465,6 +465,7 @@ Variables per role (x = set, opt = optional):
 | `LIGHTNING_LOCATIONS_PER_SKU` | x | x | x | Catalogue density; same value for all three. Control checks that a position is in the catalogue |
 | `LIGHTNING_MISS_RATIO` | | | x | |
 | `LIGHTNING_METRICS_NAMESPACE` | x | | x | CloudWatch namespace |
+| `LIGHTNING_CATALOGUE_TABLE` | x | | | The DynamoDB table that keeps the catalogue's size and the load's progress (`tf/catalogue.tf`). Workers are not given it: they hear the size in their plan |
 | `LIGHTNING_CONTROL_URL` | | x | x | `http://<internal ALB>` |
 | `LIGHTNING_ACCESS_TOKEN` (secret) | x | | | Opens the UI. Used for nothing else (there is no hook) |
 | `LIGHTNING_WORKER_TOKEN` (secret) | x | x | x | `/internal/*` only |

@@ -18,11 +18,14 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/cloudwatch"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 
 	"lightninginv/frontend"
 	"lightninginv/internal/catalog"
+	"lightninginv/internal/catalogstore"
 	"lightninginv/internal/config"
 	"lightninginv/internal/confluentmetrics"
 	"lightninginv/internal/cw"
@@ -82,6 +85,13 @@ func runControl(ctx context.Context, cfg config.Config) error {
 		return fmt.Errorf("could not load the AWS configuration: %w", err)
 	}
 	hc := &http.Client{Timeout: 30 * time.Second}
+	// The catalogue's density is control's own, whatever becomes of the console: the size, the
+	// number of positions and the console's check all follow it, and a bad console setting must
+	// not take them away.
+	cat, err := controlCatalogue(cfg)
+	if err != nil {
+		return err
+	}
 	con := newConsole(cfg, hc)
 	defer con.close()
 	svc := server.New(server.Options{
@@ -90,10 +100,17 @@ func runControl(ctx context.Context, cfg config.Config) error {
 		Tables:    newTables(cfg, hc),
 		Latency:   &cw.Reader{API: cloudwatch.NewFromConfig(awsCfg), Namespace: cfg.MetricsNamespace},
 		Usage:     confluentmetrics.New(cfg.CloudAPIKey, cfg.CloudAPISecret, cfg.KafkaClusterID, cfg.Topic, hc),
-		Catalog:   con.catalog,
+		Catalog:   cat,
 		Positions: con.positions,
 		Writer:    con.writer,
+		Store:     newCatalogueStore(cfg, awsCfg),
 	})
+	// The catalogue's size and the load's progress are the ones the last control task kept: they
+	// are read before anything is served, because a plan with another size would have the
+	// workers write keys that do not match the table.
+	if err := restoreCatalogue(ctx, svc, restoreAttempts, restoreWait); err != nil {
+		return err
+	}
 	assets, err := fs.Sub(frontend.Dist, "dist")
 	if err != nil {
 		return err
@@ -138,20 +155,71 @@ func newTables(cfg config.Config, hc *http.Client) *lightning.Tables {
 	return lightning.NewTables(cfg.EnvironmentID, cfg.KafkaClusterID, cfg.Topic, lightning.Auth{Key: cfg.StatusAPIKey, Secret: cfg.StatusAPISecret}, hc)
 }
 
+// newCatalogueStore is where control keeps the catalogue's state: the one DynamoDB table
+// Terraform made for it, through the task role, which may read and write one item of it and
+// nothing else.
+func newCatalogueStore(cfg config.Config, awsCfg aws.Config) catalogstore.Store {
+	return &catalogstore.Dynamo{API: dynamodb.NewFromConfig(awsCfg), Table: cfg.CatalogueTable}
+}
+
+// restorer is what restoreCatalogue needs of the service.
+type restorer interface {
+	Restore(ctx context.Context) error
+}
+
+// How often, and how long apart, the control task tries to read the saved catalogue state
+// before it gives up. The table was made, and the task role given its permission, a moment
+// before the task starts, and a new permission can take a few seconds to be in effect.
+const (
+	// Four attempts, each at worst a read and a first write of 5 s apiece, with 3 s between
+	// them, end inside the 60 s the control service's health check is given (tf/ecs.tf).
+	restoreAttempts = 4
+	restoreWait     = 3 * time.Second
+)
+
+// restoreCatalogue asks the service to take the saved catalogue state as its own, up to attempts
+// times, wait apart. It fails if it cannot: a control that guessed the size or the load would
+// tell the workers something the table does not hold. A saved record that is not usable fails at
+// once: reading it again will not mend it, and trying again only delays the answer.
+func restoreCatalogue(ctx context.Context, r restorer, attempts int, wait time.Duration) error {
+	var err error
+	for i := 1; i <= attempts; i++ {
+		if err = r.Restore(ctx); err == nil {
+			return nil
+		}
+		if ctx.Err() != nil || i == attempts || errors.Is(err, catalogstore.ErrNotUsable) {
+			break
+		}
+		slog.Warn("Could not restore the catalogue's state; trying again", "attempt", i, "error", err, "retry_in", wait.String())
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+		case <-t.C:
+		}
+	}
+	return fmt.Errorf("the catalogue's state could not be restored: %w", err)
+}
+
 // newKafkaSender makes the console's Kafka client. A test replaces it to see which key the
 // console connects with.
 var newKafkaSender = worker.NewKafkaSender
 
+// controlCatalogue is the full-size catalogue at the configured density: what control counts
+// positions of and checks the console's against, at the size the operator chooses.
+func controlCatalogue(cfg config.Config) (catalog.Catalog, error) {
+	return catalog.New(cfg.LocationsPerSKU)
+}
+
 // console is what the inventory console needs. The zero value is a console that is off: the
 // server answers 503 for its endpoints and everything else works.
 type console struct {
-	catalog   catalog.Catalog
 	positions server.PositionReader
 	writer    server.PositionWriter
 	close     func()
 }
 
-// newConsole builds the console's catalogue, codec and clients, for the control task. The
+// newConsole builds the console's codec and clients, for the control task. The
 // console (Select, Query, Sell, Stock) works on one position at a time inside a request. It
 // looks the position up with the console account's Global key and writes it with that account's
 // Kafka key, never the producers' or the query tasks' keys. The Kafka client connects on the
@@ -163,11 +231,6 @@ type console struct {
 // for one that is there and wrong.)
 func newConsole(cfg config.Config, hc *http.Client) console {
 	off := console{close: func() {}}
-	cat, err := catalog.New(cfg.LocationsPerSKU)
-	if err != nil {
-		slog.Error("The inventory console is off: its catalogue is invalid", "error", err)
-		return off
-	}
 	codec, err := worker.NewCodec(cfg.ValueSchemaID)
 	if err != nil {
 		slog.Error("The inventory console is off: its schema id is invalid", "error", err)
@@ -179,7 +242,6 @@ func newConsole(cfg config.Config, hc *http.Client) console {
 		return off
 	}
 	return console{
-		catalog:   cat,
 		positions: lightning.NewQuerier(cfg.AWSRegion, cfg.EnvironmentID, cfg.KafkaClusterID, lightning.Auth{Key: cfg.ConsoleGlobalAPIKey, Secret: cfg.ConsoleGlobalAPISecret}, hc),
 		writer:    &worker.Writer{Codec: codec, Sender: sender},
 		close:     sender.Close,

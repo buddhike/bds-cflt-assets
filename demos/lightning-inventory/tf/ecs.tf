@@ -44,6 +44,8 @@ locals {
     { name = "LIGHTNING_KAFKA_CLUSTER_ID", value = confluent_kafka_cluster.demo.id },
     { name = "LIGHTNING_TOPIC", value = local.topic },
     { name = "LIGHTNING_METRICS_NAMESPACE", value = local.metrics_namespace },
+    # Control keeps the catalogue's size and the load's progress here (catalogue.tf).
+    { name = "LIGHTNING_CATALOGUE_TABLE", value = aws_dynamodb_table.catalogue.name },
     # The console writes a position and checks one against the catalogue, so control is told
     # what the producers are: where Kafka is, the schema to encode with, and the catalogue.
     { name = "LIGHTNING_KAFKA_BOOTSTRAP", value = replace(confluent_kafka_cluster.demo.bootstrap_endpoint, "SASL_SSL://", "") },
@@ -159,6 +161,8 @@ resource "aws_iam_role_policy" "execution_secrets" {
 #            resource-level scoping; the namespace condition is the restriction.
 #   control  GetMetricData, to draw the charts. It supports no resource or namespace
 #            condition, so it is "*". It can read metrics, nothing else.
+#            GetItem and PutItem on the one table that keeps the catalogue's state, and no
+#            other table or action (see aws_iam_role_policy.control_catalogue).
 #   producer none.
 resource "aws_iam_role" "query" {
   name               = "${local.name}-query"
@@ -193,6 +197,21 @@ resource "aws_iam_role_policy" "control" {
       Effect   = "Allow"
       Action   = ["cloudwatch:GetMetricData"]
       Resource = "*"
+    }]
+  })
+}
+
+# The catalogue's state is the control task's. It reads the one item when it starts and writes it
+# when the operator changes the size or the load makes progress: two actions, on this table only.
+resource "aws_iam_role_policy" "control_catalogue" {
+  name = "catalogue-state"
+  role = aws_iam_role.control.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["dynamodb:GetItem", "dynamodb:PutItem"]
+      Resource = aws_dynamodb_table.catalogue.arn
     }]
   })
 }
@@ -275,6 +294,8 @@ resource "aws_ecs_service" "control" {
     aws_secretsmanager_secret_version.demo,
     aws_iam_role_policy.execution_secrets,
     aws_iam_role_policy.control,
+    # The task reads its saved state as it starts: the table and the permission come first.
+    aws_iam_role_policy.control_catalogue,
     time_sleep.wait_for_app_keys,
   ]
 }

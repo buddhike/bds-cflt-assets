@@ -39,6 +39,9 @@ mock_provider "aws" {
   mock_resource "aws_cloudfront_distribution" {
     defaults = { domain_name = "d111111abcdef8.cloudfront.net" }
   }
+  mock_resource "aws_dynamodb_table" {
+    defaults = { arn = "arn:aws:dynamodb:us-east-1:123456789012:table/lightning-inventory-ab12cd-catalogue" }
+  }
   mock_resource "aws_iam_role" {
     defaults = { arn = "arn:aws:iam::123456789012:role/demo" }
   }
@@ -295,6 +298,20 @@ run "aws_permissions" {
     error_message = "the control task may read metrics and do nothing else"
   }
 
+  # The catalogue's state: two actions on the one table, from the control task only.
+  assert {
+    condition = (jsondecode(aws_iam_role_policy.control_catalogue.policy).Statement[0].Action == ["dynamodb:GetItem", "dynamodb:PutItem"]
+      && length(jsondecode(aws_iam_role_policy.control_catalogue.policy).Statement) == 1
+      && jsondecode(aws_iam_role_policy.control_catalogue.policy).Statement[0].Effect == "Allow"
+    && jsondecode(aws_iam_role_policy.control_catalogue.policy).Statement[0].Resource == aws_dynamodb_table.catalogue.arn)
+    error_message = "the control task may get and put an item of the catalogue's table and do nothing else there, on no other table"
+  }
+
+  assert {
+    condition     = aws_iam_role_policy.control_catalogue.role == aws_iam_role.control.id && aws_iam_role_policy.control_catalogue.role != aws_iam_role.query.id
+    error_message = "only the control task's role holds the catalogue's permission"
+  }
+
   assert {
     condition     = aws_ecs_task_definition.role["producer"].task_role_arn == null || aws_ecs_task_definition.role["producer"].task_role_arn == ""
     error_message = "the producer has no AWS permissions at all"
@@ -303,6 +320,30 @@ run "aws_permissions" {
   assert {
     condition     = aws_ecs_task_definition.role["control"].task_role_arn != null && aws_ecs_task_definition.role["query"].task_role_arn != null
     error_message = "control and query have their task roles"
+  }
+}
+
+run "catalogue_table" {
+  command = apply
+
+  assert {
+    condition     = aws_dynamodb_table.catalogue.name == "lightning-inventory-ab12cd-catalogue" && aws_dynamodb_table.catalogue.hash_key == "id"
+    error_message = "the catalogue's table is named for this deployment and keyed by id"
+  }
+
+  assert {
+    condition     = aws_dynamodb_table.catalogue.billing_mode == "PAY_PER_REQUEST" && aws_dynamodb_table.catalogue.deletion_protection_enabled == false
+    error_message = "the table is on demand and can be destroyed with the demo"
+  }
+
+  assert {
+    condition     = { for e in jsondecode(aws_ecs_task_definition.role["control"].container_definitions)[0].environment : e.name => e.value }["LIGHTNING_CATALOGUE_TABLE"] == aws_dynamodb_table.catalogue.name
+    error_message = "control is told the table"
+  }
+
+  assert {
+    condition     = alltrue([for r in ["producer", "query"] : !contains([for e in jsondecode(aws_ecs_task_definition.role[r].container_definitions)[0].environment : e.name], "LIGHTNING_CATALOGUE_TABLE")])
+    error_message = "the workers are not told the table: they hear the size in their plan"
   }
 }
 

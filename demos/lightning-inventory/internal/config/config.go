@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -28,6 +29,9 @@ const MinTokenLength = 24
 // DefaultTopic is the topic the demo writes to. Lightning Table topic names allow only
 // letters, digits and underscores. tf/confluent.tf names the same topic.
 const DefaultTopic = "inventory_positions"
+
+// tableName is what DynamoDB accepts as a table's name.
+var tableName = regexp.MustCompile(`^[a-zA-Z0-9_.-]{3,255}$`)
 
 // MaxMissRatio bounds the share of queries on keys that do not exist.
 const MaxMissRatio = 0.2
@@ -52,6 +56,9 @@ type Config struct {
 	MissRatio       float64
 
 	MetricsNamespace string
+
+	// CatalogueTable is the DynamoDB table that keeps the catalogue's state (control only).
+	CatalogueTable string
 
 	ControlURL  string
 	AccessToken string
@@ -91,6 +98,7 @@ func (c Config) LogValue() slog.Value {
 		slog.String("kafka_cluster", c.KafkaClusterID),
 		slog.String("topic", c.Topic),
 		slog.String("metrics_namespace", c.MetricsNamespace),
+		slog.String("catalogue_table", c.CatalogueTable),
 		slog.Int("locations_per_sku", c.LocationsPerSKU),
 		slog.Float64("miss_ratio", c.MissRatio),
 	)
@@ -176,6 +184,8 @@ func Load(getenv func(string) string) (Config, error) {
 		LocationsPerSKU: intv("LIGHTNING_LOCATIONS_PER_SKU", catalog.DefaultLocationsPerSKU, all...),
 
 		MetricsNamespace: req("LIGHTNING_METRICS_NAMESPACE", ctlQ...),
+		// Only control keeps the catalogue's state; the workers are told the size in their plan.
+		CatalogueTable: req("LIGHTNING_CATALOGUE_TABLE", RoleControl),
 
 		ControlURL:  req("LIGHTNING_CONTROL_URL", both...),
 		AccessToken: req("LIGHTNING_ACCESS_TOKEN", RoleControl),
@@ -219,6 +229,9 @@ func Load(getenv func(string) string) (Config, error) {
 	}
 	if _, err := catalog.New(c.LocationsPerSKU); err != nil {
 		problems = append(problems, "LIGHTNING_LOCATIONS_PER_SKU: "+err.Error())
+	}
+	if c.CatalogueTable != "" && !tableName.MatchString(c.CatalogueTable) {
+		problems = append(problems, "LIGHTNING_CATALOGUE_TABLE must be 3 to 255 letters, digits, hyphens, underscores or dots")
 	}
 	for name, tok := range map[string]string{"LIGHTNING_ACCESS_TOKEN": c.AccessToken, "LIGHTNING_WORKER_TOKEN": c.WorkerToken} {
 		if tok != "" && len(tok) < MinTokenLength {

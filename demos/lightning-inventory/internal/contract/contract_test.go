@@ -628,18 +628,40 @@ func TestCatalogueDensityReachesEveryRoleThatReadsIt(t *testing.T) {
 	}
 }
 
-// The app's only AWS permissions are the two CloudWatch ones, each as narrow as AWS allows.
-func TestOnlyCloudWatchPermissions(t *testing.T) {
+// The app's only AWS permissions are the CloudWatch ones and the control task's two DynamoDB
+// ones, each as narrow as AWS allows.
+func TestOnlyTheDocumentedAWSPermissions(t *testing.T) {
 	ecs := readFile(t, "../../tf/ecs.tf")
 	var actions []string
 	for _, m := range regexp.MustCompile(`"([a-z0-9]+:[A-Za-z*]+)"`).FindAllStringSubmatch(ecs, -1) {
 		actions = append(actions, m[1])
 	}
-	allowed := map[string]bool{"cloudwatch:PutMetricData": true, "cloudwatch:GetMetricData": true, "secretsmanager:GetSecretValue": true, "sts:AssumeRole": true, "cloudwatch:namespace": true}
+	allowed := map[string]bool{
+		"cloudwatch:PutMetricData": true, "cloudwatch:GetMetricData": true, "secretsmanager:GetSecretValue": true, "sts:AssumeRole": true, "cloudwatch:namespace": true,
+		"dynamodb:GetItem": true, "dynamodb:PutItem": true,
+	}
 	for _, a := range actions {
 		if !allowed[a] {
-			t.Errorf("tf/ecs.tf grants or names %s: the app's AWS permissions are PutMetricData (query) and GetMetricData (control) only", a)
+			t.Errorf("tf/ecs.tf grants or names %s: the app's AWS permissions are PutMetricData (query), GetMetricData (control) and GetItem and PutItem on the catalogue's table (control)", a)
 		}
+	}
+	// The DynamoDB actions are in one policy, of the control role, on the catalogue's table and
+	// nothing else: not "*", not an index, not another table.
+	ddb := regexp.MustCompile(`(?s)resource "aws_iam_role_policy" "control_catalogue" \{(.*?)\n\}\n`).FindStringSubmatch(ecs)
+	if ddb == nil {
+		t.Fatal("tf/ecs.tf has no aws_iam_role_policy.control_catalogue")
+	}
+	if !strings.Contains(ddb[1], "role = aws_iam_role.control.id") {
+		t.Error("the catalogue's permission is not the control role's")
+	}
+	if !strings.Contains(ddb[1], `Action   = ["dynamodb:GetItem", "dynamodb:PutItem"]`) {
+		t.Error("the catalogue's policy is not exactly GetItem and PutItem")
+	}
+	if !strings.Contains(ddb[1], "Resource = aws_dynamodb_table.catalogue.arn\n") || strings.Contains(ddb[1], `"*"`) {
+		t.Error("the catalogue's policy is not on the catalogue's table alone")
+	}
+	if n := strings.Count(strings.ReplaceAll(ecs, ddb[1], ""), `"dynamodb:`); n != 0 {
+		t.Errorf("%d DynamoDB actions are named outside the catalogue's policy", n)
 	}
 	if !strings.Contains(ecs, `Condition = { StringEquals = { "cloudwatch:namespace" = local.metrics_namespace } }`) {
 		t.Error("PutMetricData must be restricted to the demo's namespace")
@@ -777,5 +799,66 @@ func TestSecretNamesAreTheJSONKeysOfTheSecret(t *testing.T) {
 	}
 	if !slices.Equal(names, keys) {
 		t.Errorf("from_secret maps %v but the secret holds %v: a name that is not a key gives a task nothing, and a key that is not a name is never injected", names, keys)
+	}
+}
+
+// Every IAM resource in the Terraform is one this test knows, so a policy or an attachment added
+// anywhere (a new file, an ARN of a managed policy) fails here until someone decides it is meant.
+// The catalogue's table is reachable only through the control role's one policy.
+func TestTheIAMResourcesAreExactlyTheKnownOnes(t *testing.T) {
+	files, err := filepath.Glob("../../tf/*.tf")
+	if err != nil || len(files) == 0 {
+		t.Fatalf("no Terraform files: %v", err)
+	}
+	want := map[string]bool{
+		"aws_iam_role.execution":                   true,
+		"aws_iam_role.query":                       true,
+		"aws_iam_role.control":                     true,
+		"aws_iam_role_policy_attachment.execution": true,
+		"aws_iam_role_policy.execution_secrets":    true,
+		"aws_iam_role_policy.query":                true,
+		"aws_iam_role_policy.control":              true,
+		"aws_iam_role_policy.control_catalogue":    true,
+	}
+	got := map[string]bool{}
+	decl := regexp.MustCompile(`(?m)^\s*resource "(aws_iam_[a-z_]+)" "([a-z_]+)"`)
+	for _, f := range files {
+		src := readFile(t, f)
+		for _, m := range decl.FindAllStringSubmatch(src, -1) {
+			got[m[1]+"."+m[2]] = true
+		}
+		if !strings.HasSuffix(f, "ecs.tf") {
+			if strings.Contains(src, `"dynamodb:`) {
+				t.Errorf("%s names a DynamoDB action: the catalogue's permission is in ecs.tf, in one policy", f)
+			}
+		}
+		// A managed policy would grant what this test cannot see.
+		for _, m := range regexp.MustCompile(`arn:[^"\s]*:iam::aws:policy/[A-Za-z0-9+=,.@_/-]+`).FindAllString(src, -1) {
+			if !strings.HasSuffix(m, "service-role/AmazonECSTaskExecutionRolePolicy") {
+				t.Errorf("%s attaches the managed policy %s", f, m)
+			}
+		}
+	}
+	for r := range got {
+		if !want[r] {
+			t.Errorf("%s is an IAM resource this test does not know: say what it grants and add it", r)
+		}
+	}
+	for r := range want {
+		if !got[r] {
+			t.Errorf("%s is expected and was not found", r)
+		}
+	}
+	// The table's ARN is named once outside its own file: in the policy.
+	if n := strings.Count(readFile(t, "../../tf/ecs.tf"), "aws_dynamodb_table.catalogue.arn"); n != 1 {
+		t.Errorf("the catalogue table's ARN appears %d times in ecs.tf, want once (the control policy)", n)
+	}
+	for _, f := range files {
+		if strings.HasSuffix(f, "ecs.tf") || strings.HasSuffix(f, "catalogue.tf") {
+			continue
+		}
+		if strings.Contains(readFile(t, f), "aws_dynamodb_table.catalogue") {
+			t.Errorf("%s refers to the catalogue's table", f)
+		}
 	}
 }
