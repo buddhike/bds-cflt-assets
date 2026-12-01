@@ -930,3 +930,58 @@ func TestConsoleLogsHoldNoSecrets(t *testing.T) {
 		}
 	}
 }
+
+// within runs f and fails the test if it has not returned in d, so a regression that makes a
+// request wait for ever fails at once instead of hanging until go test's own timeout.
+func within[T any](t *testing.T, d time.Duration, f func() T) T {
+	t.Helper()
+	ch := make(chan T, 1)
+	go func() { ch <- f() }()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(d):
+		t.Fatalf("did not return in %v", d)
+		panic("unreachable")
+	}
+}
+
+// blockingSender is a Kafka client that does not answer until it is released and ignores its
+// context, as franz-go does for a produce request it has already written.
+type blockingSender struct{ release chan struct{} }
+
+func (b blockingSender) SendSync(context.Context, string, []byte) (int32, int64, error) {
+	<-b.release
+	return 1, 1, nil
+}
+
+// A broker that does not answer cannot hold an adjustment, or the place in line, beyond the
+// console's timeout, even though the Kafka client would keep waiting.
+func TestAdjustReturnsAtItsTimeoutWhenKafkaIgnoresTheContext(t *testing.T) {
+	c := newConsole(t)
+	c.s.console.timeout = 100 * time.Millisecond
+	c.table.put(c.sku, c.loc, 10)
+	release := make(chan struct{})
+	defer close(release)
+	codec, _ := worker.NewCodec(1)
+	c.s.o.Writer = &worker.Writer{Codec: codec, Sender: blockingSender{release}}
+
+	start := time.Now()
+	rec := within(t, 5*time.Second, func() *httptest.ResponseRecorder { return c.adjust("sell") })
+	if rec.Code != 504 || !strings.Contains(rec.Body.String(), "may or may not") {
+		t.Fatalf("%d %s", rec.Code, rec.Body.String())
+	}
+	if d := time.Since(start); d > 3*time.Second {
+		t.Fatalf("the adjustment took %v: it waited for Kafka", d)
+	}
+
+	// the place in line is free: the next adjustment is served at once
+	c.s.o.Writer = c.w
+	start = time.Now()
+	if rec := within(t, 5*time.Second, func() *httptest.ResponseRecorder { return c.adjust("sell") }); rec.Code != 200 {
+		t.Fatalf("the next adjustment: %d %s", rec.Code, rec.Body.String())
+	}
+	if time.Since(start) > time.Second {
+		t.Fatal("the next adjustment waited behind the one that timed out")
+	}
+}

@@ -82,9 +82,12 @@ func (k *KafkaSender) Flush(ctx context.Context) error { return k.cl.Flush(ctx) 
 
 // SendSync produces one record and returns when the brokers have acknowledged it (all
 // in-sync replicas: RequiredAcks is set so in NewKafkaSender) or it failed, with the partition
-// and offset it was written at. ctx bounds the wait. When it ends first the record may or may
-// not have been written: the error says only that no ack came. The client's linger is cut
-// short for a synchronous produce, so it does not add to the time the caller measures.
+// and offset it was written at. The client's linger is cut short for a synchronous produce,
+// so it does not add to the time the caller measures.
+//
+// ctx does NOT reliably bound the wait: a request the client has already written cannot be
+// cancelled with an idempotent producer, so this can return well after ctx ended. Writer is
+// what bounds the wait, and a caller with a deadline must go through it.
 func (k *KafkaSender) SendSync(ctx context.Context, key string, value []byte) (partition int32, offset int64, err error) {
 	r, err := k.cl.ProduceSync(ctx, &kgo.Record{Key: []byte(key), Value: value}).First()
 	if err != nil {

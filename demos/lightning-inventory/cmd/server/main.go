@@ -121,8 +121,9 @@ func runControl(ctx context.Context, cfg config.Config) error {
 		Addr:              cfg.Listen,
 		Handler:           svc.Handler(assets),
 		ReadHeaderTimeout: 10 * time.Second,
-		// CloudFront waits 30 s for an origin by default; the slowest answer is a chart read
-		// (10 s).
+		// CloudFront (origin_read_timeout) and the load balancer (idle_timeout) both wait 60 s
+		// (tf/cloudfront.tf, tf/network.tf), so this is the limit. The slowest answers are a chart
+		// read and a console request, each bounded at 10 s.
 		WriteTimeout: 30 * time.Second,
 		IdleTimeout:  120 * time.Second,
 	}

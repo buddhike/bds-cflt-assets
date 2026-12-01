@@ -1,9 +1,12 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
+	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -191,5 +194,111 @@ func TestKafkaSenderSyncStopsAtItsContext(t *testing.T) {
 	}
 	if time.Since(start) > 10*time.Second {
 		t.Fatal("SendSync did not stop at its deadline")
+	}
+}
+
+// blockingSync does not answer until it is released, and ignores its context: the Kafka client
+// cannot cancel a produce request it has already written when the producer is idempotent.
+type blockingSync struct {
+	release  chan struct{}
+	returned chan struct{}
+}
+
+func newBlockingSync() *blockingSync {
+	return &blockingSync{release: make(chan struct{}), returned: make(chan struct{})}
+}
+
+func (b *blockingSync) SendSync(context.Context, string, []byte) (int32, int64, error) {
+	<-b.release
+	defer close(b.returned)
+	return 4, 400, nil
+}
+
+// lockedBuffer is a log destination that other goroutines may write to meanwhile.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
+
+// The write returns at its deadline even when the sender does not: a console request must not
+// wait for a broker for as long as the Kafka client keeps trying. The sender's goroutine ends by
+// itself when it is released, and says what became of a record whose caller had gone.
+func TestWriterReturnsAtItsDeadlineWhateverTheSenderDoes(t *testing.T) {
+	logs := &lockedBuffer{}
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
+	defer slog.SetDefault(old)
+
+	codec, _ := NewCodec(1)
+	bs := newBlockingSync()
+	w := &Writer{Codec: codec, Sender: bs}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	type result struct {
+		ack Ack
+		err error
+	}
+	got := make(chan result, 1)
+	go func() { a, e := w.Write(ctx, "SKU-0000001", "LOC-0002", 5); got <- result{a, e} }()
+	var r result
+	select {
+	case r = <-got:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Write did not return at its deadline: it waited for the sender")
+	}
+	ack, err := r.ack, r.err
+	if !errors.Is(err, context.DeadlineExceeded) || ack != (Ack{}) {
+		t.Fatalf("%+v %v", ack, err)
+	}
+	if d := time.Since(start); d < 90*time.Millisecond || d > 2*time.Second {
+		t.Fatalf("returned after %v, want about the 100 ms deadline", d)
+	}
+
+	// the record is acknowledged after the caller left: nothing is stuck, and the log says so
+	close(bs.release)
+	select {
+	case <-bs.returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the sender's goroutine did not end")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(logs.String(), "A write finished after its request gave up") {
+		if time.Now().After(deadline) {
+			t.Fatalf("the late acknowledgement was not logged:\n%s", logs.String())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if out := logs.String(); !strings.Contains(out, "partition=4") || !strings.Contains(out, "offset=400") || !strings.Contains(out, "acknowledged=true") {
+		t.Fatalf("%s", out)
+	}
+}
+
+// A write that is acknowledged in time is not logged as abandoned.
+func TestWriterInTimeLogsNothingAboutGivingUp(t *testing.T) {
+	logs := &lockedBuffer{}
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
+	defer slog.SetDefault(old)
+	codec, _ := NewCodec(1)
+	w := &Writer{Codec: codec, Sender: &fakeSync{}}
+	if _, err := w.Write(context.Background(), "SKU-0000001", "LOC-0002", 5); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if strings.Contains(logs.String(), "gave up") {
+		t.Fatal(logs.String())
 	}
 }
