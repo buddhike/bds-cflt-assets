@@ -328,14 +328,16 @@ func RequestNewInstance(ctx context.Context, svc *services.Services, demoID, lab
 	}
 	out, err := launch(ctx, svc, t, label, email, freshOnly)
 	if err == nil && out == nil {
-		return nil, apperr.Conflict("not_launchable", "The instance changed while it was being launched. Try again")
+		// The runner has started, and the instance is gone already: a tear down was quick. Say which it was.
+		out = &Public{Instance: t.Instance, Label: label}
 	}
 	return out, err
 }
 
-// hidden is whether a character is not drawn, or changes how the text around it is drawn: a control
-// character, a format character such as a zero width space or a right to left override, or a line
-// or paragraph separator.
+// hidden is whether a character is a control character, a format character such as a zero width space
+// or a right to left override, or a line or paragraph separator. They can hide text or change how the
+// text around them reads. A few other characters still draw as blank. A label is shown as plain text
+// and never reaches a key, a tag or Terraform, so this is as far as the check goes.
 func hidden(r rune) bool {
 	return unicode.In(r, unicode.Cc, unicode.Cf, unicode.Zl, unicode.Zp)
 }
@@ -378,25 +380,28 @@ func launch(ctx context.Context, svc *services.Services, t Target, label, email 
 	if err != nil {
 		return nil, err
 	}
-	var cond db.Cond
-	switch mode {
-	case retryOnly:
-		if existing == nil {
-			return nil, apperr.NotFound("The demo is not deployed")
-		}
-		cond = db.Equal("status", LaunchFailed)
-	case defaultOrNew:
-		cond = db.Or(db.Absent("pk"), db.Equal("status", LaunchFailed))
-	case freshOnly:
-		cond = db.Absent("pk")
+	if existing == nil && mode == retryOnly {
+		return nil, apperr.NotFound("The demo is not deployed")
 	}
+	if existing != nil && mode == freshOnly {
+		// A new id that something already has. It must never be taken for a retry of that.
+		return nil, apperr.Conflict("not_launchable", "The demo is "+existing.Status)
+	}
+	// The write applies to the item that was read and to nothing else. If that item was torn down and
+	// made again in between, the write fails, and a launch that creates is not mistaken for a retry.
 	creating := existing == nil
+	cond := db.Cond(db.Absent("pk"))
+	if !creating {
+		cond = db.And(db.Equal("status", LaunchFailed), db.Equal("runId", existing.RunID))
+	}
 	if creating {
 		// A first look, so that a demo that is full is refused before anything is written. It
 		// cannot stop launches at the same moment, which each see room. confirmRoom does.
 		if err := checkRoom(ctx, svc, t); err != nil {
 			return nil, err
 		}
+	} else if err := checkNotOver(ctx, svc, t); err != nil {
+		return nil, err
 	}
 
 	runID, err := newRunID()
@@ -454,10 +459,26 @@ func checkRoom(ctx context.Context, svc *services.Services, t Target) error {
 	return nil
 }
 
+// checkNotOver refuses to run again an instance of a demo that has more than it may. That is a demo
+// that a launch could not take its own item back from, so the person tears one down first.
+func checkNotOver(ctx context.Context, svc *services.Services, t Target) error {
+	all, err := Instances(ctx, svc, t.Demo)
+	if err != nil {
+		return err
+	}
+	if len(all) > MaxInstances {
+		return tooManyInstances()
+	}
+	return nil
+}
+
 // confirmRoom counts the instances again once a new one is written. Two launches at the same moment
 // both saw room before they wrote, but each sees the other now. One that finds the demo over the
-// limit takes its own item back before any runner starts, so a demo never keeps more than
+// limit takes its own item back before any runner starts, so a demo does not keep more than
 // MaxInstances. If two race for the last place both may withdraw, and the person launches again.
+//
+// If the item cannot be taken back, it ends as a failed launch, which can be torn down, and no instance
+// of the demo can be run again until the demo is back within the limit.
 func confirmRoom(ctx context.Context, svc *services.Services, t Target, runID string) error {
 	all, err := Instances(ctx, svc, t.Demo)
 	if err == nil && len(all) <= MaxInstances {
@@ -465,15 +486,21 @@ func confirmRoom(ctx context.Context, svc *services.Services, t Target, runID st
 	}
 	if delErr := svc.DB.Delete(ctx, t.pk(), t.sk(), db.Equal("runId", runID)); delErr != nil && !errors.Is(delErr, db.ErrConditionFailed) {
 		svc.Log.Error("Could not take back an instance over the limit", "demo", t.Demo, "instance", t.ID(), "error", delErr)
-		// No runner was started, so it must not stay launching. A failed launch can be torn down.
-		if _, finErr := Finish(ctx, svc, t, runID, LaunchFailed, Outcome{Error: "There was no room for this instance"}); finErr != nil {
+		reason := "There was no room for this instance"
+		if err != nil {
+			reason = "Could not check that there was room for this instance"
+		}
+		// No runner was started, so it must not stay launching.
+		if _, finErr := Finish(ctx, svc, t, runID, LaunchFailed, Outcome{Error: reason}); finErr != nil {
 			svc.Log.Error("Could not record that there was no room", "demo", t.Demo, "instance", t.ID(), "error", finErr)
 		}
+	} else {
+		svc.Log.Warn("Took back an instance because the demo was full", "demo", t.Demo, "instance", t.ID())
 	}
 	if err != nil {
 		return err
 	}
-	return tooManyInstances()
+	return apperr.Conflict("too_many_instances", fmt.Sprintf("A demo can have %d instances, and another launch took the last place. Try again, or tear one down", MaxInstances))
 }
 
 // RequestTeardown records a teardown and starts the runner.

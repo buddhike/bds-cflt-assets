@@ -265,8 +265,12 @@ Rules:
   * Launches at the same moment each see room, so a launch counts again after it
     writes. If the demo is then over the limit, the launch deletes its own item
     before any runner starts and answers `409 too_many_instances`.
-  * A demo therefore never keeps more than 5. Two launches that race for the last
+  * A demo therefore does not keep more than 5. Two launches that race for the last
     place can both withdraw, and the person launches again.
+  * If the item cannot be deleted because the table fails at that moment, it ends
+    `launch_failed` with an error, and no runner starts. The demo is then over the
+    limit. Until a tear down brings it back, no instance of it can be retried or
+    launched (`409 too_many_instances`), and any instance can be torn down.
 * Each click of **Launch another** is a new instance. Two clicks start two
   deployments, up to the limit.
 * The `launchpad:instance` tag is not set on `default`. Adding it would change

@@ -2,8 +2,10 @@ package runs_test
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -172,7 +174,12 @@ func TestADemoHasAtMostFiveInstances(t *testing.T) {
 	// The default instance counts too.
 	_, err = runs.RequestLaunch(ctx, env.Services, runs.DefaultOf("plain"), ann.Email)
 	wantAPIError(t, err, 409, "too_many_instances")
-	// Other demos are not affected, and are refused for their own reasons.
+	// The limit is the demo's own. Another demo that is valid still launches, and an invalid one is
+	// refused for its own reason.
+	withCreds(t, env, ann.Email)
+	if _, err := runs.RequestNewInstance(ctx, env.Services, "pims", "", ann.Email); err != nil {
+		t.Fatalf("another demo was refused: %v", err)
+	}
 	_, err = runs.RequestNewInstance(ctx, env.Services, "bad", "", ann.Email)
 	wantAPIError(t, err, 409, "invalid_demo")
 
@@ -211,38 +218,101 @@ func TestInstancesInEveryStatusCountTowardTheLimit(t *testing.T) {
 	wantAPIError(t, err, 409, "too_many_instances")
 }
 
-// rival writes another instance of the demo as soon as a Put succeeds, as a launch at the same
-// moment would, so that the count after the write is over the limit.
-type rival struct {
+// hooked wraps the table so that a test can act at the moment of a call, as another request would.
+type hooked struct {
 	db.DB
-	once sync.Once
-	add  func()
+	beforeGet  func(pk, sk string)
+	beforePut  func(item db.Item)
+	afterPut   func()
+	onQuery    func()
+	deleteFail error
+	puts       atomic.Int32
 }
 
-func (r *rival) Put(c context.Context, item db.Item, cond db.Cond) error {
-	err := r.DB.Put(c, item, cond)
-	if err == nil {
-		r.once.Do(r.add)
+func (h *hooked) Get(c context.Context, pk, sk string) (db.Item, error) {
+	if h.beforeGet != nil {
+		h.beforeGet(pk, sk)
+	}
+	return h.DB.Get(c, pk, sk)
+}
+
+func (h *hooked) Put(c context.Context, item db.Item, cond db.Cond) error {
+	h.puts.Add(1)
+	if h.beforePut != nil {
+		h.beforePut(item)
+	}
+	err := h.DB.Put(c, item, cond)
+	if err == nil && h.afterPut != nil {
+		h.afterPut()
 	}
 	return err
 }
 
-func TestALaunchThatFindsTheDemoFullAfterItWritesTakesItselfBack(t *testing.T) {
-	env := fixture(t)
+// Query reads first and then runs onQuery, so a test can hold a caller back after it has read.
+func (h *hooked) Query(c context.Context, pk, skPrefix string) ([]db.Item, error) {
+	items, err := h.DB.Query(c, pk, skPrefix)
+	if h.onQuery != nil {
+		h.onQuery()
+	}
+	return items, err
+}
+
+func (h *hooked) Delete(c context.Context, pk, sk string, cond db.Cond) error {
+	if h.deleteFail != nil {
+		return h.deleteFail
+	}
+	return h.DB.Delete(c, pk, sk, cond)
+}
+
+// install puts the wrapper in front of the table and returns the table itself.
+func (h *hooked) install(env *testenv.Env) db.DB {
+	h.DB = env.Services.DB
+	env.Services.DB = h
+	return h.DB
+}
+
+func putState(t *testing.T, inner db.DB, st runs.State) {
+	t.Helper()
+	item, err := db.Marshal(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := inner.Put(ctx, item, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// fillAllButOne makes a demo that has room for one more instance.
+func fillAllButOne(t *testing.T, env *testenv.Env) {
+	t.Helper()
 	for i := 0; i < runs.MaxInstances-1; i++ {
 		newInstance(t, env, "plain", "")
 	}
-	real := env.Services.DB
-	env.Services.DB = &rival{DB: real, add: func() {
-		item, err := db.Marshal(runs.State{PK: "DEMO#plain", SK: "STATE#aaaaaa", Status: runs.Launching, RunID: "rival", LaunchedBy: bob.Email})
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		if err := real.Put(ctx, item, nil); err != nil {
-			t.Error(err)
-		}
-	}}
+}
+
+func TestAFullDemoIsRefusedBeforeAnythingIsWritten(t *testing.T) {
+	env := fixture(t)
+	for i := 0; i < runs.MaxInstances; i++ {
+		newInstance(t, env, "plain", "")
+	}
+	h := &hooked{}
+	h.install(env)
+	_, err := runs.RequestNewInstance(ctx, env.Services, "plain", "", ann.Email)
+	wantAPIError(t, err, 409, "too_many_instances")
+	if h.puts.Load() != 0 {
+		t.Fatalf("%d writes before a full demo was refused", h.puts.Load())
+	}
+}
+
+func TestALaunchThatFindsTheDemoFullAfterItWritesTakesItselfBack(t *testing.T) {
+	env := fixture(t)
+	fillAllButOne(t, env)
+	h := &hooked{}
+	inner := h.install(env)
+	// Another launch writes its item just after ours, so the demo is over the limit when ours counts.
+	h.afterPut = func() {
+		putState(t, inner, runs.State{PK: "DEMO#plain", SK: "STATE#aaaaaa", Status: runs.Launching, RunID: "rival", LaunchedBy: bob.Email})
+	}
 	env.Lambda.Clear()
 
 	_, err := runs.RequestNewInstance(ctx, env.Services, "plain", "late", ann.Email)
@@ -268,9 +338,69 @@ func TestALaunchThatFindsTheDemoFullAfterItWritesTakesItselfBack(t *testing.T) {
 	}
 }
 
+func TestAnInstanceThatCannotBeTakenBackEndsFailedAndNothingRunsAgainUntilThereIsRoom(t *testing.T) {
+	env := fixture(t)
+	fillAllButOne(t, env)
+	h := &hooked{deleteFail: errors.New("the table is down")}
+	inner := h.install(env)
+	h.afterPut = func() {
+		putState(t, inner, runs.State{PK: "DEMO#plain", SK: "STATE#aaaaaa", Status: runs.Running, RunID: "rival", LaunchedBy: bob.Email})
+	}
+	env.Lambda.Clear()
+
+	_, err := runs.RequestNewInstance(ctx, env.Services, "plain", "stuck", ann.Email)
+	wantAPIError(t, err, 409, "too_many_instances")
+	if len(env.Lambda.Calls()) != 0 {
+		t.Fatal("a runner was started")
+	}
+	all, err := runs.Instances(ctx, env.Services, "plain")
+	if err != nil || len(all) != runs.MaxInstances+1 {
+		t.Fatalf("%d instances, %v", len(all), err)
+	}
+	var stuck runs.State
+	for _, st := range all {
+		if st.Label == "stuck" {
+			stuck = st
+		}
+	}
+	// It is not left launching, which nothing can tear down.
+	if stuck.Status != runs.LaunchFailed || !strings.Contains(stuck.Error, "no room") {
+		t.Fatalf("state %+v", stuck)
+	}
+
+	// With the demo over the limit, no instance of it is run again. It can be torn down.
+	h.deleteFail = nil
+	target := runs.Target{Demo: "plain", Instance: stuck.Instance()}
+	_, err = runs.RequestLaunch(ctx, env.Services, target, ann.Email)
+	wantAPIError(t, err, 409, "too_many_instances")
+	if _, err := runs.RequestTeardown(ctx, env.Services, target, ann); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := runs.FinishGone(ctx, env.Services, target, rawOf(t, env, target).RunID); !ok || err != nil {
+		t.Fatalf("%v, %v", ok, err)
+	}
+	if _, err := runs.RequestNewInstance(ctx, env.Services, "plain", "", ann.Email); err == nil {
+		t.Fatal("one instance too many is still there, so the demo is still full")
+	}
+}
+
 func TestLaunchesAtTheSameMomentNeverLeaveMoreThanTheLimit(t *testing.T) {
 	env := fixture(t)
 	const racers = 12
+	// Each launch is held after its first look at the instances until all of them have looked, so
+	// every one of them has seen an empty demo and goes on to write.
+	var arrived atomic.Int32
+	release := make(chan struct{})
+	h := &hooked{onQuery: func() {
+		switch n := arrived.Add(1); {
+		case n < racers:
+			<-release
+		case n == racers:
+			close(release)
+		}
+	}}
+	h.install(env)
+
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	succeeded := 0
@@ -288,6 +418,9 @@ func TestLaunchesAtTheSameMomentNeverLeaveMoreThanTheLimit(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+	if h.puts.Load() != racers {
+		t.Fatalf("%d of %d launches wrote, so they did not race", h.puts.Load(), racers)
+	}
 
 	all, err := runs.Instances(ctx, env.Services, "plain")
 	if err != nil {
@@ -299,6 +432,84 @@ func TestLaunchesAtTheSameMomentNeverLeaveMoreThanTheLimit(t *testing.T) {
 	// Every launch that was accepted is there, and has a runner. Every other left nothing behind.
 	if len(all) != succeeded || len(env.Lambda.Calls()) != succeeded {
 		t.Fatalf("%d accepted, %d instances, %d runners", succeeded, len(all), len(env.Lambda.Calls()))
+	}
+}
+
+func TestANewInstanceNeverTakesTheItemOfAnotherThatAppearedFirst(t *testing.T) {
+	env := fixture(t)
+	h := &hooked{}
+	inner := h.install(env)
+	// Between the look and the write, something else is written at the key the new instance chose.
+	h.beforePut = func(item db.Item) {
+		var st runs.State
+		if err := db.Unmarshal(item, &st); err != nil {
+			t.Error(err)
+			return
+		}
+		putState(t, inner, runs.State{PK: st.PK, SK: st.SK, Status: runs.LaunchFailed, RunID: "other", LaunchedBy: bob.Email, Label: "theirs", CreatedAt: 7})
+	}
+	_, err := runs.RequestNewInstance(ctx, env.Services, "plain", "mine", ann.Email)
+	wantAPIError(t, err, 409, "not_launchable")
+	all, err := runs.Instances(ctx, env.Services, "plain")
+	if err != nil || len(all) != 1 || all[0].Label != "theirs" || all[0].LaunchedBy != bob.Email || all[0].Status != runs.LaunchFailed || all[0].RunID != "other" {
+		t.Fatalf("%+v, %v", all, err)
+	}
+	if len(env.Lambda.Calls()) != 0 {
+		t.Fatal("a runner was started")
+	}
+}
+
+func TestANewInstanceNeverRetriesAFailedOneThatHasItsId(t *testing.T) {
+	env := fixture(t)
+	h := &hooked{}
+	inner := h.install(env)
+	// The id is free when it is chosen. By the time the launch reads it, a failed instance has it.
+	var reads atomic.Int32
+	h.beforeGet = func(pk, sk string) {
+		if pk == "DEMO#plain" && strings.HasPrefix(sk, "STATE#") && reads.Add(1) == 2 {
+			putState(t, inner, runs.State{PK: pk, SK: sk, Status: runs.LaunchFailed, RunID: "other", LaunchedBy: bob.Email, Label: "theirs"})
+		}
+	}
+	_, err := runs.RequestNewInstance(ctx, env.Services, "plain", "mine", ann.Email)
+	wantAPIError(t, err, 409, "not_launchable")
+	all, err := runs.Instances(ctx, env.Services, "plain")
+	if err != nil || len(all) != 1 || all[0].Label != "theirs" || all[0].RunID != "other" || all[0].LaunchedBy != bob.Email {
+		t.Fatalf("%+v, %v", all, err)
+	}
+	if len(env.Lambda.Calls()) != 0 {
+		t.Fatal("a runner was started")
+	}
+}
+
+func TestARetryOfAnItemThatWasRemovedInBetweenDoesNotCreateIt(t *testing.T) {
+	env := fixture(t)
+	if _, err := runs.RequestLaunch(ctx, env.Services, runs.DefaultOf("plain"), ann.Email); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := runs.Finish(ctx, env.Services, runs.DefaultOf("plain"), raw(t, env, "plain").RunID, runs.LaunchFailed, runs.Outcome{Error: "x"}); !ok || err != nil {
+		t.Fatalf("%v, %v", ok, err)
+	}
+	for i := 0; i < runs.MaxInstances-1; i++ {
+		newInstance(t, env, "plain", "")
+	}
+	h := &hooked{}
+	inner := h.install(env)
+	// A teardown of the failed default finishes, and another instance takes its place, after the
+	// retry read it and before it writes.
+	h.beforePut = func(db.Item) {
+		if err := inner.Delete(ctx, "DEMO#plain", "STATE", nil); err != nil {
+			t.Error(err)
+		}
+		putState(t, inner, runs.State{PK: "DEMO#plain", SK: "STATE#bbbbbb", Status: runs.Running, RunID: "x", LaunchedBy: bob.Email})
+	}
+	env.Lambda.Clear()
+	_, err := runs.RequestLaunch(ctx, env.Services, runs.DefaultOf("plain"), ann.Email)
+	wantAPIError(t, err, 409, "not_launchable")
+	if raw(t, env, "plain") != nil {
+		t.Fatal("the retry created an instance, past the check of the limit")
+	}
+	if len(env.Lambda.Calls()) != 0 {
+		t.Fatal("a runner was started")
 	}
 }
 
