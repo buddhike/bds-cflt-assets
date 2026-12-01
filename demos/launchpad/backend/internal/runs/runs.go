@@ -1,8 +1,8 @@
-// Package runs is a demo's deployment: requests to launch or tear it down, and their outcome.
+// Package runs is a demo's deployments: requests to launch or tear one down, and their outcome.
 //
-// One item per demo holds its state. Every change is a conditional write, so two
-// clicks, or a stale runner, cannot start or finish the wrong run. See the state
-// machine in docs/specs/001_design.md.
+// A demo can have several deployments at once, called instances. One item per instance
+// holds its state. Every change is a conditional write, so two clicks, or a stale runner,
+// cannot start or finish the wrong run. See the state machine in docs/specs/001_design.md.
 package runs
 
 import (
@@ -12,7 +12,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
+	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
@@ -42,7 +46,69 @@ const (
 	Destroy = "destroy"
 )
 
-// State is the item that holds a demo's deployment.
+const (
+	// Default is the instance that a deployment made before instances existed became. It keeps
+	// the keys it always had, so such a demo is found, updated and destroyed as before.
+	Default = "default"
+	// MaxInstances is how many instances of one demo may exist, failed ones included.
+	MaxInstances = 5
+
+	maxLabel    = 40
+	statePrefix = "STATE"
+)
+
+var instancePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,14}$`)
+
+// ValidInstance reports whether s can be an instance id.
+func ValidInstance(s string) bool { return instancePattern.MatchString(s) }
+
+// Target is one deployment: an instance of a demo.
+type Target struct {
+	Demo string
+	// Instance is Default, or "" which means the same.
+	Instance string
+}
+
+// DefaultOf is the default instance of a demo.
+func DefaultOf(demoID string) Target { return Target{Demo: demoID, Instance: Default} }
+
+// ID is the instance id, with "" read as Default.
+func (t Target) ID() string {
+	if t.Instance == "" {
+		return Default
+	}
+	return t.Instance
+}
+
+// IsDefault is whether this is the default instance.
+func (t Target) IsDefault() bool { return t.ID() == Default }
+
+func (t Target) pk() string { return key(t.Demo) }
+
+func (t Target) sk() string {
+	if t.IsDefault() {
+		return statePrefix
+	}
+	return statePrefix + "#" + t.Instance
+}
+
+// StateKey is where Terraform keeps the instance's state in the state bucket. The default
+// instance keeps the key it had before instances existed.
+func (t Target) StateKey() string {
+	if t.IsDefault() {
+		return "demos/" + t.Demo + "/terraform.tfstate"
+	}
+	return "demos/" + t.Demo + "/instances/" + t.Instance + "/terraform.tfstate"
+}
+
+// Slug names the instance in a file name. A demo id and an instance id hold only a-z, 0-9
+// and -, so the dot cannot be part of either.
+func (t Target) Slug() string { return t.Demo + "." + t.ID() }
+
+// valid is whether the instance id is one Launchpad could have made.
+func (t Target) valid() bool { return t.Instance == "" || ValidInstance(t.Instance) }
+
+// State is the item that holds an instance's deployment.
 type State struct {
 	PK             string `dynamodbav:"pk"`
 	SK             string `dynamodbav:"sk"`
@@ -65,6 +131,18 @@ type State struct {
 	URL                string `dynamodbav:"url,omitempty"`
 	Error              string `dynamodbav:"error,omitempty"`
 	LogTail            string `dynamodbav:"logTail,omitempty"`
+	// Label tells instances apart on the page. CreatedAt orders them. Items from before
+	// instances existed have neither.
+	Label     string `dynamodbav:"label,omitempty"`
+	CreatedAt int64  `dynamodbav:"createdAt,omitempty"`
+}
+
+// Instance is the id of the instance this item holds, which its sort key says.
+func (s *State) Instance() string {
+	if rest, ok := strings.CutPrefix(s.SK, statePrefix+"#"); ok {
+		return rest
+	}
+	return Default
 }
 
 // Applied is the code a demo was last applied at.
@@ -89,6 +167,9 @@ func (s *State) Previous() *Applied {
 
 // Public is what the API shows of a State.
 type Public struct {
+	Instance   string `json:"instance"`
+	Label      string `json:"label"`
+	CreatedAt  int64  `json:"createdAt"`
 	Status     string `json:"status"`
 	URL        string `json:"url"`
 	Error      string `json:"error"`
@@ -105,6 +186,7 @@ func (s *State) Public() *Public {
 		return nil
 	}
 	return &Public{
+		Instance: s.Instance(), Label: s.Label, CreatedAt: s.CreatedAt,
 		Status: s.Status, URL: s.URL, Error: s.Error, LogTail: s.LogTail,
 		LaunchedBy: s.LaunchedBy, UpdatedAt: s.UpdatedAt, Ref: s.Ref, Version: s.Version,
 	}
@@ -122,9 +204,28 @@ func Behind(version, ref string, demo *catalog.Demo) bool {
 
 func key(demoID string) string { return "DEMO#" + demoID }
 
-// GetRaw is a demo's state, or nil if it is not deployed.
-func GetRaw(ctx context.Context, svc *services.Services, demoID string) (*State, error) {
-	return db.GetAs[State](ctx, svc.DB, key(demoID), "STATE")
+// GetRaw is an instance's state, or nil if it is not deployed.
+func GetRaw(ctx context.Context, svc *services.Services, t Target) (*State, error) {
+	if !t.valid() {
+		return nil, nil
+	}
+	return db.GetAs[State](ctx, svc.DB, t.pk(), t.sk())
+}
+
+// Instances is every instance of a demo that is deployed, oldest first.
+func Instances(ctx context.Context, svc *services.Services, demoID string) ([]State, error) {
+	list, err := db.QueryAs[State](ctx, svc.DB, key(demoID), statePrefix)
+	if err != nil {
+		return nil, err
+	}
+	// A state from before instances were kept has no CreatedAt, so it sorts first.
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].CreatedAt != list[j].CreatedAt {
+			return list[i].CreatedAt < list[j].CreatedAt
+		}
+		return list[i].Instance() < list[j].Instance()
+	})
+	return list, nil
 }
 
 func newRunID() (string, error) {
@@ -135,14 +236,24 @@ func newRunID() (string, error) {
 	return hex.EncodeToString(raw), nil
 }
 
-type runEvent struct {
-	DemoID  string `json:"demoId"`
-	RunID   string `json:"runId"`
-	Resumes int    `json:"resumes"`
+// newInstanceID is 6 random hex characters. It cannot be Default, which has letters outside a-f.
+func newInstanceID() (string, error) {
+	raw := make([]byte, 3)
+	if _, err := rand.Read(raw); err != nil {
+		return "", fmt.Errorf("random instance id: %w", err)
+	}
+	return hex.EncodeToString(raw), nil
 }
 
-func invoke(ctx context.Context, svc *services.Services, demoID, runID string, resumes int) error {
-	payload, err := json.Marshal(runEvent{DemoID: demoID, RunID: runID, Resumes: resumes})
+type runEvent struct {
+	DemoID   string `json:"demoId"`
+	Instance string `json:"instance"`
+	RunID    string `json:"runId"`
+	Resumes  int    `json:"resumes"`
+}
+
+func invoke(ctx context.Context, svc *services.Services, t Target, runID string, resumes int) error {
+	payload, err := json.Marshal(runEvent{DemoID: t.Demo, Instance: t.ID(), RunID: runID, Resumes: resumes})
 	if err != nil {
 		return err
 	}
@@ -155,13 +266,44 @@ func invoke(ctx context.Context, svc *services.Services, demoID, runID string, r
 }
 
 // InvokeResume starts the next slice of a run that ran out of time.
-func InvokeResume(ctx context.Context, svc *services.Services, demoID, runID string, resumes int) error {
-	return invoke(ctx, svc, demoID, runID, resumes)
+func InvokeResume(ctx context.Context, svc *services.Services, t Target, runID string, resumes int) error {
+	return invoke(ctx, svc, t, runID, resumes)
 }
 
-// RequestLaunch records a launch and starts the runner.
-func RequestLaunch(ctx context.Context, svc *services.Services, demoID, email string) (*Public, error) {
-	demo, err := catalog.Get(ctx, svc, demoID)
+// RequestLaunch records a launch of an instance and starts the runner. Only the default
+// instance may be absent. Any other must be a failed launch that is retried.
+func RequestLaunch(ctx context.Context, svc *services.Services, t Target, email string) (*Public, error) {
+	return launch(ctx, svc, t, "", email, t.IsDefault())
+}
+
+// RequestNewInstance launches a new instance of a demo, under an id of Launchpad's own making.
+func RequestNewInstance(ctx context.Context, svc *services.Services, demoID, label, email string) (*Public, error) {
+	label, err := cleanLabel(label)
+	if err != nil {
+		return nil, err
+	}
+	id, err := newInstanceID()
+	if err != nil {
+		return nil, err
+	}
+	return launch(ctx, svc, Target{Demo: demoID, Instance: id}, label, email, true)
+}
+
+// cleanLabel trims a label and refuses one that is too long or holds control characters.
+func cleanLabel(label string) (string, error) {
+	label = strings.TrimSpace(label)
+	if utf8.RuneCountInString(label) > maxLabel || strings.IndexFunc(label, unicode.IsControl) >= 0 {
+		return "", apperr.BadRequest("invalid_label", fmt.Sprintf("A label is at most %d characters, with no control characters", maxLabel))
+	}
+	return label, nil
+}
+
+// launch writes the state of a launch. create says whether the instance may be new.
+func launch(ctx context.Context, svc *services.Services, t Target, label, email string, create bool) (*Public, error) {
+	if !t.valid() {
+		return nil, apperr.NotFound("The demo is not deployed")
+	}
+	demo, err := catalog.Get(ctx, svc, t.Demo)
 	if err != nil {
 		return nil, err
 	}
@@ -181,18 +323,49 @@ func RequestLaunch(ctx context.Context, svc *services.Services, demoID, email st
 		}
 	}
 
+	existing, err := GetRaw(ctx, svc, t)
+	if err != nil {
+		return nil, err
+	}
+	cond := db.Cond(db.Equal("status", LaunchFailed))
+	if create {
+		cond = db.Or(db.Absent("pk"), cond)
+	}
+	if existing == nil {
+		if !create {
+			return nil, apperr.NotFound("The demo is not deployed")
+		}
+		// Not atomic with the write below: two launches at once can both get in. See the design doc.
+		all, err := Instances(ctx, svc, t.Demo)
+		if err != nil {
+			return nil, err
+		}
+		if len(all) >= MaxInstances {
+			return nil, apperr.Conflict("too_many_instances", fmt.Sprintf("A demo can have %d instances. Tear one down first", MaxInstances))
+		}
+	}
+
 	runID, err := newRunID()
 	if err != nil {
 		return nil, err
 	}
-	err = db.PutAs(ctx, svc.DB, State{
-		PK: key(demoID), SK: "STATE", Status: Launching, Action: Apply, RunID: runID,
+	state := State{
+		PK: t.pk(), SK: t.sk(), Status: Launching, Action: Apply, RunID: runID,
 		Ref: demo.Ref, Version: demo.Version, Path: demo.Path, NeedsConfluent: demo.NeedsConfluent,
 		LaunchedBy: email, CredsOwner: email, Resumes: 0, UpdatedAt: svc.Now(),
-	}, db.Or(db.Absent("pk"), db.Equal("status", LaunchFailed)))
+		Label: label, CreatedAt: svc.Now(),
+	}
+	if existing != nil {
+		// A retry is a new run of the same instance.
+		state.Label = existing.Label
+		if existing.CreatedAt != 0 {
+			state.CreatedAt = existing.CreatedAt
+		}
+	}
+	err = db.PutAs(ctx, svc.DB, state, cond)
 	if errors.Is(err, db.ErrConditionFailed) {
 		status := "busy"
-		if current, getErr := GetRaw(ctx, svc, demoID); getErr == nil && current != nil {
+		if current, getErr := GetRaw(ctx, svc, t); getErr == nil && current != nil {
 			status = current.Status
 		}
 		return nil, apperr.Conflict("not_launchable", "The demo is "+status)
@@ -200,17 +373,17 @@ func RequestLaunch(ctx context.Context, svc *services.Services, demoID, email st
 	if err != nil {
 		return nil, err
 	}
-	svc.Metrics.Count("DemoLaunchRequested", "demo", demoID)
-	if err := start(ctx, svc, demoID, runID, LaunchFailed, Outcome{}); err != nil {
+	svc.Metrics.Count("DemoLaunchRequested", "demo", t.Demo)
+	if err := start(ctx, svc, t, runID, LaunchFailed, Outcome{}); err != nil {
 		return nil, err
 	}
-	current, err := GetRaw(ctx, svc, demoID)
+	current, err := GetRaw(ctx, svc, t)
 	return current.Public(), err
 }
 
 // RequestTeardown records a teardown and starts the runner.
-func RequestTeardown(ctx context.Context, svc *services.Services, demoID string, user *users.User) (*Public, error) {
-	state, err := GetRaw(ctx, svc, demoID)
+func RequestTeardown(ctx context.Context, svc *services.Services, t Target, user *users.User) (*Public, error) {
+	state, err := GetRaw(ctx, svc, t)
 	if err != nil {
 		return nil, err
 	}
@@ -233,7 +406,7 @@ func RequestTeardown(ctx context.Context, svc *services.Services, demoID string,
 		return nil, err
 	}
 	previous := state.Status
-	_, err = svc.DB.Update(ctx, key(demoID), "STATE", db.Update{Set: map[string]any{
+	_, err = svc.DB.Update(ctx, t.pk(), t.sk(), db.Update{Set: map[string]any{
 		"status": TearingDown, "action": Destroy, "runId": runID, "credsOwner": owner,
 		"resumes": 0, "updatedAt": svc.Now(), "error": "",
 	}}, db.And(
@@ -247,11 +420,11 @@ func RequestTeardown(ctx context.Context, svc *services.Services, demoID string,
 	if err != nil {
 		return nil, err
 	}
-	svc.Metrics.Count("DemoTeardownRequested", "demo", demoID)
-	if err := start(ctx, svc, demoID, runID, TeardownFailed, Outcome{}); err != nil {
+	svc.Metrics.Count("DemoTeardownRequested", "demo", t.Demo)
+	if err := start(ctx, svc, t, runID, TeardownFailed, Outcome{}); err != nil {
 		return nil, err
 	}
-	current, err := GetRaw(ctx, svc, demoID)
+	current, err := GetRaw(ctx, svc, t)
 	return current.Public(), err
 }
 
@@ -278,8 +451,8 @@ func credsOwner(ctx context.Context, svc *services.Services, state *State, candi
 //
 // It re-reads the repository first, so a commit pushed a moment ago is the one
 // that is applied, not the one the catalog cached up to CacheSeconds ago.
-func RequestUpdate(ctx context.Context, svc *services.Services, demoID string, user *users.User) (*Public, error) {
-	state, err := GetRaw(ctx, svc, demoID)
+func RequestUpdate(ctx context.Context, svc *services.Services, t Target, user *users.User) (*Public, error) {
+	state, err := GetRaw(ctx, svc, t)
 	if err != nil {
 		return nil, err
 	}
@@ -295,10 +468,10 @@ func RequestUpdate(ctx context.Context, svc *services.Services, demoID string, u
 
 	if _, err := catalog.List(ctx, svc, true); err != nil {
 		// GitHub's own failures say what went wrong, and anything else is a 500 that says nothing.
-		svc.Log.Error("Could not read the repository for an update", "demo", demoID, "error", err)
+		svc.Log.Error("Could not read the repository for an update", "demo", t.Demo, "instance", t.ID(), "error", err)
 		return nil, err
 	}
-	demo, err := catalog.Get(ctx, svc, demoID)
+	demo, err := catalog.Get(ctx, svc, t.Demo)
 	if err != nil {
 		return nil, err
 	}
@@ -326,7 +499,7 @@ func RequestUpdate(ctx context.Context, svc *services.Services, demoID string, u
 		return nil, err
 	}
 	previous := state.Status
-	_, err = svc.DB.Update(ctx, key(demoID), "STATE", db.Update{Set: map[string]any{
+	_, err = svc.DB.Update(ctx, t.pk(), t.sk(), db.Update{Set: map[string]any{
 		"status": Updating, "action": Apply, "runId": runID, "ref": demo.Ref, "version": demo.Version, "path": demo.Path,
 		"needsConfluent": needsConfluent, "credsOwner": owner, "resumes": 0,
 		"prevRef": state.Ref, "prevVersion": state.Version, "prevPath": state.Path, "prevNeedsConfluent": state.NeedsConfluent,
@@ -342,42 +515,42 @@ func RequestUpdate(ctx context.Context, svc *services.Services, demoID string, u
 	if err != nil {
 		return nil, err
 	}
-	svc.Metrics.Count("DemoUpdateRequested", "demo", demoID)
+	svc.Metrics.Count("DemoUpdateRequested", "demo", t.Demo)
 	// If the runner cannot start, nothing was applied, so the demo is still at the code it was at.
-	if err := start(ctx, svc, demoID, runID, UpdateFailed, Outcome{URL: state.URL, Restore: state.applied()}); err != nil {
+	if err := start(ctx, svc, t, runID, UpdateFailed, Outcome{URL: state.URL, Restore: state.applied()}); err != nil {
 		return nil, err
 	}
-	current, err := GetRaw(ctx, svc, demoID)
+	current, err := GetRaw(ctx, svc, t)
 	return current.Public(), err
 }
 
 // start invokes the runner. If it cannot, the run ends in failedStatus with the outcome given and an error.
-func start(ctx context.Context, svc *services.Services, demoID, runID, failedStatus string, outcome Outcome) error {
-	err := invoke(ctx, svc, demoID, runID, 0)
+func start(ctx context.Context, svc *services.Services, t Target, runID, failedStatus string, outcome Outcome) error {
+	err := invoke(ctx, svc, t, runID, 0)
 	if err == nil {
 		return nil
 	}
 	// The runner could not even be started.
-	svc.Log.Error("Could not start the runner", "demo", demoID, "error", err)
+	svc.Log.Error("Could not start the runner", "demo", t.Demo, "instance", t.ID(), "error", err)
 	outcome.Error = fmt.Sprintf("Could not start the runner: %T", err)
-	if _, finishErr := Finish(ctx, svc, demoID, runID, failedStatus, outcome); finishErr != nil {
-		svc.Log.Error("Could not record that the runner did not start", "demo", demoID, "error", finishErr)
+	if _, finishErr := Finish(ctx, svc, t, runID, failedStatus, outcome); finishErr != nil {
+		svc.Log.Error("Could not record that the runner did not start", "demo", t.Demo, "instance", t.ID(), "error", finishErr)
 	}
 	return apperr.New(502, "runner_unavailable", "The deployment worker could not be started. Try again")
 }
 
 // UpdateLog records the latest output. False means this run is no longer the current one.
-func UpdateLog(ctx context.Context, svc *services.Services, demoID, runID, tail string) (bool, error) {
-	return updateLog(ctx, svc, demoID, runID, map[string]any{"logTail": tail, "updatedAt": svc.Now()})
+func UpdateLog(ctx context.Context, svc *services.Services, t Target, runID, tail string) (bool, error) {
+	return updateLog(ctx, svc, t, runID, map[string]any{"logTail": tail, "updatedAt": svc.Now()})
 }
 
 // UpdateLogAndResumes is UpdateLog that also records how many times the run has resumed.
-func UpdateLogAndResumes(ctx context.Context, svc *services.Services, demoID, runID, tail string, resumes int) (bool, error) {
-	return updateLog(ctx, svc, demoID, runID, map[string]any{"logTail": tail, "updatedAt": svc.Now(), "resumes": resumes})
+func UpdateLogAndResumes(ctx context.Context, svc *services.Services, t Target, runID, tail string, resumes int) (bool, error) {
+	return updateLog(ctx, svc, t, runID, map[string]any{"logTail": tail, "updatedAt": svc.Now(), "resumes": resumes})
 }
 
-func updateLog(ctx context.Context, svc *services.Services, demoID, runID string, set map[string]any) (bool, error) {
-	_, err := svc.DB.Update(ctx, key(demoID), "STATE", db.Update{Set: set}, db.Equal("runId", runID))
+func updateLog(ctx context.Context, svc *services.Services, t Target, runID string, set map[string]any) (bool, error) {
+	_, err := svc.DB.Update(ctx, t.pk(), t.sk(), db.Update{Set: set}, db.Equal("runId", runID))
 	return applied(err)
 }
 
@@ -392,7 +565,7 @@ type Outcome struct {
 }
 
 // Finish ends a run with a status. False means this run is no longer the current one.
-func Finish(ctx context.Context, svc *services.Services, demoID, runID, status string, outcome Outcome) (bool, error) {
+func Finish(ctx context.Context, svc *services.Services, t Target, runID, status string, outcome Outcome) (bool, error) {
 	set := map[string]any{"status": status, "url": outcome.URL, "error": outcome.Error, "updatedAt": svc.Now()}
 	if outcome.Tail != nil {
 		set["logTail"] = *outcome.Tail
@@ -400,13 +573,13 @@ func Finish(ctx context.Context, svc *services.Services, demoID, runID, status s
 	if r := outcome.Restore; r != nil {
 		set["ref"], set["version"], set["path"], set["needsConfluent"] = r.Ref, r.Version, r.Path, r.NeedsConfluent
 	}
-	_, err := svc.DB.Update(ctx, key(demoID), "STATE", db.Update{Set: set}, db.Equal("runId", runID))
+	_, err := svc.DB.Update(ctx, t.pk(), t.sk(), db.Update{Set: set}, db.Equal("runId", runID))
 	return applied(err)
 }
 
-// FinishGone ends a teardown that succeeded: the demo is no longer deployed.
-func FinishGone(ctx context.Context, svc *services.Services, demoID, runID string) (bool, error) {
-	return applied(svc.DB.Delete(ctx, key(demoID), "STATE", db.Equal("runId", runID)))
+// FinishGone ends a teardown that succeeded: the instance is no longer deployed.
+func FinishGone(ctx context.Context, svc *services.Services, t Target, runID string) (bool, error) {
+	return applied(svc.DB.Delete(ctx, t.pk(), t.sk(), db.Equal("runId", runID)))
 }
 
 func applied(err error) (bool, error) {
@@ -416,16 +589,17 @@ func applied(err error) (bool, error) {
 	return err == nil, err
 }
 
-// StatesFor is the public state of each of these demos that is deployed, by demo id.
-func StatesFor(ctx context.Context, svc *services.Services, demoIDs []string) (map[string]*Public, error) {
-	out := map[string]*Public{}
+// InstancesFor is the public state of each instance of each of these demos, by demo id, oldest
+// first. A demo with nothing deployed has no entry.
+func InstancesFor(ctx context.Context, svc *services.Services, demoIDs []string) (map[string][]*Public, error) {
+	out := map[string][]*Public{}
 	for _, id := range demoIDs {
-		state, err := GetRaw(ctx, svc, id)
+		list, err := Instances(ctx, svc, id)
 		if err != nil {
 			return nil, err
 		}
-		if state != nil {
-			out[id] = state.Public()
+		for i := range list {
+			out[id] = append(out[id], list[i].Public())
 		}
 	}
 	return out, nil

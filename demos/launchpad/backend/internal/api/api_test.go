@@ -399,11 +399,11 @@ func TestAnUpdateIsOfferedForANewCommitAndAppliedOnRequest(t *testing.T) {
 	if r := a.call("POST", "/demos/plain/launch", nil, token); r.Status != 200 {
 		t.Fatalf("launch answered %d", r.Status)
 	}
-	run, err := runs.GetRaw(ctx, a.Services, "plain")
+	run, err := runs.GetRaw(ctx, a.Services, runs.DefaultOf("plain"))
 	if err != nil || run == nil {
 		t.Fatalf("%v, %v", run, err)
 	}
-	if ok, err := runs.Finish(ctx, a.Services, "plain", run.RunID, runs.Running, runs.Outcome{URL: "http://x"}); !ok || err != nil {
+	if ok, err := runs.Finish(ctx, a.Services, runs.DefaultOf("plain"), run.RunID, runs.Running, runs.Outcome{URL: "http://x"}); !ok || err != nil {
 		t.Fatalf("%v, %v", ok, err)
 	}
 	stateOf := func(r reply) map[string]any {

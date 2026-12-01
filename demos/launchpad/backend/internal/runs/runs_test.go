@@ -51,7 +51,7 @@ func wantAPIError(t *testing.T, err error, status int, code string) {
 
 func raw(t *testing.T, env *testenv.Env, demo string) *runs.State {
 	t.Helper()
-	state, err := runs.GetRaw(ctx, env.Services, demo)
+	state, err := runs.GetRaw(ctx, env.Services, runs.DefaultOf(demo))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,11 +60,11 @@ func raw(t *testing.T, env *testenv.Env, demo string) *runs.State {
 
 func launched(t *testing.T, env *testenv.Env, demo, email string) string {
 	t.Helper()
-	if _, err := runs.RequestLaunch(ctx, env.Services, demo, email); err != nil {
+	if _, err := runs.RequestLaunch(ctx, env.Services, runs.DefaultOf(demo), email); err != nil {
 		t.Fatal(err)
 	}
 	run := raw(t, env, demo).RunID
-	if ok, err := runs.Finish(ctx, env.Services, demo, run, runs.Running, runs.Outcome{URL: "http://x"}); !ok || err != nil {
+	if ok, err := runs.Finish(ctx, env.Services, runs.DefaultOf(demo), run, runs.Running, runs.Outcome{URL: "http://x"}); !ok || err != nil {
 		t.Fatalf("finish: %v, %v", ok, err)
 	}
 	return run
@@ -73,7 +73,7 @@ func launched(t *testing.T, env *testenv.Env, demo, email string) string {
 func TestLaunchRecordsStateAndStartsTheRunner(t *testing.T) {
 	env := fixture(t)
 	withCreds(t, env, ann.Email)
-	out, err := runs.RequestLaunch(ctx, env.Services, "pims", ann.Email)
+	out, err := runs.RequestLaunch(ctx, env.Services, runs.DefaultOf("pims"), ann.Email)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,28 +92,28 @@ func TestLaunchRecordsStateAndStartsTheRunner(t *testing.T) {
 
 func TestLaunchNeedsCredentialsOnlyWhenTheDemoDoes(t *testing.T) {
 	env := fixture(t)
-	_, err := runs.RequestLaunch(ctx, env.Services, "pims", ann.Email)
+	_, err := runs.RequestLaunch(ctx, env.Services, runs.DefaultOf("pims"), ann.Email)
 	wantAPIError(t, err, 409, "credentials_required")
 	if len(env.Lambda.Calls()) != 0 {
 		t.Fatal("the runner was started")
 	}
-	if out, err := runs.RequestLaunch(ctx, env.Services, "plain", ann.Email); err != nil || out.Status != "launching" {
+	if out, err := runs.RequestLaunch(ctx, env.Services, runs.DefaultOf("plain"), ann.Email); err != nil || out.Status != "launching" {
 		t.Fatalf("%+v, %v", out, err)
 	}
 }
 
 func TestUnknownAndInvalidDemos(t *testing.T) {
 	env := fixture(t)
-	_, err := runs.RequestLaunch(ctx, env.Services, "nope", ann.Email)
+	_, err := runs.RequestLaunch(ctx, env.Services, runs.DefaultOf("nope"), ann.Email)
 	wantAPIError(t, err, 404, "")
-	_, err = runs.RequestLaunch(ctx, env.Services, "bad", ann.Email)
+	_, err = runs.RequestLaunch(ctx, env.Services, runs.DefaultOf("bad"), ann.Email)
 	wantAPIError(t, err, 409, "invalid_demo")
 }
 
 func TestASecondLaunchIsRefusedWhileRunning(t *testing.T) {
 	env := fixture(t)
-	_, _ = runs.RequestLaunch(ctx, env.Services, "plain", ann.Email)
-	_, err := runs.RequestLaunch(ctx, env.Services, "plain", bob.Email)
+	_, _ = runs.RequestLaunch(ctx, env.Services, runs.DefaultOf("plain"), ann.Email)
+	_, err := runs.RequestLaunch(ctx, env.Services, runs.DefaultOf("plain"), bob.Email)
 	wantAPIError(t, err, 409, "not_launchable")
 	if n := len(env.Lambda.Calls()); n != 1 {
 		t.Fatalf("%d invocations, want 1", n)
@@ -122,15 +122,15 @@ func TestASecondLaunchIsRefusedWhileRunning(t *testing.T) {
 
 func TestAFailedLaunchCanBeRetried(t *testing.T) {
 	env := fixture(t)
-	_, _ = runs.RequestLaunch(ctx, env.Services, "plain", ann.Email)
+	_, _ = runs.RequestLaunch(ctx, env.Services, runs.DefaultOf("plain"), ann.Email)
 	run := raw(t, env, "plain").RunID
-	if ok, _ := runs.Finish(ctx, env.Services, "plain", run, runs.LaunchFailed, runs.Outcome{Error: "boom"}); !ok {
+	if ok, _ := runs.Finish(ctx, env.Services, runs.DefaultOf("plain"), run, runs.LaunchFailed, runs.Outcome{Error: "boom"}); !ok {
 		t.Fatal("finish did not apply")
 	}
 	if got := raw(t, env, "plain").Public().Error; got != "boom" {
 		t.Fatalf("error %q", got)
 	}
-	if _, err := runs.RequestLaunch(ctx, env.Services, "plain", bob.Email); err != nil {
+	if _, err := runs.RequestLaunch(ctx, env.Services, runs.DefaultOf("plain"), bob.Email); err != nil {
 		t.Fatal(err)
 	}
 	if got := raw(t, env, "plain").LaunchedBy; got != bob.Email {
@@ -141,7 +141,7 @@ func TestAFailedLaunchCanBeRetried(t *testing.T) {
 func TestARunnerThatCannotStartLeavesAFailedLaunch(t *testing.T) {
 	env := fixture(t)
 	env.Lambda.Err = errors.New("no")
-	_, err := runs.RequestLaunch(ctx, env.Services, "plain", ann.Email)
+	_, err := runs.RequestLaunch(ctx, env.Services, runs.DefaultOf("plain"), ann.Email)
 	wantAPIError(t, err, 502, "runner_unavailable")
 	if got := raw(t, env, "plain").Status; got != runs.LaunchFailed {
 		t.Fatalf("status %q", got)
@@ -151,9 +151,9 @@ func TestARunnerThatCannotStartLeavesAFailedLaunch(t *testing.T) {
 func TestTeardownByTheLauncherAndByAnAdminButNotByOthers(t *testing.T) {
 	env := fixture(t)
 	launched(t, env, "plain", ann.Email)
-	_, err := runs.RequestTeardown(ctx, env.Services, "plain", bob)
+	_, err := runs.RequestTeardown(ctx, env.Services, runs.DefaultOf("plain"), bob)
 	wantAPIError(t, err, 403, "")
-	out, err := runs.RequestTeardown(ctx, env.Services, "plain", boss)
+	out, err := runs.RequestTeardown(ctx, env.Services, runs.DefaultOf("plain"), boss)
 	if err != nil || out.Status != "tearing_down" {
 		t.Fatalf("%+v, %v", out, err)
 	}
@@ -165,10 +165,10 @@ func TestTeardownByTheLauncherAndByAnAdminButNotByOthers(t *testing.T) {
 
 func TestTeardownConditions(t *testing.T) {
 	env := fixture(t)
-	_, err := runs.RequestTeardown(ctx, env.Services, "plain", ann)
+	_, err := runs.RequestTeardown(ctx, env.Services, runs.DefaultOf("plain"), ann)
 	wantAPIError(t, err, 404, "")
-	_, _ = runs.RequestLaunch(ctx, env.Services, "plain", ann.Email) // still launching
-	_, err = runs.RequestTeardown(ctx, env.Services, "plain", ann)
+	_, _ = runs.RequestLaunch(ctx, env.Services, runs.DefaultOf("plain"), ann.Email) // still launching
+	_, err = runs.RequestTeardown(ctx, env.Services, runs.DefaultOf("plain"), ann)
 	wantAPIError(t, err, 409, "not_tearable")
 }
 
@@ -176,19 +176,19 @@ func TestTeardownUsesTheLaunchersCredentialsOrFallsBackToTheRequester(t *testing
 	env := fixture(t)
 	withCreds(t, env, ann.Email)
 	launched(t, env, "pims", ann.Email)
-	if _, err := runs.RequestTeardown(ctx, env.Services, "pims", boss); err != nil { // boss has none, ann still does
+	if _, err := runs.RequestTeardown(ctx, env.Services, runs.DefaultOf("pims"), boss); err != nil { // boss has none, ann still does
 		t.Fatal(err)
 	}
 	if got := raw(t, env, "pims").CredsOwner; got != ann.Email {
 		t.Fatalf("credentials of %q", got)
 	}
 	run := raw(t, env, "pims").RunID
-	_, _ = runs.Finish(ctx, env.Services, "pims", run, runs.TeardownFailed, runs.Outcome{Error: "x"})
+	_, _ = runs.Finish(ctx, env.Services, runs.DefaultOf("pims"), run, runs.TeardownFailed, runs.Outcome{Error: "x"})
 	_ = credentials.Delete(ctx, env.Services, ann.Email)
-	_, err := runs.RequestTeardown(ctx, env.Services, "pims", boss)
+	_, err := runs.RequestTeardown(ctx, env.Services, runs.DefaultOf("pims"), boss)
 	wantAPIError(t, err, 409, "credentials_required")
 	withCreds(t, env, boss.Email)
-	if _, err := runs.RequestTeardown(ctx, env.Services, "pims", boss); err != nil {
+	if _, err := runs.RequestTeardown(ctx, env.Services, runs.DefaultOf("pims"), boss); err != nil {
 		t.Fatal(err)
 	}
 	if got := raw(t, env, "pims").CredsOwner; got != boss.Email {
@@ -198,17 +198,17 @@ func TestTeardownUsesTheLaunchersCredentialsOrFallsBackToTheRequester(t *testing
 
 func TestAStaleRunnerCannotChangeANewerRun(t *testing.T) {
 	env := fixture(t)
-	_, _ = runs.RequestLaunch(ctx, env.Services, "plain", ann.Email)
+	_, _ = runs.RequestLaunch(ctx, env.Services, runs.DefaultOf("plain"), ann.Email)
 	old := raw(t, env, "plain").RunID
-	_, _ = runs.Finish(ctx, env.Services, "plain", old, runs.LaunchFailed, runs.Outcome{Error: "x"})
-	_, _ = runs.RequestLaunch(ctx, env.Services, "plain", ann.Email)
-	if ok, err := runs.Finish(ctx, env.Services, "plain", old, runs.Running, runs.Outcome{URL: "http://stale"}); ok || err != nil {
+	_, _ = runs.Finish(ctx, env.Services, runs.DefaultOf("plain"), old, runs.LaunchFailed, runs.Outcome{Error: "x"})
+	_, _ = runs.RequestLaunch(ctx, env.Services, runs.DefaultOf("plain"), ann.Email)
+	if ok, err := runs.Finish(ctx, env.Services, runs.DefaultOf("plain"), old, runs.Running, runs.Outcome{URL: "http://stale"}); ok || err != nil {
 		t.Fatalf("a stale finish applied: %v, %v", ok, err)
 	}
-	if ok, err := runs.UpdateLog(ctx, env.Services, "plain", old, "stale log"); ok || err != nil {
+	if ok, err := runs.UpdateLog(ctx, env.Services, runs.DefaultOf("plain"), old, "stale log"); ok || err != nil {
 		t.Fatalf("a stale log applied: %v, %v", ok, err)
 	}
-	if ok, err := runs.FinishGone(ctx, env.Services, "plain", old); ok || err != nil {
+	if ok, err := runs.FinishGone(ctx, env.Services, runs.DefaultOf("plain"), old); ok || err != nil {
 		t.Fatalf("a stale delete applied: %v, %v", ok, err)
 	}
 	if got := raw(t, env, "plain"); got.Status != runs.Launching || got.LogTail != "" {
@@ -219,15 +219,15 @@ func TestAStaleRunnerCannotChangeANewerRun(t *testing.T) {
 func TestFinishingATeardownRemovesTheState(t *testing.T) {
 	env := fixture(t)
 	launched(t, env, "plain", ann.Email)
-	_, _ = runs.RequestTeardown(ctx, env.Services, "plain", ann)
+	_, _ = runs.RequestTeardown(ctx, env.Services, runs.DefaultOf("plain"), ann)
 	run := raw(t, env, "plain").RunID
-	if ok, err := runs.FinishGone(ctx, env.Services, "plain", run); !ok || err != nil {
+	if ok, err := runs.FinishGone(ctx, env.Services, runs.DefaultOf("plain"), run); !ok || err != nil {
 		t.Fatalf("%v, %v", ok, err)
 	}
 	if raw(t, env, "plain") != nil {
 		t.Fatal("the state is still there")
 	}
-	states, err := runs.StatesFor(ctx, env.Services, []string{"plain", "pims"})
+	states, err := runs.InstancesFor(ctx, env.Services, []string{"plain", "pims"})
 	if err != nil || len(states) != 0 {
 		t.Fatalf("%v, %v", states, err)
 	}
@@ -235,9 +235,9 @@ func TestFinishingATeardownRemovesTheState(t *testing.T) {
 
 func TestResumesAndLogAreRecorded(t *testing.T) {
 	env := fixture(t)
-	_, _ = runs.RequestLaunch(ctx, env.Services, "plain", ann.Email)
+	_, _ = runs.RequestLaunch(ctx, env.Services, runs.DefaultOf("plain"), ann.Email)
 	run := raw(t, env, "plain").RunID
-	if ok, err := runs.UpdateLogAndResumes(ctx, env.Services, "plain", run, "tail", 3); !ok || err != nil {
+	if ok, err := runs.UpdateLogAndResumes(ctx, env.Services, runs.DefaultOf("plain"), run, "tail", 3); !ok || err != nil {
 		t.Fatalf("%v, %v", ok, err)
 	}
 	if got := raw(t, env, "plain"); got.LogTail != "tail" || got.Resumes != 3 || got.Status != runs.Launching {
@@ -248,8 +248,8 @@ func TestResumesAndLogAreRecorded(t *testing.T) {
 func TestTheTeardownClearsTheLastError(t *testing.T) {
 	env := fixture(t)
 	run := launched(t, env, "plain", ann.Email)
-	_, _ = runs.Finish(ctx, env.Services, "plain", run, runs.Running, runs.Outcome{Error: "old trouble"})
-	if _, err := runs.RequestTeardown(ctx, env.Services, "plain", ann); err != nil {
+	_, _ = runs.Finish(ctx, env.Services, runs.DefaultOf("plain"), run, runs.Running, runs.Outcome{Error: "old trouble"})
+	if _, err := runs.RequestTeardown(ctx, env.Services, runs.DefaultOf("plain"), ann); err != nil {
 		t.Fatal(err)
 	}
 	if got := raw(t, env, "plain"); got.Error != "" || got.Action != runs.Destroy || got.Resumes != 0 {
@@ -259,7 +259,7 @@ func TestTheTeardownClearsTheLastError(t *testing.T) {
 
 func TestThePublicViewHidesInternals(t *testing.T) {
 	env := fixture(t)
-	_, _ = runs.RequestLaunch(ctx, env.Services, "plain", ann.Email)
+	_, _ = runs.RequestLaunch(ctx, env.Services, runs.DefaultOf("plain"), ann.Email)
 	pub := raw(t, env, "plain").Public()
 	if pub.Status != "launching" || pub.LaunchedBy != ann.Email || pub.Ref != testenv.SHA {
 		t.Fatalf("%+v", pub)
@@ -288,7 +288,7 @@ func TestUpdateAppliesTheNewCommitToARunningDemo(t *testing.T) {
 	push(env, pushed)
 	env.Lambda.Clear()
 
-	out, err := runs.RequestUpdate(ctx, env.Services, "plain", ann)
+	out, err := runs.RequestUpdate(ctx, env.Services, runs.DefaultOf("plain"), ann)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -313,7 +313,7 @@ func TestUpdateIsRefusedWhenThereIsNothingNew(t *testing.T) {
 	env := fixture(t)
 	launched(t, env, "plain", ann.Email)
 	env.Lambda.Clear()
-	_, err := runs.RequestUpdate(ctx, env.Services, "plain", ann)
+	_, err := runs.RequestUpdate(ctx, env.Services, runs.DefaultOf("plain"), ann)
 	wantAPIError(t, err, 409, "up_to_date")
 	if len(env.Lambda.Calls()) != 0 || raw(t, env, "plain").Status != runs.Running {
 		t.Fatal("something was started")
@@ -322,17 +322,17 @@ func TestUpdateIsRefusedWhenThereIsNothingNew(t *testing.T) {
 
 func TestUpdateConditions(t *testing.T) {
 	env := fixture(t)
-	_, err := runs.RequestUpdate(ctx, env.Services, "plain", ann)
+	_, err := runs.RequestUpdate(ctx, env.Services, runs.DefaultOf("plain"), ann)
 	wantAPIError(t, err, 404, "")
 
-	_, _ = runs.RequestLaunch(ctx, env.Services, "plain", ann.Email) // still launching
+	_, _ = runs.RequestLaunch(ctx, env.Services, runs.DefaultOf("plain"), ann.Email) // still launching
 	push(env, pushed)
-	_, err = runs.RequestUpdate(ctx, env.Services, "plain", ann)
+	_, err = runs.RequestUpdate(ctx, env.Services, runs.DefaultOf("plain"), ann)
 	wantAPIError(t, err, 409, "not_updatable")
 
 	run := raw(t, env, "plain").RunID
-	_, _ = runs.Finish(ctx, env.Services, "plain", run, runs.LaunchFailed, runs.Outcome{Error: "x"})
-	_, err = runs.RequestUpdate(ctx, env.Services, "plain", ann)
+	_, _ = runs.Finish(ctx, env.Services, runs.DefaultOf("plain"), run, runs.LaunchFailed, runs.Outcome{Error: "x"})
+	_, err = runs.RequestUpdate(ctx, env.Services, runs.DefaultOf("plain"), ann)
 	wantAPIError(t, err, 409, "not_updatable")
 }
 
@@ -340,12 +340,12 @@ func TestUpdateByTheLauncherAndByAnAdminButNotByOthers(t *testing.T) {
 	env := fixture(t)
 	launched(t, env, "plain", ann.Email)
 	push(env, pushed)
-	_, err := runs.RequestUpdate(ctx, env.Services, "plain", bob)
+	_, err := runs.RequestUpdate(ctx, env.Services, runs.DefaultOf("plain"), bob)
 	wantAPIError(t, err, 403, "")
 	if got := raw(t, env, "plain").Status; got != runs.Running {
 		t.Fatalf("status %q", got)
 	}
-	if out, err := runs.RequestUpdate(ctx, env.Services, "plain", boss); err != nil || out.Status != "updating" {
+	if out, err := runs.RequestUpdate(ctx, env.Services, runs.DefaultOf("plain"), boss); err != nil || out.Status != "updating" {
 		t.Fatalf("%+v, %v", out, err)
 	}
 	// The demo is still the launcher's.
@@ -358,9 +358,9 @@ func TestASecondUpdateIsRefusedWhileOneRuns(t *testing.T) {
 	env := fixture(t)
 	launched(t, env, "plain", ann.Email)
 	push(env, pushed)
-	_, _ = runs.RequestUpdate(ctx, env.Services, "plain", ann)
+	_, _ = runs.RequestUpdate(ctx, env.Services, runs.DefaultOf("plain"), ann)
 	env.Lambda.Clear()
-	_, err := runs.RequestUpdate(ctx, env.Services, "plain", ann)
+	_, err := runs.RequestUpdate(ctx, env.Services, runs.DefaultOf("plain"), ann)
 	wantAPIError(t, err, 409, "not_updatable")
 	if len(env.Lambda.Calls()) != 0 {
 		t.Fatal("the runner was started again")
@@ -371,16 +371,16 @@ func TestAFailedUpdateKeepsTheAddressAndCanBeRetriedAtTheSameCommit(t *testing.T
 	env := fixture(t)
 	launched(t, env, "plain", ann.Email)
 	push(env, pushed)
-	_, _ = runs.RequestUpdate(ctx, env.Services, "plain", ann)
+	_, _ = runs.RequestUpdate(ctx, env.Services, runs.DefaultOf("plain"), ann)
 	run := raw(t, env, "plain").RunID
-	if ok, _ := runs.Finish(ctx, env.Services, "plain", run, runs.UpdateFailed, runs.Outcome{URL: "http://x", Error: "boom"}); !ok {
+	if ok, _ := runs.Finish(ctx, env.Services, runs.DefaultOf("plain"), run, runs.UpdateFailed, runs.Outcome{URL: "http://x", Error: "boom"}); !ok {
 		t.Fatal("finish did not apply")
 	}
 	if st := raw(t, env, "plain"); st.Status != runs.UpdateFailed || st.URL != "http://x" || st.Error != "boom" {
 		t.Fatalf("state %+v", st)
 	}
 	// Nothing new, but a failed update is retried all the same.
-	out, err := runs.RequestUpdate(ctx, env.Services, "plain", ann)
+	out, err := runs.RequestUpdate(ctx, env.Services, runs.DefaultOf("plain"), ann)
 	if err != nil || out.Status != "updating" {
 		t.Fatalf("%+v, %v", out, err)
 	}
@@ -393,9 +393,9 @@ func TestAFailedUpdateCanBeTornDown(t *testing.T) {
 	env := fixture(t)
 	launched(t, env, "plain", ann.Email)
 	push(env, pushed)
-	_, _ = runs.RequestUpdate(ctx, env.Services, "plain", ann)
-	_, _ = runs.Finish(ctx, env.Services, "plain", raw(t, env, "plain").RunID, runs.UpdateFailed, runs.Outcome{Error: "boom"})
-	out, err := runs.RequestTeardown(ctx, env.Services, "plain", ann)
+	_, _ = runs.RequestUpdate(ctx, env.Services, runs.DefaultOf("plain"), ann)
+	_, _ = runs.Finish(ctx, env.Services, runs.DefaultOf("plain"), raw(t, env, "plain").RunID, runs.UpdateFailed, runs.Outcome{Error: "boom"})
+	out, err := runs.RequestTeardown(ctx, env.Services, runs.DefaultOf("plain"), ann)
 	if err != nil || out.Status != "tearing_down" {
 		t.Fatalf("%+v, %v", out, err)
 	}
@@ -411,7 +411,7 @@ func TestUpdateLeavesTheDemoAloneWhenTheRepositoryCannotBeRead(t *testing.T) {
 	before := raw(t, env, "plain")
 	env.GitHub.Clear()
 	env.Lambda.Clear()
-	_, err := runs.RequestUpdate(ctx, env.Services, "plain", ann)
+	_, err := runs.RequestUpdate(ctx, env.Services, runs.DefaultOf("plain"), ann)
 	wantAPIError(t, err, 502, "github_not_found") // what GitHub said, not a vaguer word of ours
 	if after := raw(t, env, "plain"); *after != *before || len(env.Lambda.Calls()) != 0 {
 		t.Fatalf("state %+v", after)
@@ -422,7 +422,7 @@ func TestUpdateIsRefusedForADemoThatNoLongerFollowsTheInterface(t *testing.T) {
 	env := fixture(t)
 	launched(t, env, "plain", ann.Email)
 	push(env, map[string]string{"demos/pims/tf/main.tf": testenv.CloudTF, "demos/plain/tf/main.tf": ""})
-	_, err := runs.RequestUpdate(ctx, env.Services, "plain", ann)
+	_, err := runs.RequestUpdate(ctx, env.Services, runs.DefaultOf("plain"), ann)
 	wantAPIError(t, err, 409, "invalid_demo")
 	if got := raw(t, env, "plain"); got.Status != runs.Running || got.Ref != testenv.SHA {
 		t.Fatalf("state %+v", got)
@@ -433,7 +433,7 @@ func TestUpdateIsRefusedForADemoThatLeftTheRepository(t *testing.T) {
 	env := fixture(t)
 	launched(t, env, "plain", ann.Email)
 	push(env, map[string]string{"demos/pims/tf/main.tf": testenv.CloudTF})
-	_, err := runs.RequestUpdate(ctx, env.Services, "plain", ann)
+	_, err := runs.RequestUpdate(ctx, env.Services, runs.DefaultOf("plain"), ann)
 	wantAPIError(t, err, 409, "demo_removed")
 }
 
@@ -443,7 +443,7 @@ func TestARunnerThatCannotStartLeavesAFailedUpdateAtTheOldCode(t *testing.T) {
 	before := raw(t, env, "plain")
 	push(env, pushed)
 	env.Lambda.Err = errors.New("no")
-	_, err := runs.RequestUpdate(ctx, env.Services, "plain", ann)
+	_, err := runs.RequestUpdate(ctx, env.Services, runs.DefaultOf("plain"), ann)
 	wantAPIError(t, err, 502, "runner_unavailable")
 	// Nothing was applied, so the demo, and a teardown of it, are still at the code that was.
 	st := raw(t, env, "plain")
@@ -457,7 +457,7 @@ func TestAnUpdateRecordsWhatWasAppliedBefore(t *testing.T) {
 	launched(t, env, "plain", ann.Email)
 	before := raw(t, env, "plain")
 	push(env, pushed)
-	if _, err := runs.RequestUpdate(ctx, env.Services, "plain", ann); err != nil {
+	if _, err := runs.RequestUpdate(ctx, env.Services, runs.DefaultOf("plain"), ann); err != nil {
 		t.Fatal(err)
 	}
 	st := raw(t, env, "plain")
@@ -496,12 +496,12 @@ func TestAnUpdateCannotOverwriteARequestThatWonTheRace(t *testing.T) {
 	inner := env.Services.DB
 	env.Services.DB = &racing{DB: inner, before: func() {
 		// The teardown is requested after the update read the state, and its write goes first.
-		if _, err := runs.RequestTeardown(ctx, env.Services, "plain", ann); err != nil {
+		if _, err := runs.RequestTeardown(ctx, env.Services, runs.DefaultOf("plain"), ann); err != nil {
 			t.Error(err)
 		}
 	}}
 	env.Lambda.Clear()
-	_, err := runs.RequestUpdate(ctx, env.Services, "plain", ann)
+	_, err := runs.RequestUpdate(ctx, env.Services, runs.DefaultOf("plain"), ann)
 	wantAPIError(t, err, 409, "not_updatable")
 	if st := raw(t, env, "plain"); st.Status != runs.TearingDown || st.Ref != testenv.SHA {
 		t.Fatalf("state %+v", st)
@@ -518,23 +518,23 @@ func TestUpdateUsesTheLaunchersCredentialsAndNoOnesElse(t *testing.T) {
 	launched(t, env, "pims", ann.Email)
 	push(env, pushed)
 	// Both have a key, and the admin asks: the key is still the launcher's.
-	if _, err := runs.RequestUpdate(ctx, env.Services, "pims", boss); err != nil {
+	if _, err := runs.RequestUpdate(ctx, env.Services, runs.DefaultOf("pims"), boss); err != nil {
 		t.Fatal(err)
 	}
 	if got := raw(t, env, "pims").CredsOwner; got != ann.Email {
 		t.Fatalf("credentials of %q", got)
 	}
-	_, _ = runs.Finish(ctx, env.Services, "pims", raw(t, env, "pims").RunID, runs.UpdateFailed, runs.Outcome{Error: "x"})
+	_, _ = runs.Finish(ctx, env.Services, runs.DefaultOf("pims"), raw(t, env, "pims").RunID, runs.UpdateFailed, runs.Outcome{Error: "x"})
 
 	// The launcher's key is gone. The admin's would run against resources in the launcher's account.
 	_ = credentials.Delete(ctx, env.Services, ann.Email)
-	_, err := runs.RequestUpdate(ctx, env.Services, "pims", boss)
+	_, err := runs.RequestUpdate(ctx, env.Services, runs.DefaultOf("pims"), boss)
 	wantAPIError(t, err, 409, "credentials_required")
 	if got := raw(t, env, "pims"); got.Status != runs.UpdateFailed || got.CredsOwner != ann.Email {
 		t.Fatalf("state %+v", got)
 	}
 	withCreds(t, env, ann.Email)
-	if _, err := runs.RequestUpdate(ctx, env.Services, "pims", boss); err != nil {
+	if _, err := runs.RequestUpdate(ctx, env.Services, runs.DefaultOf("pims"), boss); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -543,10 +543,10 @@ func TestAnUpdateThatNeedsConfluentCloudNeedsAKeyEvenIfTheLaunchDidNot(t *testin
 	env := fixture(t)
 	launched(t, env, "plain", ann.Email) // needs no key
 	push(env, map[string]string{"demos/pims/tf/main.tf": testenv.CloudTF, "demos/plain/tf/main.tf": testenv.CloudTF})
-	_, err := runs.RequestUpdate(ctx, env.Services, "plain", ann)
+	_, err := runs.RequestUpdate(ctx, env.Services, runs.DefaultOf("plain"), ann)
 	wantAPIError(t, err, 409, "credentials_required")
 	withCreds(t, env, ann.Email)
-	if _, err := runs.RequestUpdate(ctx, env.Services, "plain", ann); err != nil {
+	if _, err := runs.RequestUpdate(ctx, env.Services, runs.DefaultOf("plain"), ann); err != nil {
 		t.Fatal(err)
 	}
 	if st := raw(t, env, "plain"); !st.NeedsConfluent || st.CredsOwner != ann.Email {
@@ -559,7 +559,7 @@ func TestAnUpdateThatNoLongerNeedsConfluentCloudStillUsesTheKeyOfTheOldVersion(t
 	withCreds(t, env, ann.Email)
 	launched(t, env, "pims", ann.Email)
 	push(env, map[string]string{"demos/pims/tf/main.tf": testenv.GoodTF + "# no key now\n", "demos/plain/tf/main.tf": testenv.GoodTF})
-	if _, err := runs.RequestUpdate(ctx, env.Services, "pims", ann); err != nil {
+	if _, err := runs.RequestUpdate(ctx, env.Services, runs.DefaultOf("pims"), ann); err != nil {
 		t.Fatal(err)
 	}
 	// The resources the old version made may have to be destroyed by this apply.
@@ -574,7 +574,7 @@ func TestACommitThatChangesOnlyOtherDemosIsNotAnUpdate(t *testing.T) {
 	// A new commit, in which only pims changed.
 	push(env, map[string]string{"demos/pims/tf/main.tf": testenv.CloudTF + "# changed\n", "demos/plain/tf/main.tf": testenv.GoodTF})
 	env.Lambda.Clear()
-	_, err := runs.RequestUpdate(ctx, env.Services, "plain", ann)
+	_, err := runs.RequestUpdate(ctx, env.Services, runs.DefaultOf("plain"), ann)
 	wantAPIError(t, err, 409, "up_to_date")
 	if len(env.Lambda.Calls()) != 0 {
 		t.Fatal("the runner was started")
@@ -595,7 +595,7 @@ func TestADemoLaunchedBeforeVersionsWereKeptIsComparedByCommit(t *testing.T) {
 	if err := db.PutAs(ctx, env.Services.DB, *state, nil); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := runs.RequestUpdate(ctx, env.Services, "plain", ann); err != nil || out.Status != "updating" {
+	if out, err := runs.RequestUpdate(ctx, env.Services, runs.DefaultOf("plain"), ann); err != nil || out.Status != "updating" {
 		t.Fatalf("%+v, %v", out, err)
 	}
 	if got := raw(t, env, "plain").Version; got == "" {

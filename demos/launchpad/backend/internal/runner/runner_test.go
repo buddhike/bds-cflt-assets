@@ -99,7 +99,7 @@ func (f *fixture) called(prefix string) int {
 }
 
 func (f *fixture) state(demo string) *runs.State {
-	state, err := runs.GetRaw(ctx, f.Services, demo)
+	state, err := runs.GetRaw(ctx, f.Services, runs.DefaultOf(demo))
 	if err != nil {
 		panic(err)
 	}
@@ -114,7 +114,7 @@ func (f *fixture) launch(t *testing.T, demo string) runner.Event {
 			t.Fatal(err)
 		}
 	}
-	if _, err := runs.RequestLaunch(ctx, f.Services, demo, email); err != nil {
+	if _, err := runs.RequestLaunch(ctx, f.Services, runs.DefaultOf(demo), email); err != nil {
 		t.Fatal(err)
 	}
 	f.Lambda.Clear()
@@ -234,7 +234,7 @@ func TestAFailedApplyRecordsTheError(t *testing.T) {
 func TestTeardownRemovesTheState(t *testing.T) {
 	f := newFixture(t)
 	f.run(t, f.launch(t, "plain"), 900*time.Second)
-	if _, err := runs.RequestTeardown(ctx, f.Services, "plain", ann); err != nil {
+	if _, err := runs.RequestTeardown(ctx, f.Services, runs.DefaultOf("plain"), ann); err != nil {
 		t.Fatal(err)
 	}
 	ev := runner.Event{DemoID: "plain", RunID: f.state("plain").RunID}
@@ -253,7 +253,7 @@ func TestAFailedTeardownIsRecorded(t *testing.T) {
 	f := newFixture(t)
 	f.run(t, f.launch(t, "plain"), 900*time.Second)
 	f.install("fail", "")
-	_, _ = runs.RequestTeardown(ctx, f.Services, "plain", ann)
+	_, _ = runs.RequestTeardown(ctx, f.Services, runs.DefaultOf("plain"), ann)
 	ev := runner.Event{DemoID: "plain", RunID: f.state("plain").RunID}
 	if got := f.run(t, ev, 900*time.Second); got != "failed" {
 		t.Fatalf("result %q", got)
@@ -402,7 +402,7 @@ func (f *fixture) update(t *testing.T, demo string) runner.Event {
 		{Name: top + "demos/pims/tf/main.tf", Data: changed["demos/pims/tf/main.tf"]},
 		{Name: top + "demos/plain/tf/main.tf", Data: changed["demos/plain/tf/main.tf"]},
 	})
-	if _, err := runs.RequestUpdate(ctx, f.Services, demo, ann); err != nil {
+	if _, err := runs.RequestUpdate(ctx, f.Services, runs.DefaultOf(demo), ann); err != nil {
 		t.Fatal(err)
 	}
 	f.Lambda.Clear()
@@ -500,7 +500,7 @@ func TestAnUpdateThatFailsBeforeItAppliesAnythingPutsTheDemoBackAtItsOldCode(t *
 
 	// A teardown now destroys with the code that made the demo, not with the broken commit.
 	f.install("ok", "")
-	if _, err := runs.RequestTeardown(ctx, f.Services, "plain", ann); err != nil {
+	if _, err := runs.RequestTeardown(ctx, f.Services, runs.DefaultOf("plain"), ann); err != nil {
 		t.Fatal(err)
 	}
 	if got := f.state("plain").Ref; got != before.Ref {
@@ -554,7 +554,7 @@ func TestAnInvocationForARunThatIsAlreadyOverDoesNothing(t *testing.T) {
 	applies := f.called("terraform apply")
 	// A late delivery of the same run, as after a failed start that was also delivered.
 	for _, status := range []string{runs.Running, runs.LaunchFailed, runs.UpdateFailed, runs.TeardownFailed} {
-		if _, err := runs.Finish(ctx, f.Services, "plain", ev.RunID, status, runs.Outcome{}); err != nil {
+		if _, err := runs.Finish(ctx, f.Services, runs.DefaultOf("plain"), ev.RunID, status, runs.Outcome{}); err != nil {
 			t.Fatal(err)
 		}
 		if got := f.run(t, ev, 900*time.Second); got != "stale" {

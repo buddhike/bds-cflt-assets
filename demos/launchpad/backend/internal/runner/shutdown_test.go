@@ -57,7 +57,7 @@ func (f *fixture) tearDown(t *testing.T, hookURL string) string {
 	out, _ := json.Marshal(map[string]string{"url": hookURL, "token": hookToken})
 	f.hook = string(out)
 	f.install("ok", "http://demo.example")
-	if _, err := runs.RequestTeardown(ctx, f.Services, "plain", ann); err != nil {
+	if _, err := runs.RequestTeardown(ctx, f.Services, runs.DefaultOf("plain"), ann); err != nil {
 		t.Fatal(err)
 	}
 	return f.run(t, runner.Event{DemoID: "plain", RunID: f.state("plain").RunID}, 900*time.Second)
@@ -156,7 +156,7 @@ func TestADemoWithoutAShutdownOutputIsNotAsked(t *testing.T) {
 	f := newFixture(t)
 	d := f.demoServer(t, "", 200)
 	f.run(t, f.launch(t, "plain"), 900*time.Second)
-	_, _ = runs.RequestTeardown(ctx, f.Services, "plain", ann)
+	_, _ = runs.RequestTeardown(ctx, f.Services, runs.DefaultOf("plain"), ann)
 	if got := f.run(t, runner.Event{DemoID: "plain", RunID: f.state("plain").RunID}, 900*time.Second); got != "destroyed" || d.count() != 0 {
 		t.Fatalf("result %q, %d requests", got, d.count())
 	}
@@ -169,7 +169,7 @@ func TestAResumedTeardownDoesNotAskAgain(t *testing.T) {
 	out, _ := json.Marshal(map[string]string{"url": d.URL + "/shutdown", "token": hookToken})
 	f.hook = string(out)
 	f.install("ok", "http://demo.example")
-	_, _ = runs.RequestTeardown(ctx, f.Services, "plain", ann)
+	_, _ = runs.RequestTeardown(ctx, f.Services, runs.DefaultOf("plain"), ann)
 	ev := runner.Event{DemoID: "plain", RunID: f.state("plain").RunID, Resumes: 1}
 	if got := f.run(t, ev, 900*time.Second); got != "destroyed" || d.count() != 0 {
 		t.Fatalf("result %q, %d requests", got, d.count())

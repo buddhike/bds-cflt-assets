@@ -154,7 +154,7 @@ func environ(env map[string]string) []string {
 // it was.
 func (r *Runner) Run(ctx context.Context, ev Event, remaining func() time.Duration) (string, error) {
 	svc := r.Svc
-	state, err := runs.GetRaw(ctx, svc, ev.DemoID)
+	state, err := runs.GetRaw(ctx, svc, runs.DefaultOf(ev.DemoID))
 	if err != nil {
 		return "", err
 	}
@@ -196,7 +196,7 @@ func (r *Runner) Run(ctx context.Context, ev Event, remaining func() time.Durati
 			outcome.Restore = state.Previous()
 		}
 	}
-	if _, ferr := runs.Finish(ctx, svc, ev.DemoID, ev.RunID, a.failedStatus, outcome); ferr != nil {
+	if _, ferr := runs.Finish(ctx, svc, runs.DefaultOf(ev.DemoID), ev.RunID, a.failedStatus, outcome); ferr != nil {
 		return "", ferr
 	}
 	svc.Metrics.Count(a.failedMetric, "demo", ev.DemoID)
@@ -282,7 +282,7 @@ func (a *slice) do(ctx context.Context) (string, error) {
 		return "", err
 	}
 	onTick := func() {
-		if _, err := runs.UpdateLog(ctx, svc, ev.DemoID, ev.RunID, log.Text()); err != nil {
+		if _, err := runs.UpdateLog(ctx, svc, runs.DefaultOf(ev.DemoID), ev.RunID, log.Text()); err != nil {
 			svc.Log.Warn("Could not record progress", "demo", ev.DemoID, "error", err)
 		}
 	}
@@ -354,13 +354,13 @@ func (a *slice) do(ctx context.Context) (string, error) {
 	}
 	svc.Metrics.Emit("TerraformSeconds", time.Since(a.started).Seconds(), "Seconds", "action", a.verb)
 	if a.destroy {
-		if _, err := runs.FinishGone(ctx, svc, ev.DemoID, ev.RunID); err != nil {
+		if _, err := runs.FinishGone(ctx, svc, runs.DefaultOf(ev.DemoID), ev.RunID); err != nil {
 			return "", err
 		}
 		return Destroyed, nil
 	}
 	text := log.Text()
-	if _, err := runs.Finish(ctx, svc, ev.DemoID, ev.RunID, runs.Running, runs.Outcome{URL: url, Tail: &text}); err != nil {
+	if _, err := runs.Finish(ctx, svc, runs.DefaultOf(ev.DemoID), ev.RunID, runs.Running, runs.Outcome{URL: url, Tail: &text}); err != nil {
 		return "", err
 	}
 	svc.Metrics.Count(a.doneMetric, "demo", ev.DemoID)
@@ -405,14 +405,14 @@ func (a *slice) resume(ctx context.Context, why string) (string, error) {
 		return "", failure(fmt.Sprintf("Not finished after %d attempts", a.MaxResumes+1))
 	}
 	a.tail.Add(fmt.Sprintf("Launchpad: %s, continuing in a new invocation", why))
-	current, err := runs.UpdateLogAndResumes(ctx, svc, ev.DemoID, ev.RunID, a.tail.Text(), ev.Resumes+1)
+	current, err := runs.UpdateLogAndResumes(ctx, svc, runs.DefaultOf(ev.DemoID), ev.RunID, a.tail.Text(), ev.Resumes+1)
 	if err != nil {
 		return "", err
 	}
 	if !current {
 		return Stale, nil
 	}
-	if err := runs.InvokeResume(ctx, svc, ev.DemoID, ev.RunID, ev.Resumes+1); err != nil {
+	if err := runs.InvokeResume(ctx, svc, runs.DefaultOf(ev.DemoID), ev.RunID, ev.Resumes+1); err != nil {
 		return "", fmt.Errorf("continue the run: %w", err)
 	}
 	return Resumed, nil

@@ -321,6 +321,16 @@ func newDemoView(user *users.User, demo catalog.Demo, state *runs.Public, withLo
 	return view
 }
 
+// defaultInstance is the default one of a demo's instances, or nil if it has none.
+func defaultInstance(list []*runs.Public) *runs.Public {
+	for _, p := range list {
+		if p.Instance == runs.Default {
+			return p
+		}
+	}
+	return nil
+}
+
 func demoList(ctx context.Context, svc *services.Services, user *users.User, force bool) (Response, error) {
 	demos, err := catalog.List(ctx, svc, force)
 	if err != nil {
@@ -330,13 +340,13 @@ func demoList(ctx context.Context, svc *services.Services, user *users.User, for
 	for i, d := range demos {
 		ids[i] = d.ID
 	}
-	states, err := runs.StatesFor(ctx, svc, ids)
+	instances, err := runs.InstancesFor(ctx, svc, ids)
 	if err != nil {
 		return Response{}, err
 	}
 	views := make([]demoView, len(demos))
 	for i, d := range demos {
-		views[i] = newDemoView(user, d, states[d.ID], false)
+		views[i] = newDemoView(user, d, defaultInstance(instances[d.ID]), false)
 	}
 	return Response{Status: 200, Body: map[string][]demoView{"demos": views}}, nil
 }
@@ -365,7 +375,7 @@ func demoResponse(ctx context.Context, svc *services.Services, user *users.User,
 	if demo == nil {
 		return Response{}, apperr.NotFound("No such demo")
 	}
-	state, err := runs.GetRaw(ctx, svc, demo.ID)
+	state, err := runs.GetRaw(ctx, svc, runs.DefaultOf(demo.ID))
 	if err != nil {
 		return Response{}, err
 	}
@@ -385,7 +395,7 @@ func launch(ctx context.Context, svc *services.Services, req *Request, params ma
 	if err != nil {
 		return Response{}, err
 	}
-	if _, err := runs.RequestLaunch(ctx, svc, params["id"], user.Email); err != nil {
+	if _, err := runs.RequestLaunch(ctx, svc, runs.DefaultOf(params["id"]), user.Email); err != nil {
 		return Response{}, err
 	}
 	return demoResponse(ctx, svc, user, params["id"])
@@ -396,7 +406,7 @@ func teardown(ctx context.Context, svc *services.Services, req *Request, params 
 	if err != nil {
 		return Response{}, err
 	}
-	if _, err := runs.RequestTeardown(ctx, svc, params["id"], user); err != nil {
+	if _, err := runs.RequestTeardown(ctx, svc, runs.DefaultOf(params["id"]), user); err != nil {
 		return Response{}, err
 	}
 	return demoResponse(ctx, svc, user, params["id"])
@@ -407,7 +417,7 @@ func update(ctx context.Context, svc *services.Services, req *Request, params ma
 	if err != nil {
 		return Response{}, err
 	}
-	if _, err := runs.RequestUpdate(ctx, svc, params["id"], user); err != nil {
+	if _, err := runs.RequestUpdate(ctx, svc, runs.DefaultOf(params["id"]), user); err != nil {
 		return Response{}, err
 	}
 	return demoResponse(ctx, svc, user, params["id"])
