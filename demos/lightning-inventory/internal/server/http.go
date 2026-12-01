@@ -45,6 +45,11 @@ func (s *Service) Handler(assets fs.FS) http.Handler {
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	})
+	// The read-after-write panel: one position at a time (inventory.go). State changes like the
+	// rest: the gate's cookie and header, strict JSON, the server's own bounds.
+	mux.HandleFunc("POST /api/inventory/select", s.consoleHandler(s.handleSelect))
+	mux.HandleFunc("POST /api/inventory/query", s.consoleHandler(s.handleInventoryQuery))
+	mux.HandleFunc("POST /api/inventory/adjust", s.consoleHandler(s.handleAdjust))
 	// An unknown API path is an error, not the app's page.
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusNotFound, errors.New("no such endpoint"))
@@ -180,6 +185,14 @@ func statusFor(err error) int {
 		return http.StatusBadRequest
 	case errors.Is(err, ErrConflict):
 		return http.StatusConflict
+	case errors.Is(err, ErrNotFound):
+		return http.StatusNotFound
+	case errors.Is(err, ErrTooMany):
+		return http.StatusTooManyRequests
+	case errors.Is(err, ErrUpstream):
+		return http.StatusBadGateway
+	case errors.Is(err, ErrTimeout):
+		return http.StatusGatewayTimeout
 	}
 	return http.StatusInternalServerError
 }

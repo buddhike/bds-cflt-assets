@@ -54,6 +54,12 @@ type Options struct {
 	Tables                             Tables
 	Latency                            LatencyReader
 	Usage                              UsageReader
+	// Catalog is the population the console accepts positions from, the same as the producers'.
+	Catalog catalog.Catalog
+	// Positions and Writer are the console's look-up and write. The console answers 503 while
+	// either is nil.
+	Positions PositionReader
+	Writer    PositionWriter
 	// Now is the clock; time.Now when nil.
 	Now func() time.Time
 }
@@ -113,6 +119,9 @@ type Service struct {
 	latCache map[time.Duration]latEntry
 	latFly   map[time.Duration]*latCall
 	latErr   map[time.Duration]latErrEntry
+
+	// console is the read-after-write panel's limits and its place in line (inventory.go).
+	console consoleState
 }
 
 type latEntry struct {
@@ -146,6 +155,7 @@ func New(o Options) *Service {
 		latCache: map[time.Duration]latEntry{},
 		latFly:   map[time.Duration]*latCall{},
 		latErr:   map[time.Duration]latErrEntry{},
+		console:  newConsoleState(o.Now()),
 	}
 	// Control's state is in memory, so a restarted control would count its loads from 0 again
 	// and could reuse an epoch a producer already holds, which that producer would take for the

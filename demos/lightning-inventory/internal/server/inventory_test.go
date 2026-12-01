@@ -1,0 +1,932 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"lightninginv/internal/catalog"
+	"lightninginv/internal/lightning"
+	"lightninginv/internal/worker"
+)
+
+// fakeTable is the Lightning Table as the console sees it. With lag set, a write reaches the
+// table only when the test calls apply, as a table that is updated from the topic a moment
+// after the write is acknowledged.
+type fakeTable struct {
+	mu      sync.Mutex
+	rows    map[string]int
+	pending map[string]int
+	lag     bool
+	err     error
+	lookups int
+	topics  []string
+	// onLookup, when set, runs at the start of every Lookup, with the 1-based call number.
+	onLookup func(ctx context.Context, n int)
+	// ctxErr makes a Lookup whose context has ended return its error, as the real client does.
+	ctxErr bool
+}
+
+func key(sku, loc string) string { return catalog.Key(sku, loc) }
+
+func (f *fakeTable) Lookup(ctx context.Context, topic, sku, loc string) (int, bool, error) {
+	f.mu.Lock()
+	f.lookups++
+	n := f.lookups
+	f.topics = append(f.topics, topic)
+	hook, err, ctxErr := f.onLookup, f.err, f.ctxErr
+	f.mu.Unlock()
+	if hook != nil {
+		hook(ctx, n)
+	}
+	if ctxErr && ctx.Err() != nil {
+		return 0, false, ctx.Err()
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	q, ok := f.rows[key(sku, loc)]
+	return q, ok, nil
+}
+
+func (f *fakeTable) put(sku, loc string, q int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.rows == nil {
+		f.rows = map[string]int{}
+	}
+	f.rows[key(sku, loc)] = q
+}
+
+// apply makes the table catch up with the writes it has not shown yet.
+func (f *fakeTable) apply() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for k, q := range f.pending {
+		f.rows[k] = q
+	}
+	f.pending = nil
+}
+
+func (f *fakeTable) lookupCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lookups
+}
+
+type written struct {
+	sku, loc string
+	quantity int32
+}
+
+type fakeWriter struct {
+	mu     sync.Mutex
+	writes []written
+	err    error
+	table  *fakeTable
+	// onWrite, when set, runs at the start of every Write.
+	onWrite func(ctx context.Context)
+}
+
+func (w *fakeWriter) Write(ctx context.Context, sku, loc string, q int32) (worker.Ack, error) {
+	if w.onWrite != nil {
+		w.onWrite(ctx)
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.err != nil {
+		return worker.Ack{}, w.err
+	}
+	w.writes = append(w.writes, written{sku, loc, q})
+	if t := w.table; t != nil {
+		t.mu.Lock()
+		if t.lag {
+			if t.pending == nil {
+				t.pending = map[string]int{}
+			}
+			t.pending[key(sku, loc)] = int(q)
+		} else {
+			t.rows[key(sku, loc)] = int(q)
+		}
+		t.mu.Unlock()
+	}
+	return worker.Ack{Partition: 3, Offset: int64(100 + len(w.writes)), Elapsed: 12 * time.Millisecond}, nil
+}
+
+func (w *fakeWriter) all() []written {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]written(nil), w.writes...)
+}
+
+// console is a Service with the console configured, behind the real handler.
+type console struct {
+	s     *Service
+	h     http.Handler
+	table *fakeTable
+	w     *fakeWriter
+	clock *time.Time
+	sku   string // a position the catalogue stocks
+	loc   string
+}
+
+func newConsole(t *testing.T) *console {
+	t.Helper()
+	cat, err := catalog.New(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	table := &fakeTable{rows: map[string]int{}}
+	w := &fakeWriter{table: table}
+	clock := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	s := New(Options{DemoName: "d", Region: "us-east-1", Topic: "inventory_positions", Namespace: "ns",
+		AccessToken: access, WorkerToken: wtok, Tables: &fakeTables{phase: lightning.PhaseActive},
+		Catalog: cat, Positions: table, Writer: w, Now: func() time.Time { return clock }})
+	s.setTable(lightning.PhaseActive, "", "")
+	c := &console{s: s, h: newHandler(t, s), table: table, w: w, clock: &clock}
+	c.sku = catalog.SKU(0)
+	c.loc = catalog.Location(cat.LocationAt(0, 0))
+	return c
+}
+
+func (c *console) post(path, body string) *httptest.ResponseRecorder {
+	hdr := cookieHdr()
+	hdr[CSRFHeader] = "1"
+	return do(c.h, "POST", path, hdr, body)
+}
+
+func (c *console) body(sku, loc string) string {
+	return fmt.Sprintf(`{"sku":%q,"location_id":%q}`, sku, loc)
+}
+
+func (c *console) adjust(action string) *httptest.ResponseRecorder {
+	return c.post("/api/inventory/adjust", fmt.Sprintf(`{"sku":%q,"location_id":%q,"action":%q}`, c.sku, c.loc, action))
+}
+
+func (c *console) query() *httptest.ResponseRecorder {
+	return c.post("/api/inventory/query", c.body(c.sku, c.loc))
+}
+
+func decodeMap(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &m); err != nil {
+		t.Fatalf("%d %q: %v", rec.Code, rec.Body.String(), err)
+	}
+	return m
+}
+
+func keysOf(m map[string]any) string {
+	var ks []string
+	for k := range m {
+		ks = append(ks, k)
+	}
+	return strings.Join(sortStrings(ks), ",")
+}
+
+func sortStrings(s []string) []string {
+	for i := 1; i < len(s); i++ {
+		for j := i; j > 0 && s[j] < s[j-1]; j-- {
+			s[j], s[j-1] = s[j-1], s[j]
+		}
+	}
+	return s
+}
+
+func TestSelectReturnsAStockedPosition(t *testing.T) {
+	c := newConsole(t)
+	cat, _ := catalog.New(10)
+	seen := map[string]bool{}
+	for i := 0; i < 200; i++ {
+		rec := c.post("/api/inventory/select", "")
+		if rec.Code != 200 {
+			t.Fatal(rec.Code, rec.Body.String())
+		}
+		m := decodeMap(t, rec)
+		if keysOf(m) != "location_id,sku" {
+			t.Fatalf("shape %v", keysOf(m))
+		}
+		sku, loc := m["sku"].(string), m["location_id"].(string)
+		if !cat.Stocks(sku, loc) {
+			t.Fatalf("%s at %s is selected but the catalogue does not stock it", sku, loc)
+		}
+		seen[sku+loc] = true
+	}
+	if len(seen) < 150 {
+		t.Fatalf("only %d different positions in 200 selections", len(seen))
+	}
+	if c.table.lookupCount() != 0 || len(c.w.all()) != 0 {
+		t.Fatal("Select touched the table or Kafka")
+	}
+}
+
+func TestQueryReturnsTheQuantityAndTheLatency(t *testing.T) {
+	c := newConsole(t)
+	c.table.put(c.sku, c.loc, 37)
+	rec := c.query()
+	if rec.Code != 200 {
+		t.Fatal(rec.Code, rec.Body.String())
+	}
+	m := decodeMap(t, rec)
+	if keysOf(m) != "found,latency_ms,location_id,quantity,queried_at,sku" {
+		t.Fatalf("shape %v", keysOf(m))
+	}
+	if m["found"] != true || m["quantity"] != float64(37) || m["sku"] != c.sku || m["location_id"] != c.loc {
+		t.Fatalf("%v", m)
+	}
+	if l, ok := m["latency_ms"].(float64); !ok || l < 0 {
+		t.Fatalf("latency_ms %v", m["latency_ms"])
+	}
+	if m["queried_at"] != "2026-12-01T10:00:00Z" {
+		t.Fatalf("queried_at %v", m["queried_at"])
+	}
+	if c.table.topics[0] != "inventory_positions" {
+		t.Fatalf("looked up in %q", c.table.topics[0])
+	}
+
+	// a position the table has not got is an answer: found is false and the quantity is null
+	c.table.mu.Lock()
+	delete(c.table.rows, key(c.sku, c.loc))
+	c.table.mu.Unlock()
+	rec = c.query()
+	m = decodeMap(t, rec)
+	if rec.Code != 200 || m["found"] != false || m["quantity"] != nil {
+		t.Fatalf("%d %v", rec.Code, m)
+	}
+	if !strings.Contains(rec.Body.String(), `"quantity":null`) {
+		t.Fatalf("a missing quantity is null, not 0: %s", rec.Body.String())
+	}
+}
+
+// The browser's pair is checked against the catalogue before anything is looked up or written:
+// nothing it sends reaches the table or Kafka unless the catalogue stocks it.
+func TestInventoryRefusesWhatTheCatalogueDoesNotStock(t *testing.T) {
+	c := newConsole(t)
+	for name, p := range map[string][2]string{
+		"empty":                      {"", ""},
+		"a sku of nowhere":           {"SKU-1000000", c.loc},
+		"a location of nowhere":      {c.sku, "LOC-2000"},
+		"lower case":                 {"sku-0000000", c.loc},
+		"a key":                      {catalog.Key(c.sku, c.loc), c.loc},
+		"a sign":                     {"SKU-+000000", c.loc},
+		"sql in the sku":             {"SKU-0000000' OR '1'='1", c.loc},
+		"sql in the location":        {c.sku, "LOC-0001'; DROP TABLE x; --"},
+		"a hex literal":              {c.sku, "LOC-0x01"},
+		"a stocked sku, a wrong loc": {c.sku, otherLocation(t, c)},
+	} {
+		for _, path := range []string{"/api/inventory/query", "/api/inventory/adjust"} {
+			body := c.body(p[0], p[1])
+			if strings.HasSuffix(path, "adjust") {
+				body = fmt.Sprintf(`{"sku":%q,"location_id":%q,"action":"sell"}`, p[0], p[1])
+			}
+			if rec := c.post(path, body); rec.Code != 400 {
+				t.Errorf("%s %s: %d %s", name, path, rec.Code, rec.Body.String())
+			}
+		}
+	}
+	if c.table.lookupCount() != 0 || len(c.w.all()) != 0 {
+		t.Fatalf("a refused position reached the table (%d look-ups) or Kafka (%d writes)", c.table.lookupCount(), len(c.w.all()))
+	}
+}
+
+// otherLocation is a well-formed location that the catalogue does not stock at c.sku.
+func otherLocation(t *testing.T, c *console) string {
+	t.Helper()
+	cat, _ := catalog.New(10)
+	for j := 0; j < catalog.Locations; j++ {
+		if !cat.Stocks(c.sku, catalog.Location(j)) {
+			return catalog.Location(j)
+		}
+	}
+	t.Fatal("every location stocks the sku")
+	return ""
+}
+
+// The browser sends a position and, for Sell and Stock, the word: never a quantity, a delta, a
+// topic or an endpoint. A body that tries is refused whole.
+func TestInventoryBodiesAreStrict(t *testing.T) {
+	c := newConsole(t)
+	c.table.put(c.sku, c.loc, 10)
+	good := c.body(c.sku, c.loc)
+	for name, c2 := range map[string]struct{ path, body string }{
+		"query: a quantity":   {"/api/inventory/query", fmt.Sprintf(`{"sku":%q,"location_id":%q,"quantity":5}`, c.sku, c.loc)},
+		"query: a topic":      {"/api/inventory/query", fmt.Sprintf(`{"sku":%q,"location_id":%q,"topic":"x"}`, c.sku, c.loc)},
+		"query: trailing":     {"/api/inventory/query", good + good},
+		"query: not json":     {"/api/inventory/query", `{"sku":`},
+		"query: a number sku": {"/api/inventory/query", `{"sku":42,"location_id":"LOC-0001"}`},
+		"query: empty body":   {"/api/inventory/query", ``},
+		"adjust: a delta":     {"/api/inventory/adjust", fmt.Sprintf(`{"sku":%q,"location_id":%q,"action":"sell","delta":-100}`, c.sku, c.loc)},
+		"adjust: a quantity":  {"/api/inventory/adjust", fmt.Sprintf(`{"sku":%q,"location_id":%q,"action":"sell","quantity":999}`, c.sku, c.loc)},
+		"adjust: an endpoint": {"/api/inventory/adjust", fmt.Sprintf(`{"sku":%q,"location_id":%q,"action":"sell","endpoint":"http://evil"}`, c.sku, c.loc)},
+		"adjust: no action":   {"/api/inventory/adjust", good},
+		"adjust: buy":         {"/api/inventory/adjust", fmt.Sprintf(`{"sku":%q,"location_id":%q,"action":"buy"}`, c.sku, c.loc)},
+		"adjust: upper case":  {"/api/inventory/adjust", fmt.Sprintf(`{"sku":%q,"location_id":%q,"action":"SELL"}`, c.sku, c.loc)},
+		"adjust: a number":    {"/api/inventory/adjust", fmt.Sprintf(`{"sku":%q,"location_id":%q,"action":-1}`, c.sku, c.loc)},
+		"adjust: trailing":    {"/api/inventory/adjust", fmt.Sprintf(`{"sku":%q,"location_id":%q,"action":"sell"} {}`, c.sku, c.loc)},
+	} {
+		if rec := c.post(c2.path, c2.body); rec.Code != 400 {
+			t.Errorf("%s: %d %s", name, rec.Code, rec.Body.String())
+		}
+	}
+	if c.table.lookupCount() != 0 || len(c.w.all()) != 0 {
+		t.Fatal("a refused body reached the table or Kafka")
+	}
+}
+
+// Like every other state change: the access cookie and the X-LIGHTNING header.
+func TestInventoryNeedsTheGateAndTheHeader(t *testing.T) {
+	c := newConsole(t)
+	c.table.put(c.sku, c.loc, 10)
+	body := map[string]string{
+		"/api/inventory/select": "",
+		"/api/inventory/query":  c.body(c.sku, c.loc),
+		"/api/inventory/adjust": fmt.Sprintf(`{"sku":%q,"location_id":%q,"action":"sell"}`, c.sku, c.loc),
+	}
+	for path, b := range body {
+		if rec := do(c.h, "POST", path, map[string]string{CSRFHeader: "1"}, b); rec.Code != 401 {
+			t.Errorf("%s without the cookie: %d", path, rec.Code)
+		}
+		if rec := do(c.h, "POST", path, map[string]string{"Authorization": "Bearer " + access, CSRFHeader: "1"}, b); rec.Code != 401 {
+			t.Errorf("%s with the token as a bearer: %d", path, rec.Code)
+		}
+		if rec := do(c.h, "POST", path, map[string]string{"Authorization": "Bearer " + wtok, CSRFHeader: "1"}, b); rec.Code != 401 {
+			t.Errorf("%s with the worker token: %d", path, rec.Code)
+		}
+		if rec := do(c.h, "POST", path, cookieHdr(), b); rec.Code != 403 {
+			t.Errorf("%s without the header: %d", path, rec.Code)
+		}
+		hdr := cookieHdr()
+		hdr[CSRFHeader] = "0"
+		if rec := do(c.h, "POST", path, hdr, b); rec.Code != 403 {
+			t.Errorf("%s with the wrong header: %d", path, rec.Code)
+		}
+		// a read-only method is not a way in
+		if rec := do(c.h, "GET", path, cookieHdr(), ""); rec.Code != 404 {
+			t.Errorf("GET %s: %d", path, rec.Code)
+		}
+		// nor is the worker path
+		if rec := do(c.h, "POST", "/internal"+strings.TrimPrefix(path, "/api"), map[string]string{"Authorization": "Bearer " + wtok}, b); rec.Code == 200 {
+			t.Errorf("/internal%s answered 200", strings.TrimPrefix(path, "/api"))
+		}
+	}
+	if c.table.lookupCount() != 0 || len(c.w.all()) != 0 {
+		t.Fatal("a refused request reached the table or Kafka")
+	}
+	// and with both, it works
+	if rec := c.post("/api/inventory/select", ""); rec.Code != 200 {
+		t.Fatal(rec.Code)
+	}
+}
+
+// A control task that was not given what the console needs refuses it, and the rest of the API
+// works.
+func TestInventoryIsRefusedWhenNotConfigured(t *testing.T) {
+	s, _, _, _ := newSvc(t)
+	s.setTable(lightning.PhaseActive, "", "")
+	h := newHandler(t, s)
+	hdr := cookieHdr()
+	hdr[CSRFHeader] = "1"
+	for _, path := range []string{"/api/inventory/select", "/api/inventory/query", "/api/inventory/adjust"} {
+		if rec := do(h, "POST", path, hdr, `{}`); rec.Code != 503 {
+			t.Errorf("%s: %d", path, rec.Code)
+		}
+	}
+	if rec := do(h, "GET", "/api/state", cookieHdr(), ""); rec.Code != 200 {
+		t.Fatal(rec.Code)
+	}
+}
+
+func TestInventoryNeedsAnActiveTable(t *testing.T) {
+	c := newConsole(t)
+	c.table.put(c.sku, c.loc, 10)
+	for _, phase := range []lightning.Phase{"", lightning.PhaseProvisioning, lightning.PhaseDeleting, lightning.PhaseFailed} {
+		c.s.setTable(phase, "", "")
+		if rec := c.query(); rec.Code != 409 {
+			t.Errorf("query while %q: %d", phase, rec.Code)
+		}
+		if rec := c.adjust("sell"); rec.Code != 409 {
+			t.Errorf("sell while %q: %d", phase, rec.Code)
+		}
+	}
+	if c.table.lookupCount() != 0 || len(c.w.all()) != 0 {
+		t.Fatal("the console used a table that is not active")
+	}
+	c.s.setTable(lightning.PhaseActive, "", "")
+	if rec := c.query(); rec.Code != 200 {
+		t.Fatal(rec.Code)
+	}
+}
+
+// The cycle the demo is for. Sell writes one less and says only what Kafka did; the table, which
+// is updated from the topic, still answers the old quantity until it has caught up.
+func TestSellAndStockWriteAndTheTableLags(t *testing.T) {
+	c := newConsole(t)
+	c.table.lag = true
+	c.table.put(c.sku, c.loc, 10)
+
+	rec := c.adjust("sell")
+	if rec.Code != 200 {
+		t.Fatal(rec.Code, rec.Body.String())
+	}
+	m := decodeMap(t, rec)
+	if keysOf(m) != "ack_ms,action,location_id,note,offset,partition,previous_quantity,sku,written_at,written_quantity" {
+		t.Fatalf("shape %v", keysOf(m))
+	}
+	if m["action"] != "sell" || m["previous_quantity"] != float64(10) || m["written_quantity"] != float64(9) ||
+		m["partition"] != float64(3) || m["offset"] != float64(101) || m["ack_ms"] != float64(12) ||
+		m["sku"] != c.sku || m["location_id"] != c.loc || m["written_at"] != "2026-12-01T10:00:00Z" {
+		t.Fatalf("%v", m)
+	}
+	// it does not claim the table shows the write
+	note, _ := m["note"].(string)
+	if !strings.Contains(note, "may still return the previous quantity") || strings.Contains(strings.ToLower(note), "updated") {
+		t.Fatalf("note %q", note)
+	}
+	if w := c.w.all(); len(w) != 1 || w[0] != (written{c.sku, c.loc, 9}) {
+		t.Fatalf("written %v", w)
+	}
+
+	// read right after the write: the table has not caught up
+	if m := decodeMap(t, c.query()); m["quantity"] != float64(10) {
+		t.Fatalf("a read right after the write returned %v: the demo shows the lag", m["quantity"])
+	}
+	c.table.apply()
+	if m := decodeMap(t, c.query()); m["quantity"] != float64(9) {
+		t.Fatalf("after the table caught up: %v", m["quantity"])
+	}
+
+	// Stock writes one more
+	rec = c.adjust("stock")
+	m = decodeMap(t, rec)
+	if rec.Code != 200 || m["action"] != "stock" || m["previous_quantity"] != float64(9) || m["written_quantity"] != float64(10) || m["offset"] != float64(102) {
+		t.Fatalf("%d %v", rec.Code, m)
+	}
+	if w := c.w.all(); len(w) != 2 || w[1] != (written{c.sku, c.loc, 10}) {
+		t.Fatalf("written %v", w)
+	}
+
+	// two clicks inside the lag both read the old quantity: the table lags, the server has not
+	// raced, and the responses say what was read and what was written
+	c.table.apply()
+	r1, r2 := decodeMap(t, c.adjust("sell")), decodeMap(t, c.adjust("sell"))
+	if r1["previous_quantity"] != float64(10) || r2["previous_quantity"] != float64(10) || r1["written_quantity"] != float64(9) || r2["written_quantity"] != float64(9) {
+		t.Fatalf("%v %v", r1, r2)
+	}
+}
+
+func TestAdjustRefusals(t *testing.T) {
+	c := newConsole(t)
+	type tc struct {
+		name   string
+		rows   *int // nil: no row
+		action string
+		status int
+		want   string
+	}
+	n := func(v int) *int { return &v }
+	for _, x := range []tc{
+		{"not in the table", nil, "sell", 404, "Load the catalogue first"},
+		{"stock, not in the table", nil, "stock", 404, "Load the catalogue first"},
+		{"nothing to sell", n(0), "sell", 409, "the quantity is 0"},
+		{"the shelf is full", n(catalog.MaxQuantity), "stock", 409, "the shelf is full"},
+		{"above the range", n(catalog.MaxQuantity + 1), "sell", 409, "outside 0 to 500"},
+		{"above the range, stock", n(1 << 30), "stock", 409, "outside 0 to 500"},
+		{"below the range", n(-3), "stock", 409, "outside 0 to 500"},
+	} {
+		c.table.mu.Lock()
+		delete(c.table.rows, key(c.sku, c.loc))
+		c.table.mu.Unlock()
+		if x.rows != nil {
+			c.table.put(c.sku, c.loc, *x.rows)
+		}
+		*c.clock = c.clock.Add(time.Minute) // keep the rate limit out of it
+		rec := c.adjust(x.action)
+		if rec.Code != x.status || !strings.Contains(rec.Body.String(), x.want) {
+			t.Errorf("%s: %d %s", x.name, rec.Code, rec.Body.String())
+		}
+	}
+	if w := c.w.all(); len(w) != 0 {
+		t.Fatalf("a refused adjustment wrote %v", w)
+	}
+
+	// the edges that are allowed
+	for name, x := range map[string]struct {
+		have   int
+		action string
+		want   int32
+	}{
+		"sell the last one": {1, "sell", 0},
+		"stock from zero":   {0, "stock", 1},
+		"sell from the top": {catalog.MaxQuantity, "sell", catalog.MaxQuantity - 1},
+		"stock to the top":  {catalog.MaxQuantity - 1, "stock", catalog.MaxQuantity},
+	} {
+		c.table.put(c.sku, c.loc, x.have)
+		*c.clock = c.clock.Add(time.Minute)
+		if rec := c.adjust(x.action); rec.Code != 200 {
+			t.Errorf("%s: %d %s", name, rec.Code, rec.Body.String())
+			continue
+		}
+		if w := c.w.all(); w[len(w)-1].quantity != x.want {
+			t.Errorf("%s: wrote %d, want %d", name, w[len(w)-1].quantity, x.want)
+		}
+	}
+}
+
+// Adjustments run one at a time, so two clicks cannot both read a quantity and write the same
+// result. The table here is instant, so the only way two sells can write the same quantity is
+// to run side by side.
+func TestAdjustmentsAreSerialised(t *testing.T) {
+	c := newConsole(t)
+	c.s.console.adjust = newTokenBucket(1000, 1000, *c.clock) // not what this test is about
+	c.table.put(c.sku, c.loc, 50)
+	var active, most atomic.Int32
+	c.table.onLookup = func(ctx context.Context, _ int) {
+		n := active.Add(1)
+		for {
+			m := most.Load()
+			if n <= m || most.CompareAndSwap(m, n) {
+				break
+			}
+		}
+		time.Sleep(5 * time.Millisecond) // widen the window between the read and the write
+	}
+	c.w.onWrite = func(context.Context) { active.Add(-1) }
+
+	const n = 12
+	var wg sync.WaitGroup
+	codes := make([]int, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			codes[i] = c.adjust("sell").Code
+		}()
+	}
+	wg.Wait()
+	for i, code := range codes {
+		if code != 200 {
+			t.Errorf("request %d: %d", i, code)
+		}
+	}
+	if most.Load() != 1 {
+		t.Fatalf("%d adjustments were between their read and their write at once", most.Load())
+	}
+	seen := map[int32]bool{}
+	for _, w := range c.w.all() {
+		if seen[w.quantity] {
+			t.Fatalf("two sells wrote %d: they raced", w.quantity)
+		}
+		seen[w.quantity] = true
+	}
+	if q, _, _ := c.table.Lookup(context.Background(), "t", c.sku, c.loc); q != 50-n {
+		t.Fatalf("%d sells from 50 left %d", n, q)
+	}
+}
+
+func TestAdjustmentsAndQueriesAreRateLimited(t *testing.T) {
+	c := newConsole(t)
+	c.table.put(c.sku, c.loc, 100)
+	for i := 0; i < MaxAdjustmentsPerSec; i++ {
+		if rec := c.adjust("sell"); rec.Code != 200 {
+			t.Fatalf("adjustment %d: %d %s", i, rec.Code, rec.Body.String())
+		}
+	}
+	before := c.table.lookupCount()
+	rec := c.adjust("sell")
+	if rec.Code != 429 || rec.Header().Get("Retry-After") != "1" || !strings.Contains(rec.Body.String(), "at most 5 adjustments per second") {
+		t.Fatalf("over the bound: %d %v %s", rec.Code, rec.Header(), rec.Body.String())
+	}
+	if c.table.lookupCount() != before || len(c.w.all()) != MaxAdjustmentsPerSec {
+		t.Fatal("a refused adjustment reached the table or Kafka")
+	}
+	// the bound refills at 5 per second: 200 ms is one more
+	*c.clock = c.clock.Add(200 * time.Millisecond)
+	if rec := c.adjust("stock"); rec.Code != 200 {
+		t.Fatalf("after 200 ms: %d", rec.Code)
+	}
+	if rec := c.adjust("stock"); rec.Code != 429 {
+		t.Fatalf("a second one at once: %d", rec.Code)
+	}
+	// a long pause does not bank more than the burst
+	*c.clock = c.clock.Add(time.Hour)
+	ok := 0
+	for i := 0; i < 2*MaxAdjustmentsPerSec; i++ {
+		if c.adjust("stock").Code == 200 {
+			ok++
+		}
+	}
+	if ok != MaxAdjustmentsPerSec {
+		t.Fatalf("%d adjustments after an hour idle, want the burst of %d", ok, MaxAdjustmentsPerSec)
+	}
+
+	// Query has its own bound, and it does not use the adjustments'
+	*c.clock = c.clock.Add(time.Hour)
+	for i := 0; i < MaxLookupsPerSec; i++ {
+		if rec := c.query(); rec.Code != 200 {
+			t.Fatalf("query %d: %d", i, rec.Code)
+		}
+	}
+	if rec := c.query(); rec.Code != 429 || rec.Header().Get("Retry-After") != "1" {
+		t.Fatalf("query over the bound: %d", rec.Code)
+	}
+	*c.clock = c.clock.Add(time.Second)
+	if rec := c.adjust("sell"); rec.Code != 200 {
+		t.Fatalf("queries used the adjustments' bound: %d", rec.Code)
+	}
+}
+
+func TestTokenBucket(t *testing.T) {
+	now := time.Unix(1000, 0)
+	b := newTokenBucket(2, 3, now)
+	for i := 0; i < 3; i++ {
+		if !b.allow(now) {
+			t.Fatalf("burst call %d refused", i)
+		}
+	}
+	if b.allow(now) {
+		t.Fatal("a fourth call at once")
+	}
+	if !b.allow(now.Add(500 * time.Millisecond)) {
+		t.Fatal("no token after half a second at 2 per second")
+	}
+	if b.allow(now.Add(500 * time.Millisecond)) {
+		t.Fatal("two tokens after half a second")
+	}
+	// the clock going back neither refills nor breaks it
+	if b.allow(now) {
+		t.Fatal("a token from a clock that went back")
+	}
+	late := now.Add(time.Hour)
+	for i := 0; i < 3; i++ {
+		if !b.allow(late) {
+			t.Fatalf("call %d after an hour", i)
+		}
+	}
+	if b.allow(late) {
+		t.Fatal("more than the burst after an hour")
+	}
+}
+
+func TestConsoleBoundsAreTheDocumentedOnes(t *testing.T) {
+	if MaxAdjustmentsPerSec != 5 || MaxLookupsPerSec != 20 || InventoryTimeout != 10*time.Second {
+		t.Fatal("the console's bounds changed: update CLAUDE.md and the design doc with them")
+	}
+	if ActionSell != "sell" || ActionStock != "stock" {
+		t.Fatal("the actions are part of the API the UI is written against")
+	}
+}
+
+// What the table or Kafka does wrong is told to the browser with a status of its own, in words
+// that do not claim the write went through, and never with the endpoint's address.
+func TestConsoleFailures(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err    error
+		status int
+		want   string
+		not    string
+	}{
+		"rate limited":  {lightning.ErrRateLimited, 429, "rate limiting", ""},
+		"not available": {lightning.ErrNotFound, 409, "not available yet", ""},
+		"asynchronous":  {lightning.ErrAsync, 502, "asynchronously", ""},
+		"refused":       {&lightning.StatusError{Status: 403, Detail: "user_unauthorized: the 'DeveloperRead' role is missing"}, 502, "403: user_unauthorized: the 'DeveloperRead' role is missing", ""},
+		"a bad answer":  {errors.New("the result has no quantity column in its schema"), 502, "no quantity column", ""},
+		"the network": {&url.Error{Op: "Post", URL: "https://sql.us-east-1.aws.confluent.cloud/query/v1", Err: errors.New("dial tcp: connection refused")},
+			502, "connection refused", "https://sql"},
+		"too slow": {context.DeadlineExceeded, 504, "did not answer in", ""},
+	} {
+		for _, path := range []string{"query", "sell"} {
+			c := newConsole(t)
+			c.table.put(c.sku, c.loc, 10)
+			c.table.err = tc.err
+			var rec *httptest.ResponseRecorder
+			if path == "query" {
+				rec = c.query()
+			} else {
+				rec = c.adjust("sell")
+			}
+			body := rec.Body.String()
+			if rec.Code != tc.status || !strings.Contains(body, tc.want) || (tc.not != "" && strings.Contains(body, tc.not)) {
+				t.Errorf("%s %s: %d %s", name, path, rec.Code, body)
+			}
+			if tc.status == 429 && rec.Header().Get("Retry-After") == "" {
+				t.Errorf("%s %s: no Retry-After", name, path)
+			}
+			if len(c.w.all()) != 0 {
+				t.Errorf("%s %s: wrote after a failed read", name, path)
+			}
+		}
+	}
+
+	for name, tc := range map[string]struct {
+		err    error
+		status int
+		want   string
+	}{
+		"not acknowledged": {errors.New("NOT_ENOUGH_REPLICAS: messages are rejected"), 502, "may or may not have been written"},
+		"no ack in time":   {context.DeadlineExceeded, 504, "may or may not have been written"},
+	} {
+		c := newConsole(t)
+		c.table.put(c.sku, c.loc, 10)
+		c.w.err = tc.err
+		rec := c.adjust("sell")
+		body := rec.Body.String()
+		if rec.Code != tc.status || !strings.Contains(body, tc.want) {
+			t.Errorf("%s: %d %s", name, rec.Code, body)
+		}
+		if strings.Contains(body, "written_quantity") || strings.Contains(body, "offset") {
+			t.Errorf("%s: a failed write reads like a success: %s", name, body)
+		}
+	}
+}
+
+// A request is bounded by the console's timeout: a table or Kafka that does not answer does not
+// hold it open, or the place in line.
+func TestConsoleRequestsAreBounded(t *testing.T) {
+	c := newConsole(t)
+	c.s.console.timeout = 50 * time.Millisecond
+	c.table.put(c.sku, c.loc, 10)
+	c.table.onLookup = func(ctx context.Context, _ int) { <-ctx.Done() }
+	c.table.ctxErr = true
+	start := time.Now()
+	if rec := c.query(); rec.Code != 504 {
+		t.Fatalf("query: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := c.adjust("sell"); rec.Code != 504 {
+		t.Fatalf("sell: %d %s", rec.Code, rec.Body.String())
+	}
+	if time.Since(start) > 5*time.Second {
+		t.Fatal("the requests were not bounded")
+	}
+
+	// a write that is not acknowledged in time
+	c.table.onLookup, c.table.ctxErr = nil, false
+	c.w.onWrite = func(ctx context.Context) { <-ctx.Done() }
+	c.w.err = context.DeadlineExceeded
+	*c.clock = c.clock.Add(time.Minute)
+	if rec := c.adjust("sell"); rec.Code != 504 || !strings.Contains(rec.Body.String(), "may or may not") {
+		t.Fatalf("write: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// and the place in line is free again
+	c.w.onWrite, c.w.err = nil, nil
+	*c.clock = c.clock.Add(time.Minute)
+	if rec := c.adjust("sell"); rec.Code != 200 {
+		t.Fatalf("after the timeouts: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// Waiting behind another adjustment is part of the request's time: it ends with the timeout, and
+// the one that was running is not disturbed.
+func TestWaitingForAnotherAdjustmentIsBounded(t *testing.T) {
+	c := newConsole(t)
+	c.s.console.timeout = 200 * time.Millisecond
+	c.table.put(c.sku, c.loc, 10)
+	release := make(chan struct{})
+	started := make(chan struct{})
+	c.table.onLookup = func(_ context.Context, n int) {
+		if n == 1 {
+			close(started)
+			<-release // the first adjustment is slow, whatever its context says
+		}
+	}
+	first := make(chan *httptest.ResponseRecorder, 1)
+	go func() { first <- c.adjust("sell") }()
+	<-started
+	rec := c.adjust("sell")
+	if rec.Code != 504 || !strings.Contains(rec.Body.String(), "another adjustment is still running") {
+		t.Fatalf("%d %s", rec.Code, rec.Body.String())
+	}
+	if c.table.lookupCount() != 1 {
+		t.Fatal("the waiting adjustment read the table before its turn")
+	}
+	close(release)
+	if rec := <-first; rec.Code != 200 {
+		t.Fatalf("the running adjustment: %d %s", rec.Code, rec.Body.String())
+	}
+	if w := c.w.all(); len(w) != 1 || w[0].quantity != 9 {
+		t.Fatalf("written %v", w)
+	}
+}
+
+// A panic in the middle of an adjustment is a 500, and the next one is not stuck behind it.
+func TestAPanicDoesNotBlockTheNextAdjustment(t *testing.T) {
+	c := newConsole(t)
+	c.table.put(c.sku, c.loc, 10)
+	c.table.onLookup = func(_ context.Context, n int) {
+		if n == 1 {
+			panic("boom")
+		}
+	}
+	rec := c.adjust("sell")
+	if rec.Code != 500 || strings.Contains(rec.Body.String(), "boom") {
+		t.Fatalf("%d %s", rec.Code, rec.Body.String())
+	}
+	if rec := c.adjust("sell"); rec.Code != 200 {
+		t.Fatalf("the next adjustment: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// An adjustment is finished once it has started, whether or not the browser waits for it: the
+// read and the write belong together.
+func TestAdjustmentOutlivesTheBrowser(t *testing.T) {
+	c := newConsole(t)
+	c.table.put(c.sku, c.loc, 10)
+	ctx, cancel := context.WithCancel(context.Background())
+	c.table.onLookup = func(context.Context, int) { cancel() } // the browser goes away mid-adjustment
+	res, err := c.s.AdjustPosition(ctx, AdjustRequest{SKU: c.sku, LocationID: c.loc, Action: ActionSell})
+	if err != nil || res.WrittenQuantity != 9 {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if w := c.w.all(); len(w) != 1 {
+		t.Fatalf("written %v", w)
+	}
+}
+
+// With the real client against a fake of the query endpoint: what reaches Confluent is the
+// primary key look-up of the position, built from a pair the catalogue stocks, and the quantity
+// is read from the documented JSON.
+func TestConsoleWithTheRealQuerier(t *testing.T) {
+	var mu sync.Mutex
+	var queries []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query string `json:"query"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		queries = append(queries, req.Query)
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"api_version":"query/v1","kind":"Statement","result":{"result_format":"JSON","schema":{"columns":[` +
+			`{"name":"key","type":{"type":"VARBINARY","nullable":false}},{"name":"sku","type":{"type":"VARCHAR","nullable":false}},` +
+			`{"name":"location_id","type":{"type":"VARCHAR","nullable":false}},{"name":"quantity","type":{"type":"INTEGER","nullable":false}}]},` +
+			`"data":[["abc","SKU-0000000","LOC-1126","25"]]}}`))
+	}))
+	defer srv.Close()
+	c := newConsole(t)
+	c.s.o.Positions = &lightning.Querier{Endpoint: srv.URL, Catalog: "env-1", Database: "lkc-1", Auth: lightning.Auth{Key: "k", Secret: "s"}, HTTP: srv.Client()}
+
+	m := decodeMap(t, c.query())
+	if m["found"] != true || m["quantity"] != float64(25) {
+		t.Fatalf("%v", m)
+	}
+	rec := c.adjust("stock")
+	m = decodeMap(t, rec)
+	if rec.Code != 200 || m["previous_quantity"] != float64(25) || m["written_quantity"] != float64(26) {
+		t.Fatalf("%d %v", rec.Code, m)
+	}
+	want := lightning.KeyQuery("inventory_positions", c.sku, c.loc)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(queries) != 2 || queries[0] != want || queries[1] != want {
+		t.Fatalf("queries %q, want two of %q", queries, want)
+	}
+
+	// a pair the catalogue does not stock never reaches the endpoint
+	c2 := c.post("/api/inventory/query", c.body("SKU-1000000", c.loc))
+	if c2.Code != 400 || len(queries) != 2 {
+		t.Fatalf("%d, %d queries", c2.Code, len(queries))
+	}
+}
+
+// Nothing the console logs holds a token, a cookie or a key: a position, an action and
+// quantities, and the errors of Confluent.
+func TestConsoleLogsHoldNoSecrets(t *testing.T) {
+	var buf bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	defer slog.SetDefault(old)
+
+	c := newConsole(t)
+	c.table.put(c.sku, c.loc, 10)
+	c.adjust("sell")
+	*c.clock = c.clock.Add(time.Minute)
+	c.table.err = &lightning.StatusError{Status: 403, Detail: "missing role"}
+	c.adjust("sell")
+	c.table.err = nil
+	c.w.err = errors.New("NOT_ENOUGH_REPLICAS")
+	*c.clock = c.clock.Add(time.Minute)
+	c.adjust("sell")
+
+	out := buf.String()
+	if !strings.Contains(out, "The console wrote a position") || !strings.Contains(out, "Kafka did not acknowledge a console write") {
+		t.Fatalf("expected log lines are missing:\n%s", out)
+	}
+	for _, secret := range []string{access, wtok, cookieValue(access), "Authorization", "Bearer", CookieName} {
+		if strings.Contains(out, secret) {
+			t.Fatalf("the log holds %q:\n%s", secret, out)
+		}
+	}
+}

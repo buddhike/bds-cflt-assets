@@ -1,0 +1,404 @@
+package server
+
+// The inventory console: read-after-write of one position, from the browser.
+//
+//	Select  a random position the catalogue stocks (no table, no Kafka).
+//	Query   the position's quantity, by primary key, from the Lightning Table.
+//	Sell    read the quantity, write it minus one to the topic, wait for the ack.
+//	Stock   the same with plus one.
+//
+// The user then queries again to see the table catch up with the write: that gap is what the
+// demo shows. Nothing here claims the table already shows a write, because the table is
+// updated from the topic and the write is only acknowledged by Kafka.
+//
+// The server holds the authority. The browser sends a sku and a location, and for Sell and
+// Stock the word "sell" or "stock": never a quantity, a delta, a topic or an endpoint. A pair
+// that the catalogue does not stock is refused with 400 before any SQL or record is built.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math/rand/v2"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"lightninginv/internal/catalog"
+	"lightninginv/internal/lightning"
+	"lightninginv/internal/worker"
+)
+
+// Bounds of the console, which the browser cannot change: the cluster is billed.
+const (
+	// MaxAdjustmentsPerSec bounds Sell and Stock together, with a burst of as many.
+	MaxAdjustmentsPerSec = 5
+	// MaxLookupsPerSec bounds Query, with a burst of as many. (Sell and Stock look the position
+	// up as well, and count against their own bound only.)
+	MaxLookupsPerSec = 20
+	// InventoryTimeout bounds one console request, the wait to be served included.
+	InventoryTimeout = 10 * time.Second
+)
+
+// The two actions of /api/inventory/adjust.
+const (
+	ActionSell  = "sell"
+	ActionStock = "stock"
+)
+
+// Errors the HTTP layer maps to a status, besides ErrInvalid (400) and ErrConflict (409).
+var (
+	// ErrNotFound is a position that is not in the table (404).
+	ErrNotFound = errors.New("not found")
+	// ErrTooMany is a request over the server's rate for it (429).
+	ErrTooMany = errors.New("too many requests")
+	// ErrUpstream is Confluent (the table or Kafka) failing or refusing (502).
+	ErrUpstream = errors.New("upstream error")
+	// ErrTimeout is Confluent not answering in InventoryTimeout (504).
+	ErrTimeout = errors.New("timed out")
+)
+
+// PositionReader reads one position's quantity from the Lightning Table, by primary key. The
+// real one is a lightning.Querier.
+type PositionReader interface {
+	Lookup(ctx context.Context, topic, sku, location string) (quantity int, found bool, err error)
+}
+
+// PositionWriter writes one position to the topic and waits for the brokers' acknowledgement.
+// The real one is a worker.Writer.
+type PositionWriter interface {
+	Write(ctx context.Context, sku, location string, quantity int32) (worker.Ack, error)
+}
+
+// consoleState is what the console keeps: the limits and the one place in line for Sell and
+// Stock. It is per task, which is the whole demo: there is exactly one control task.
+type consoleState struct {
+	adjust  *tokenBucket
+	lookup  *tokenBucket
+	timeout time.Duration
+	// slot holds one token while an adjustment runs. Adjustments run one at a time, so that
+	// two clicks cannot both read the same quantity and write the same result.
+	slot chan struct{}
+}
+
+func newConsoleState(now time.Time) consoleState {
+	return consoleState{
+		adjust:  newTokenBucket(MaxAdjustmentsPerSec, MaxAdjustmentsPerSec, now),
+		lookup:  newTokenBucket(MaxLookupsPerSec, MaxLookupsPerSec, now),
+		timeout: InventoryTimeout,
+		slot:    make(chan struct{}, 1),
+	}
+}
+
+// tokenBucket admits up to burst calls at once, then rate calls per second.
+type tokenBucket struct {
+	mu     sync.Mutex
+	rate   float64 // tokens per second
+	burst  float64
+	tokens float64
+	last   time.Time
+}
+
+func newTokenBucket(rate, burst float64, now time.Time) *tokenBucket {
+	return &tokenBucket{rate: rate, burst: burst, tokens: burst, last: now}
+}
+
+// allow takes a token if there is one.
+func (b *tokenBucket) allow(now time.Time) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if d := now.Sub(b.last); d > 0 {
+		b.tokens = min(b.burst, b.tokens+d.Seconds()*b.rate)
+		b.last = now
+	}
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}
+
+// Position is a sku at a location.
+type Position struct {
+	SKU        string `json:"sku"`
+	LocationID string `json:"location_id"`
+}
+
+// AdjustRequest is what the browser may ask of Sell and Stock: the position and the action.
+type AdjustRequest struct {
+	SKU        string `json:"sku"`
+	LocationID string `json:"location_id"`
+	Action     string `json:"action"`
+}
+
+// QueryResult is a look-up of one position. Quantity is null when the table has no row for it.
+type QueryResult struct {
+	SKU        string    `json:"sku"`
+	LocationID string    `json:"location_id"`
+	Found      bool      `json:"found"`
+	Quantity   *int      `json:"quantity"`
+	LatencyMS  float64   `json:"latency_ms"`
+	QueriedAt  time.Time `json:"queried_at"`
+}
+
+// AdjustResult is one Sell or Stock, as Kafka acknowledged it. It says nothing about the table.
+type AdjustResult struct {
+	SKU        string `json:"sku"`
+	LocationID string `json:"location_id"`
+	Action     string `json:"action"`
+	// PreviousQuantity is what the table said just before the write, which may itself lag.
+	PreviousQuantity int `json:"previous_quantity"`
+	// WrittenQuantity is what was produced to the topic.
+	WrittenQuantity int `json:"written_quantity"`
+	// AckMS is how long Kafka took to acknowledge the record (the first write after the task
+	// started also connects).
+	AckMS     float64   `json:"ack_ms"`
+	Partition int32     `json:"partition"`
+	Offset    int64     `json:"offset"`
+	WrittenAt time.Time `json:"written_at"`
+	// Note says what the response does not: that the table shows the write.
+	Note string `json:"note"`
+}
+
+const adjustNote = "Kafka acknowledged the write. The Lightning Table may still return the previous quantity for a moment: query again."
+
+func (s *Service) consoleReady() bool {
+	return s.o.Positions != nil && s.o.Writer != nil && s.o.Catalog != (catalog.Catalog{})
+}
+
+// SelectPosition returns a random position the catalogue stocks.
+func (s *Service) SelectPosition() Position {
+	sku, loc := s.o.Catalog.Pick(rand.IntN)
+	return Position{SKU: sku, LocationID: loc}
+}
+
+// checkPosition refuses a sku and location the catalogue does not stock. It runs before any
+// SQL or record is built from them.
+func (s *Service) checkPosition(sku, location string) error {
+	if !s.o.Catalog.Stocks(sku, location) {
+		return fmt.Errorf("%w: that position is not in the catalogue", ErrInvalid)
+	}
+	return nil
+}
+
+// requireActiveTable refuses the console while the table is not ACTIVE, as it refuses the loads.
+func (s *Service) requireActiveTable() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.table.phase != lightning.PhaseActive {
+		return fmt.Errorf("%w: the Lightning Table is not active yet", ErrConflict)
+	}
+	return nil
+}
+
+func tooMany(what string) error {
+	return fmt.Errorf("%w: %s; wait a moment", ErrTooMany, what)
+}
+
+// QueryPosition looks one position up in the Lightning Table. The latency is the client's: the
+// request sent to the answer read, as the load generator measures it.
+func (s *Service) QueryPosition(ctx context.Context, p Position) (QueryResult, error) {
+	if err := s.checkPosition(p.SKU, p.LocationID); err != nil {
+		return QueryResult{}, err
+	}
+	if err := s.requireActiveTable(); err != nil {
+		return QueryResult{}, err
+	}
+	if !s.console.lookup.allow(s.o.Now()) {
+		return QueryResult{}, tooMany(fmt.Sprintf("at most %d queries per second", MaxLookupsPerSec))
+	}
+	ctx, cancel := context.WithTimeout(ctx, s.console.timeout)
+	defer cancel()
+	start := time.Now()
+	qty, found, err := s.o.Positions.Lookup(ctx, s.o.Topic, p.SKU, p.LocationID)
+	elapsed := time.Since(start)
+	if err != nil {
+		return QueryResult{}, s.lookupFailure(err)
+	}
+	res := QueryResult{SKU: p.SKU, LocationID: p.LocationID, Found: found, LatencyMS: ms(elapsed), QueriedAt: s.o.Now().UTC()}
+	if found {
+		res.Quantity = &qty
+	}
+	return res, nil
+}
+
+// AdjustPosition is Sell and Stock: read the quantity from the table, write it minus or plus
+// one to the topic, and report what Kafka acknowledged. One adjustment runs at a time. It is
+// finished or abandoned within the console's timeout whether or not the browser is still
+// there: the read and the write belong together.
+func (s *Service) AdjustPosition(ctx context.Context, req AdjustRequest) (AdjustResult, error) {
+	var delta int
+	switch req.Action {
+	case ActionSell:
+		delta = -1
+	case ActionStock:
+		delta = 1
+	default:
+		return AdjustResult{}, fmt.Errorf("%w: the action is %q or %q", ErrInvalid, ActionSell, ActionStock)
+	}
+	if err := s.checkPosition(req.SKU, req.LocationID); err != nil {
+		return AdjustResult{}, err
+	}
+	if err := s.requireActiveTable(); err != nil {
+		return AdjustResult{}, err
+	}
+	if !s.console.adjust.allow(s.o.Now()) {
+		return AdjustResult{}, tooMany(fmt.Sprintf("at most %d adjustments per second", MaxAdjustmentsPerSec))
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.console.timeout)
+	defer cancel()
+	select {
+	case s.console.slot <- struct{}{}:
+		defer func() { <-s.console.slot }()
+	case <-ctx.Done():
+		return AdjustResult{}, fmt.Errorf("%w: another adjustment is still running", ErrTimeout)
+	}
+
+	prev, found, err := s.o.Positions.Lookup(ctx, s.o.Topic, req.SKU, req.LocationID)
+	if err != nil {
+		return AdjustResult{}, s.lookupFailure(err)
+	}
+	switch {
+	case !found:
+		return AdjustResult{}, fmt.Errorf("%w: that position is not in the Lightning Table. Load the catalogue first, and wait for it to finish", ErrNotFound)
+	case prev < 0 || prev > catalog.MaxQuantity:
+		return AdjustResult{}, fmt.Errorf("%w: the table holds a quantity outside 0 to %d, which the console does not adjust", ErrConflict, catalog.MaxQuantity)
+	case delta < 0 && prev == 0:
+		return AdjustResult{}, fmt.Errorf("%w: nothing to sell: the quantity is 0", ErrConflict)
+	case delta > 0 && prev == catalog.MaxQuantity:
+		return AdjustResult{}, fmt.Errorf("%w: the shelf is full: the quantity is %d, the most the demo writes", ErrConflict, catalog.MaxQuantity)
+	}
+	next := prev + delta
+	ack, err := s.o.Writer.Write(ctx, req.SKU, req.LocationID, int32(next))
+	if err != nil {
+		return AdjustResult{}, s.writeFailure(err)
+	}
+	res := AdjustResult{
+		SKU: req.SKU, LocationID: req.LocationID, Action: req.Action,
+		PreviousQuantity: prev, WrittenQuantity: next,
+		AckMS: ms(ack.Elapsed), Partition: ack.Partition, Offset: ack.Offset,
+		WrittenAt: s.o.Now().UTC(), Note: adjustNote,
+	}
+	slog.Info("The console wrote a position", "sku", req.SKU, "location", req.LocationID, "action", req.Action,
+		"previous", prev, "written", next, "partition", ack.Partition, "offset", ack.Offset, "ack_ms", res.AckMS)
+	return res, nil
+}
+
+// lookupFailure turns an error of the look-up into one for the browser. What Confluent said
+// about a refusal is shown (a 403 names the missing role, as for the table's status); network
+// errors are shown without the address. The full error is logged.
+func (s *Service) lookupFailure(err error) error {
+	var se *lightning.StatusError
+	switch {
+	case errors.Is(err, context.Canceled):
+		return err // the browser went away: nobody is waiting for an answer
+	case errors.Is(err, context.DeadlineExceeded):
+		return fmt.Errorf("%w: the Lightning Table did not answer in %s", ErrTimeout, s.console.timeout)
+	case errors.Is(err, lightning.ErrRateLimited):
+		return tooMany("the Lightning Table is rate limiting queries (429)")
+	case errors.Is(err, lightning.ErrNotFound):
+		return fmt.Errorf("%w: the Lightning Table is not available yet (404)", ErrConflict)
+	case errors.Is(err, lightning.ErrAsync):
+		return fmt.Errorf("%w: the Lightning Table answered asynchronously (202), which the demo does not follow", ErrUpstream)
+	case errors.As(err, &se):
+		slog.Warn("The Lightning Table refused a console look-up", "error", err)
+		return fmt.Errorf("%w: the Lightning Table refused the query: %s", ErrUpstream, oneLine(err.Error()))
+	}
+	slog.Warn("Could not look a position up in the Lightning Table", "error", err)
+	return fmt.Errorf("%w: could not read the Lightning Table: %s", ErrUpstream, oneLine(withoutURL(err).Error()))
+}
+
+// writeFailure turns an error of the write into one for the browser. A write that ended with no
+// acknowledgement may still be in the topic, and the message says so.
+func (s *Service) writeFailure(err error) error {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return err
+	case errors.Is(err, context.DeadlineExceeded):
+		slog.Warn("A console write was not acknowledged in time", "error", err)
+		return fmt.Errorf("%w: Kafka did not acknowledge the write in %s. The record may or may not have been written: query to see what the table has", ErrTimeout, s.console.timeout)
+	case errors.Is(err, worker.ErrQuantity):
+		return err
+	}
+	slog.Warn("Kafka did not acknowledge a console write", "error", err)
+	return fmt.Errorf("%w: Kafka did not acknowledge the write (it may or may not have been written): %s", ErrUpstream, oneLine(err.Error()))
+}
+
+// withoutURL drops the address of a failed request from the error: it is the endpoint's, not
+// something to show, and the log has it.
+func withoutURL(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return ue.Err
+	}
+	return err
+}
+
+// oneLine returns s on a single line, at most 300 runes: Confluent's own words, kept short.
+func oneLine(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if r := []rune(s); len(r) > 300 {
+		s = string(r[:300]) + "…"
+	}
+	return s
+}
+
+func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
+
+// consoleHandler wraps a console handler so that it answers 503 when the control task was not
+// given what the console needs (which only a test or a misconfigured task lacks).
+func (s *Service) consoleHandler(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.consoleReady() {
+			writeError(w, http.StatusServiceUnavailable, errors.New("the inventory console is not configured"))
+			return
+		}
+		h(w, r)
+	}
+}
+
+func (s *Service) handleSelect(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, s.SelectPosition())
+}
+
+func (s *Service) handleInventoryQuery(w http.ResponseWriter, r *http.Request) {
+	var p Position
+	if !decode(w, r, &p) {
+		return
+	}
+	res, err := s.QueryPosition(r.Context(), p)
+	if err != nil {
+		s.writeConsoleError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Service) handleAdjust(w http.ResponseWriter, r *http.Request) {
+	var req AdjustRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	res, err := s.AdjustPosition(r.Context(), req)
+	if err != nil {
+		s.writeConsoleError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// writeConsoleError answers with the error's status. A request whose browser has gone gets
+// nothing, as for the charts. A refused rate says when to come back.
+func (s *Service) writeConsoleError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, context.Canceled) && r.Context().Err() != nil {
+		return
+	}
+	code := statusFor(err)
+	if code == http.StatusTooManyRequests {
+		w.Header().Set("Retry-After", "1")
+	}
+	writeError(w, code, err)
+}
