@@ -26,13 +26,15 @@ It is a [Launchpad](../launchpad/README.md) demo. Launch it from Launchpad and o
    - The charts show p50, p95 and p99 per second for 5, 15 or 60 minutes.
    - A few percent of queries ask for SKUs that do not exist.
 5. **Reported by Confluent** shows the table's compute, scanned bytes and storage from the Metrics API. It is usage, not latency, and arrives minutes late.
-6. **Inventory console**: read-after-write of one position. It needs the catalogue loaded.
-   - **Select** picks a random store and SKU that the catalogue stocks.
-   - **Query** reads the position's quantity from the table by primary key, and shows the latency.
-   - **Sell** and **Stock** write the quantity minus or plus 1 to Kafka. The result shows the quantity read, the quantity written, the acknowledgement time, the partition and the offset.
-   - Query again to see the table reflect the write. A read right after a write may still return the old quantity: that lag is what the demo shows.
+6. **Inventory console**: read-after-write of one position. It needs the catalogue loaded. Click **Console** in the left rail, then:
+   1. **Select** picks a random store and SKU that the catalogue stocks. The SKU and location ID show large.
+   2. **Query** reads the position's quantity from the table by primary key. It shows the quantity, the time and the latency.
+   3. **Sell 1** or **Stock 1** writes the quantity minus or plus 1 to Kafka. The result shows the quantity read, the quantity written, the acknowledgement time, the partition and the offset. The quantity from step 2 does not change: it is marked "Changed since this query".
+   4. **Query** again to see the table reflect the write. A read right after a write may still return the old quantity: that lag is what the demo shows.
+   - A list under the buttons keeps the last 8 results for the position.
    - Sell at 0 and Stock at 500 are refused. At most 5 adjustments per second.
-   - The API is `POST /api/inventory/select|query|adjust` (see the design doc). The page does not have these buttons yet.
+   - The first Sell or Stock after the control task starts takes longer, because it connects to Kafka.
+   - The API is `POST /api/inventory/select|query|adjust` (see the design doc).
 
 - Nothing starts by itself.
 - The query tasks measure latency from request sent to answer fully read.

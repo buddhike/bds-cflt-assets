@@ -327,6 +327,36 @@ Rules of Sell and Stock, after the table is read:
 * A write that gets no acknowledgement in time returns 504 or 502 and says the record **may or may not** have been written. Query shows what the table has. The write is an absolute quantity, so a retry is harmless.
 * The browser cannot raise any of these. The console works only while the table is ACTIVE.
 
+### In the page
+
+The panel is the **Console** item of the left rail. It opens a drawer, as **Metrics** does, and one drawer is open at a time. `frontend/src/InventoryPanel.svelte` holds the flow. `frontend/src/api.js` makes the three calls.
+
+Which buttons work:
+
+| Button | On when |
+|---|---|
+| Select | No request is running. |
+| Query, Sell 1, Stock 1 | A position is selected, the table is ACTIVE and no request is running. The reason shows under the buttons. |
+
+What the panel shows, and what it never claims:
+
+| Shown | Rule |
+|---|---|
+| Selected SKU and location ID | Large, monospace, labelled. Select clears the quantity, the last write and the history. |
+| Quantity in the table | Set by a Query only, with its time and latency. A write never changes it. `found: false` shows "Not found", not 0. |
+| "Changed since this query" | After an acknowledged write, until the next Query. |
+| "May have changed since this query" | After a write that ended without an answer (502, 504 or no connection). |
+| Last write | "Sell: read 10, wrote 9", the acknowledgement time, the partition, the offset and the server's `note`. |
+| A Query after a write | Says whether the table returned the quantity read before the write or the one written. It adds how long after Kafka's acknowledgement the table answered (the control task's clock). It states what the table returned, not why. |
+| History | The last 8 results of the position, newest first, in memory only. Select empties it. A failed request adds no row. |
+| Errors | A danger notice that keeps the last good values. A 429 is a warning, "Wait a moment". |
+
+* After a write of unknown outcome, later Queries are not compared with an older write: the unknown write may have landed after it. The next acknowledged write ends that.
+* The first write after the control task starts is slower. While a write runs the panel says so. A slow acknowledgement is shown as a number, never as an error.
+* The server's error text is shown as written, with the first letter capitalised. A 400, 404 or 409 reads "refused", anything else "failed".
+* The page keeps nothing in the browser (no `localStorage`) and renders server text as text only.
+* When a request ends, focus returns to the button used, because all four buttons are off while it runs.
+
 ## Queries and what is measured
 
 ```sql
