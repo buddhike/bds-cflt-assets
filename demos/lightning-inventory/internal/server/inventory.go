@@ -40,6 +40,9 @@ const (
 	MaxLookupsPerSec = 20
 	// InventoryTimeout bounds one console request, the wait to be served included.
 	InventoryTimeout = 10 * time.Second
+	// minWorkBudget is the least time an adjustment must have left, once it has its turn, to be
+	// worth starting: a read and a write need about this. It is at most a tenth of the timeout.
+	minWorkBudget = time.Second
 	// maxConsoleBody is the largest body a console route reads. The longest request is a few
 	// hundred bytes.
 	maxConsoleBody = 4 << 10
@@ -88,6 +91,9 @@ type consoleState struct {
 	adjust  *tokenBucket
 	lookup  *tokenBucket
 	timeout time.Duration
+	// minBudget is the least time left, once an adjustment has its turn, for it to start; at
+	// most a tenth of the timeout (see Service.minBudget).
+	minBudget time.Duration
 	// slot holds one token while an adjustment runs, so that two adjustments never interleave
 	// their read-modify-write cycles. That is all it does. It does not make a result right: the
 	// table lags, so two clicks inside the lag both read the old quantity and write the same
@@ -98,10 +104,11 @@ type consoleState struct {
 
 func newConsoleState(now time.Time) consoleState {
 	return consoleState{
-		adjust:  newTokenBucket(MaxAdjustmentsPerSec, MaxAdjustmentsPerSec, now),
-		lookup:  newTokenBucket(MaxLookupsPerSec, MaxLookupsPerSec, now),
-		timeout: InventoryTimeout,
-		slot:    make(chan struct{}, 1),
+		adjust:    newTokenBucket(MaxAdjustmentsPerSec, MaxAdjustmentsPerSec, now),
+		lookup:    newTokenBucket(MaxLookupsPerSec, MaxLookupsPerSec, now),
+		timeout:   InventoryTimeout,
+		minBudget: minWorkBudget,
+		slot:      make(chan struct{}, 1),
 	}
 }
 
@@ -210,6 +217,12 @@ func (s *Service) requireActiveTable() error {
 	return nil
 }
 
+// minBudget is the least time that must be left after an adjustment gets its turn: a second, or a
+// tenth of the timeout if that is less.
+func (s *Service) minBudget() time.Duration {
+	return min(s.console.minBudget, s.console.timeout/10)
+}
+
 func tooMany(what string) error {
 	return fmt.Errorf("%w: %s; wait a moment", ErrTooMany, what)
 }
@@ -281,6 +294,18 @@ func (s *Service) AdjustPosition(ctx context.Context, req AdjustRequest) (Adjust
 		// may ask again at once.
 		slog.Info("A console adjustment gave up waiting for another to finish", "timeout", s.console.timeout.String())
 		return AdjustResult{}, tooMany("another adjustment is still running")
+	}
+	// With the browser gone and the turn free, both cases of the select were ready and Go picks
+	// one at random: a request whose browser has left starts nothing, whichever it picked.
+	if err := ctx.Err(); err != nil {
+		return AdjustResult{}, err
+	}
+	// A turn that came with almost no time left cannot finish a read and a write, and a write that
+	// is started and then cut off at the deadline is the worst answer there is ("may or may not").
+	// It is the same busy answer as a turn that never came, and nothing has been read yet.
+	if left := time.Until(deadline); left < s.minBudget() {
+		slog.Info("A console adjustment had too little time left to start", "left", left.Round(time.Millisecond).String(), "timeout", s.console.timeout.String())
+		return AdjustResult{}, tooMany("there was too little time left to start")
 	}
 	// It has its turn: from here on the read and the write are not tied to the browser.
 	ctx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)

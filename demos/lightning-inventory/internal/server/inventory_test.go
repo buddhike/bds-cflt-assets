@@ -1310,3 +1310,104 @@ func TestAdjustReturnsAtItsTimeoutWhenKafkaIgnoresTheContext(t *testing.T) {
 		t.Fatal("the next adjustment waited behind the one that timed out")
 	}
 }
+
+// A request whose browser has already left starts nothing. With the turn free both cases of the
+// wait are ready, and Go picks one at random, so one call proves nothing: it is run many times.
+func TestAPreCancelledBrowserStartsNothing(t *testing.T) {
+	c := newConsole(t)
+	c.s.console.adjust = newTokenBucket(100000, 100000, *c.clock)
+	c.table.put(c.sku, c.loc, 400)
+	for i := 0; i < 400; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := c.s.AdjustPosition(ctx, AdjustRequest{SKU: c.sku, LocationID: c.loc, Action: ActionSell}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("call %d: %v", i, err)
+		}
+	}
+	if n := c.table.lookupCount(); n != 0 {
+		t.Fatalf("a browser that had left made %d reads of the table in 400 calls", n)
+	}
+	if w := c.w.all(); len(w) != 0 {
+		t.Fatalf("a browser that had left made %d writes in 400 calls", len(w))
+	}
+	// and no turn was left taken
+	if rec := within(t, 5*time.Second, func() *httptest.ResponseRecorder { return c.adjust("sell") }); rec.Code != 200 {
+		t.Fatalf("the next adjustment: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// A turn that comes with almost no time left is the busy answer, and nothing has been read: an
+// adjustment started with too little time ends cut off at the deadline, which is the worst answer
+// ("may or may not have been written"). With time to spare the same turn is served.
+func TestATurnWithTooLittleTimeLeftIsBusy(t *testing.T) {
+	for name, tc := range map[string]struct {
+		releaseAfter time.Duration
+		status       int
+	}{
+		"turn at 94 % of the time": {940 * time.Millisecond, 429},
+		"turn at half the time":    {500 * time.Millisecond, 200},
+	} {
+		c := newConsole(t)
+		c.s.console.timeout = time.Second // at least a tenth of it must be left: 100 ms
+		c.table.put(c.sku, c.loc, 10)
+		c.s.console.slot <- struct{}{} // another adjustment holds the turn
+		start := time.Now()
+		got := make(chan *httptest.ResponseRecorder, 1)
+		go func() { got <- c.adjust("sell") }()
+		time.Sleep(tc.releaseAfter - time.Since(start))
+		<-c.s.console.slot
+		rec := within(t, 5*time.Second, func() *httptest.ResponseRecorder { return <-got })
+		if rec.Code != tc.status {
+			t.Errorf("%s: %d %s", name, rec.Code, rec.Body.String())
+			continue
+		}
+		if tc.status == 429 {
+			if !strings.Contains(rec.Body.String(), "too little time left") || rec.Header().Get("Retry-After") != "1" {
+				t.Errorf("%s: %v %s", name, rec.Header(), rec.Body.String())
+			}
+			if n := c.table.lookupCount(); n != 0 || len(c.w.all()) != 0 {
+				t.Errorf("%s: %d reads and %d writes after a busy answer", name, n, len(c.w.all()))
+			}
+		} else if w := c.w.all(); len(w) != 1 || w[0].quantity != 9 {
+			t.Errorf("%s: written %v", name, w)
+		}
+	}
+}
+
+// The whole request has one deadline, from its own start: the wait for the turn and the work
+// share it. The adjustment ahead of this one gives up its turn at 60 % of the time, and this one's
+// look-up then blocks until its context ends, which must be at 100 % of the time, not at 160 %
+// (a fresh timeout started when the turn came).
+func TestTheWaitAndTheWorkShareOneDeadline(t *testing.T) {
+	const timeout = 500 * time.Millisecond
+	c := newConsole(t)
+	c.s.console.timeout = timeout
+	c.s.console.adjust = newTokenBucket(1000, 1000, *c.clock)
+	c.table.put(c.sku, c.loc, 10)
+	c.table.ctxErr = true
+	started := make(chan struct{})
+	c.table.onLookup = func(ctx context.Context, n int) {
+		switch n {
+		case 1: // the adjustment ahead holds its turn for 60 % of the time, whatever its context says
+			close(started)
+			time.Sleep(timeout * 6 / 10)
+		case 2: // this one waits for its context to end
+			<-ctx.Done()
+		}
+	}
+	first := make(chan *httptest.ResponseRecorder, 1)
+	go func() { first <- c.adjust("sell") }()
+	<-started
+	start := time.Now()
+	rec := within(t, 5*time.Second, func() *httptest.ResponseRecorder { return c.adjust("sell") })
+	took := time.Since(start)
+	if rec.Code != 504 {
+		t.Fatalf("%d %s", rec.Code, rec.Body.String())
+	}
+	if took < timeout*9/10 || took > timeout*13/10 {
+		t.Fatalf("the request took %v, want about the %v timeout from its own start (a timeout restarted at the turn would be about %v)", took, timeout, timeout*16/10)
+	}
+	if rec := within(t, 5*time.Second, func() *httptest.ResponseRecorder { return <-first }); rec.Code != 200 {
+		t.Fatalf("the adjustment ahead: %d %s", rec.Code, rec.Body.String())
+	}
+}
