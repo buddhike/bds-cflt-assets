@@ -45,7 +45,7 @@ Three ECS services run one image:
 
 - Terraform creates the table (`confluent_rtce_topic`) and removes it on destroy. There is no Launchpad shutdown hook.
 - The control task only reads the table's status. It shows it and keeps the loads off until the table is active.
-- Five Confluent service accounts keep each task to what it uses. See "Confluent permissions" in the design doc.
+- Six Confluent service accounts keep each task to what it uses. See "Confluent permissions" in the design doc.
 
 ## The image
 

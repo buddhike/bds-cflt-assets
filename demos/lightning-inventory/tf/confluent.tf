@@ -50,7 +50,7 @@ data "confluent_schema_registry_cluster" "demo" {
   depends_on = [confluent_kafka_cluster.demo]
 }
 
-# Five service accounts, so that no task holds more than it uses. All are scoped to this
+# Six service accounts, so that no task holds more than it uses. All are scoped to this
 # demo's environment, which holds nothing else.
 #
 #   provisioner  creates the topic and the schema. Its keys are used by Terraform only: they
@@ -62,6 +62,11 @@ data "confluent_schema_registry_cluster" "demo" {
 #                changes nothing.
 #   status       CloudClusterAdmin on the cluster: the control task reads the table's status
 #                with its Global key, and never writes (the client only GETs).
+#   console      the control task's own account for the read-after-write panel (Select,
+#                Query, Sell, Stock), which runs inside a request: DeveloperWrite on the
+#                topic (a Kafka key), DeveloperRead on the topic and on Schema Registry (a
+#                Global key). The same roles as producer and query, in an account of their
+#                own, so that no worker's key is ever given to the control task.
 #
 # The Lightning Table itself is created by the provider's own credentials (the launching
 # user's Cloud API key), not by any of these.
@@ -88,6 +93,11 @@ resource "confluent_service_account" "control" {
 resource "confluent_service_account" "status" {
   display_name = "${local.name}-status-${confluent_environment.demo.id}"
   description  = "Lightning inventory demo: the control task reading the table's status"
+}
+
+resource "confluent_service_account" "console" {
+  display_name = "${local.name}-console-${confluent_environment.demo.id}"
+  description  = "Lightning inventory demo: the control task's read-after-write panel (Query, Sell, Stock)"
 }
 
 resource "confluent_role_binding" "provisioner" {
@@ -117,6 +127,28 @@ resource "confluent_role_binding" "query_read" {
 # registry holds one schema, so every subject is that one.
 resource "confluent_role_binding" "query_schema_read" {
   principal   = "User:${confluent_service_account.query.id}"
+  role_name   = "DeveloperRead"
+  crn_pattern = "${data.confluent_schema_registry_cluster.demo.resource_name}/subject=*"
+}
+
+# The console writes one position at a time (Sell, Stock) and reads one back (Query), with the
+# roles the producers and the query tasks have. They are bound to a separate account so that
+# the control task never holds the producers' Kafka key or the query tasks' Global key.
+resource "confluent_role_binding" "console_write" {
+  principal   = "User:${confluent_service_account.console.id}"
+  role_name   = "DeveloperWrite"
+  crn_pattern = local.topic_crn
+}
+
+resource "confluent_role_binding" "console_read" {
+  principal   = "User:${confluent_service_account.console.id}"
+  role_name   = "DeveloperRead"
+  crn_pattern = local.topic_crn
+}
+
+# As for the query account: the query docs name DeveloperRead on the Schema Registry cluster.
+resource "confluent_role_binding" "console_schema_read" {
+  principal   = "User:${confluent_service_account.console.id}"
   role_name   = "DeveloperRead"
   crn_pattern = "${data.confluent_schema_registry_cluster.demo.resource_name}/subject=*"
 }
@@ -212,6 +244,31 @@ resource "confluent_api_key" "producer_kafka" {
   depends_on = [confluent_role_binding.producer_write]
 }
 
+# The console's Kafka key, to write a position (Sell, Stock). Like the producers', a
+# cluster-scoped key: it has the roles of the console account, which write the topic only.
+resource "confluent_api_key" "console_kafka" {
+  display_name = "${local.name}-console-kafka"
+  description  = "The control task writing one position at a time to the topic"
+
+  owner {
+    id          = confluent_service_account.console.id
+    api_version = confluent_service_account.console.api_version
+    kind        = confluent_service_account.console.kind
+  }
+
+  managed_resource {
+    id          = confluent_kafka_cluster.demo.id
+    api_version = confluent_kafka_cluster.demo.api_version
+    kind        = confluent_kafka_cluster.demo.kind
+
+    environment {
+      id = confluent_environment.demo.id
+    }
+  }
+
+  depends_on = [confluent_role_binding.console_write]
+}
+
 # A Global API key: the one credential the Lightning Table's query endpoint accepts
 # (docs.confluent.io/cloud/current/lightning-tables/query/api.html). It grants nothing by
 # itself: it has the roles of the query service account, which are read-only.
@@ -232,6 +289,28 @@ resource "confluent_api_key" "query_global" {
   }
 
   depends_on = [confluent_role_binding.query_read, confluent_role_binding.query_schema_read]
+}
+
+# The console's Global key, to look a position up in the Lightning Table (Query, and the read
+# of Sell and Stock). Like the query tasks', it grants nothing by itself: it has the roles of
+# the console account.
+resource "confluent_api_key" "console_global" {
+  display_name = "${local.name}-console-global"
+  description  = "The control task looking one position up in the Lightning Table"
+
+  owner {
+    id          = confluent_service_account.console.id
+    api_version = confluent_service_account.console.api_version
+    kind        = confluent_service_account.console.kind
+  }
+
+  managed_resource {
+    id          = "global"
+    api_version = "global/v1"
+    kind        = "Global"
+  }
+
+  depends_on = [confluent_role_binding.console_read, confluent_role_binding.console_schema_read]
 }
 
 # A Global API key to read the table's status. It grants nothing by itself: it has the roles
@@ -281,7 +360,10 @@ resource "time_sleep" "wait_for_provisioner_keys" {
 # The same wait for the keys the tasks use, which are created after the topic (their roles
 # are scoped to it). The control and worker services start after it.
 resource "time_sleep" "wait_for_app_keys" {
-  depends_on      = [confluent_api_key.producer_kafka, confluent_api_key.query_global, confluent_api_key.status_global, confluent_api_key.control_cloud]
+  depends_on = [
+    confluent_api_key.producer_kafka, confluent_api_key.query_global, confluent_api_key.status_global,
+    confluent_api_key.control_cloud, confluent_api_key.console_kafka, confluent_api_key.console_global,
+  ]
   create_duration = "30s"
 }
 

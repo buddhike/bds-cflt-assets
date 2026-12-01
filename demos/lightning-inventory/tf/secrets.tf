@@ -37,5 +37,11 @@ resource "aws_secretsmanager_secret_version" "demo" {
     STATUS_API_SECRET = confluent_api_key.status_global.secret
     CLOUD_API_KEY     = confluent_api_key.control_cloud.id
     CLOUD_API_SECRET  = confluent_api_key.control_cloud.secret
+    # The console's own keys (the control task only), apart from the producers' and the
+    # query tasks' above.
+    CONSOLE_KAFKA_API_KEY     = confluent_api_key.console_kafka.id
+    CONSOLE_KAFKA_API_SECRET  = confluent_api_key.console_kafka.secret
+    CONSOLE_GLOBAL_API_KEY    = confluent_api_key.console_global.id
+    CONSOLE_GLOBAL_API_SECRET = confluent_api_key.console_global.secret
   })
 }

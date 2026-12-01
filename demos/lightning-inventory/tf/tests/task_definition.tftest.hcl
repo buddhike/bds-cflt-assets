@@ -129,6 +129,11 @@ override_resource {
   values = { id = "sa-control", api_version = "iam/v2", kind = "ServiceAccount" }
 }
 
+override_resource {
+  target = confluent_service_account.console
+  values = { id = "sa-console", api_version = "iam/v2", kind = "ServiceAccount" }
+}
+
 variables {
   aws_region                 = "us-east-1"
   launchpad_tags             = { "launchpad:managed" = "true", "launchpad:demo" = "lightning-inventory" }
@@ -186,8 +191,36 @@ run "task_definitions" {
   }
 
   assert {
-    condition     = toset([for s in jsondecode(aws_ecs_task_definition.role["control"].container_definitions)[0].secrets : s.name]) == toset(["LIGHTNING_ACCESS_TOKEN", "LIGHTNING_WORKER_TOKEN", "LIGHTNING_STATUS_API_KEY", "LIGHTNING_STATUS_API_SECRET", "LIGHTNING_CLOUD_API_KEY", "LIGHTNING_CLOUD_API_SECRET"])
-    error_message = "the control task holds the two tokens, the status key (CloudClusterAdmin) and the read-only Cloud key, no query Global or Kafka key"
+    condition     = toset([for s in jsondecode(aws_ecs_task_definition.role["control"].container_definitions)[0].secrets : s.name]) == toset(["LIGHTNING_ACCESS_TOKEN", "LIGHTNING_WORKER_TOKEN", "LIGHTNING_STATUS_API_KEY", "LIGHTNING_STATUS_API_SECRET", "LIGHTNING_CLOUD_API_KEY", "LIGHTNING_CLOUD_API_SECRET", "LIGHTNING_CONSOLE_KAFKA_API_KEY", "LIGHTNING_CONSOLE_KAFKA_API_SECRET", "LIGHTNING_CONSOLE_GLOBAL_API_KEY", "LIGHTNING_CONSOLE_GLOBAL_API_SECRET"])
+    error_message = "the control task holds the two tokens, the status key (CloudClusterAdmin), the read-only Cloud key and the console's two keys, and no producer or query key"
+  }
+
+  # Each task's keys are the keys of its own account: the secret a name is injected from is
+  # the one that account's key is stored in.
+  assert {
+    condition = alltrue([
+      for role, names in {
+        control  = { LIGHTNING_CONSOLE_KAFKA_API_KEY = "CONSOLE_KAFKA_API_KEY", LIGHTNING_CONSOLE_KAFKA_API_SECRET = "CONSOLE_KAFKA_API_SECRET", LIGHTNING_CONSOLE_GLOBAL_API_KEY = "CONSOLE_GLOBAL_API_KEY", LIGHTNING_CONSOLE_GLOBAL_API_SECRET = "CONSOLE_GLOBAL_API_SECRET", LIGHTNING_STATUS_API_KEY = "STATUS_API_KEY", LIGHTNING_STATUS_API_SECRET = "STATUS_API_SECRET", LIGHTNING_CLOUD_API_KEY = "CLOUD_API_KEY", LIGHTNING_CLOUD_API_SECRET = "CLOUD_API_SECRET" }
+        producer = { LIGHTNING_KAFKA_API_KEY = "KAFKA_API_KEY", LIGHTNING_KAFKA_API_SECRET = "KAFKA_API_SECRET" }
+        query    = { LIGHTNING_GLOBAL_API_KEY = "GLOBAL_API_KEY", LIGHTNING_GLOBAL_API_SECRET = "GLOBAL_API_SECRET" }
+        } : alltrue([
+          for s in jsondecode(aws_ecs_task_definition.role[role].container_definitions)[0].secrets : !contains(keys(names), s.name) || endswith(s.valueFrom, ":${names[s.name]}::")
+      ])
+    ])
+    error_message = "a task is given a key from another account's secret"
+  }
+
+  # The secret holds each key of its own account.
+  assert {
+    condition = (
+      jsondecode(nonsensitive(aws_secretsmanager_secret_version.demo.secret_string)).CONSOLE_KAFKA_API_KEY == confluent_api_key.console_kafka.id
+      && jsondecode(nonsensitive(aws_secretsmanager_secret_version.demo.secret_string)).CONSOLE_GLOBAL_API_KEY == confluent_api_key.console_global.id
+      && jsondecode(nonsensitive(aws_secretsmanager_secret_version.demo.secret_string)).KAFKA_API_KEY == confluent_api_key.producer_kafka.id
+      && jsondecode(nonsensitive(aws_secretsmanager_secret_version.demo.secret_string)).GLOBAL_API_KEY == confluent_api_key.query_global.id
+      && confluent_api_key.console_kafka.id != confluent_api_key.producer_kafka.id
+      && confluent_api_key.console_global.id != confluent_api_key.query_global.id
+    )
+    error_message = "the console's keys are not the producers' or the query tasks' keys"
   }
 
   assert {
@@ -201,8 +234,16 @@ run "task_definitions" {
   }
 
   assert {
-    condition     = { for e in jsondecode(aws_ecs_task_definition.role["producer"].container_definitions)[0].environment : e.name => e.value }["LIGHTNING_LOCATIONS_PER_SKU"] == { for e in jsondecode(aws_ecs_task_definition.role["query"].container_definitions)[0].environment : e.name => e.value }["LIGHTNING_LOCATIONS_PER_SKU"]
-    error_message = "producers and query tasks must agree on the catalogue"
+    condition     = { for e in jsondecode(aws_ecs_task_definition.role["control"].container_definitions)[0].environment : e.name => e.value }["LIGHTNING_VALUE_SCHEMA_ID"] == "100001" && { for e in jsondecode(aws_ecs_task_definition.role["control"].container_definitions)[0].environment : e.name => e.value }["LIGHTNING_KAFKA_BOOTSTRAP"] == "pkc-1.us-east-1.aws.confluent.cloud:9092"
+    error_message = "the console encodes with the schema Terraform registered, as the producers do, and connects to the cluster's bootstrap"
+  }
+
+  assert {
+    condition = (
+      { for e in jsondecode(aws_ecs_task_definition.role["producer"].container_definitions)[0].environment : e.name => e.value }["LIGHTNING_LOCATIONS_PER_SKU"] == { for e in jsondecode(aws_ecs_task_definition.role["query"].container_definitions)[0].environment : e.name => e.value }["LIGHTNING_LOCATIONS_PER_SKU"]
+      && { for e in jsondecode(aws_ecs_task_definition.role["control"].container_definitions)[0].environment : e.name => e.value }["LIGHTNING_LOCATIONS_PER_SKU"] == { for e in jsondecode(aws_ecs_task_definition.role["query"].container_definitions)[0].environment : e.name => e.value }["LIGHTNING_LOCATIONS_PER_SKU"]
+    )
+    error_message = "producers, query tasks and the control task must agree on the catalogue"
   }
 }
 
@@ -306,6 +347,11 @@ run "topic_and_schema" {
     condition     = length(confluent_api_key.control_cloud.managed_resource) == 0 && length(confluent_api_key.producer_kafka.managed_resource) == 1
     error_message = "the control key is a Cloud key (no managed resource); the producers' is a cluster key"
   }
+
+  assert {
+    condition     = confluent_api_key.console_global.managed_resource[0].id == "global" && confluent_api_key.console_global.managed_resource[0].kind == "Global" && length(confluent_api_key.console_kafka.managed_resource) == 1 && confluent_api_key.console_kafka.managed_resource[0].id == "lkc-1" && confluent_api_key.console_kafka.managed_resource[0].kind == "Cluster"
+    error_message = "the console reads with a Global API key and writes with a cluster-scoped Kafka key, as the query tasks and the producers do"
+  }
 }
 
 run "lightning_table_is_terraforms" {
@@ -332,7 +378,7 @@ run "service_accounts_are_split" {
   }
 
   assert {
-    condition     = alltrue([for b in [confluent_role_binding.producer_write, confluent_role_binding.query_read, confluent_role_binding.query_schema_read, confluent_role_binding.control_metrics] : !contains(["EnvironmentAdmin", "CloudClusterAdmin", "OrganizationAdmin", "ResourceOwner"], b.role_name)])
+    condition     = alltrue([for b in [confluent_role_binding.producer_write, confluent_role_binding.query_read, confluent_role_binding.query_schema_read, confluent_role_binding.control_metrics, confluent_role_binding.console_write, confluent_role_binding.console_read, confluent_role_binding.console_schema_read] : !contains(["EnvironmentAdmin", "CloudClusterAdmin", "OrganizationAdmin", "ResourceOwner"], b.role_name)])
     error_message = "no task's service account but the status account may hold an administrator role"
   }
 
@@ -347,12 +393,21 @@ run "service_accounts_are_split" {
   }
 
   assert {
+    condition = (
+      confluent_role_binding.console_write.principal == "User:sa-console" && confluent_role_binding.console_write.role_name == "DeveloperWrite" && endswith(confluent_role_binding.console_write.crn_pattern, "/topic=inventory_positions")
+      && confluent_role_binding.console_read.principal == "User:sa-console" && confluent_role_binding.console_read.role_name == "DeveloperRead" && endswith(confluent_role_binding.console_read.crn_pattern, "/topic=inventory_positions")
+      && confluent_role_binding.console_schema_read.principal == "User:sa-console" && confluent_role_binding.console_schema_read.role_name == "DeveloperRead" && endswith(confluent_role_binding.console_schema_read.crn_pattern, "/subject=*")
+    )
+    error_message = "the console may write the topic, and read the topic and Schema Registry, like the producers and the query tasks, in an account of its own"
+  }
+
+  assert {
     condition     = confluent_role_binding.status_cluster_admin.principal == "User:sa-status" && confluent_role_binding.status_cluster_admin.role_name == "CloudClusterAdmin" && confluent_role_binding.status_cluster_admin.crn_pattern == confluent_kafka_cluster.demo.rbac_crn && confluent_role_binding.control_metrics.principal == "User:sa-control" && confluent_role_binding.control_metrics.role_name == "MetricsViewer" && confluent_role_binding.control_metrics.crn_pattern == confluent_kafka_cluster.demo.rbac_crn
     error_message = "the status account holds the one administrator role, on the cluster, to read the table's status; the control account reads the cluster's metrics and changes nothing"
   }
 
   assert {
-    condition     = confluent_api_key.producer_kafka.owner[0].id == "sa-producer" && confluent_api_key.query_global.owner[0].id == "sa-query" && confluent_api_key.status_global.owner[0].id == "sa-status" && confluent_api_key.control_cloud.owner[0].id == "sa-control" && confluent_api_key.provisioner_kafka.owner[0].id == "sa-provisioner" && confluent_api_key.provisioner_schema_registry.owner[0].id == "sa-provisioner"
+    condition     = confluent_api_key.producer_kafka.owner[0].id == "sa-producer" && confluent_api_key.query_global.owner[0].id == "sa-query" && confluent_api_key.status_global.owner[0].id == "sa-status" && confluent_api_key.control_cloud.owner[0].id == "sa-control" && confluent_api_key.console_kafka.owner[0].id == "sa-console" && confluent_api_key.console_global.owner[0].id == "sa-console" && confluent_api_key.provisioner_kafka.owner[0].id == "sa-provisioner" && confluent_api_key.provisioner_schema_registry.owner[0].id == "sa-provisioner"
     error_message = "each key belongs to its own service account"
   }
 }

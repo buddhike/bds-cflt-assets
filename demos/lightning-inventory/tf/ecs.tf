@@ -1,7 +1,9 @@
 # Three ECS services run the one image, by LIGHTNING_ROLE:
 #
 #   control   the UI and the API; it reads the Lightning Table's status and the usage metrics
-#             and changes nothing. One task, behind the load balancer on port 8080.
+#             and changes nothing but one position at a time: the console's Sell and Stock write
+#             a record to the topic, and its Query reads one position from the table, with the
+#             console service account's own keys. One task, behind the load balancer on port 8080.
 #   producer  the live events and the one-off load of the catalogue. Scales out on CPU.
 #   query     the query load, and the latency metrics to CloudWatch. Scales out on CPU.
 #
@@ -24,6 +26,7 @@ locals {
     "ACCESS_TOKEN", "WORKER_TOKEN", "KAFKA_API_KEY", "KAFKA_API_SECRET",
     "GLOBAL_API_KEY", "GLOBAL_API_SECRET", "STATUS_API_KEY", "STATUS_API_SECRET",
     "CLOUD_API_KEY", "CLOUD_API_SECRET",
+    "CONSOLE_KAFKA_API_KEY", "CONSOLE_KAFKA_API_SECRET", "CONSOLE_GLOBAL_API_KEY", "CONSOLE_GLOBAL_API_SECRET",
   ] : k => "${local.secret_arn}:${k}::" }
 
   # A private package needs the registry's credentials.
@@ -41,6 +44,11 @@ locals {
     { name = "LIGHTNING_KAFKA_CLUSTER_ID", value = confluent_kafka_cluster.demo.id },
     { name = "LIGHTNING_TOPIC", value = local.topic },
     { name = "LIGHTNING_METRICS_NAMESPACE", value = local.metrics_namespace },
+    # The console writes a position and checks one against the catalogue, so control is told
+    # what the producers are: where Kafka is, the schema to encode with, and the catalogue.
+    { name = "LIGHTNING_KAFKA_BOOTSTRAP", value = replace(confluent_kafka_cluster.demo.bootstrap_endpoint, "SASL_SSL://", "") },
+    { name = "LIGHTNING_VALUE_SCHEMA_ID", value = tostring(confluent_schema.inventory_value.schema_identifier) },
+    { name = "LIGHTNING_LOCATIONS_PER_SKU", value = tostring(var.locations_per_sku) },
   ]
   control_secrets = [
     { name = "LIGHTNING_ACCESS_TOKEN", valueFrom = local.from_secret["ACCESS_TOKEN"] },
@@ -49,6 +57,10 @@ locals {
     { name = "LIGHTNING_STATUS_API_SECRET", valueFrom = local.from_secret["STATUS_API_SECRET"] },
     { name = "LIGHTNING_CLOUD_API_KEY", valueFrom = local.from_secret["CLOUD_API_KEY"] },
     { name = "LIGHTNING_CLOUD_API_SECRET", valueFrom = local.from_secret["CLOUD_API_SECRET"] },
+    { name = "LIGHTNING_CONSOLE_KAFKA_API_KEY", valueFrom = local.from_secret["CONSOLE_KAFKA_API_KEY"] },
+    { name = "LIGHTNING_CONSOLE_KAFKA_API_SECRET", valueFrom = local.from_secret["CONSOLE_KAFKA_API_SECRET"] },
+    { name = "LIGHTNING_CONSOLE_GLOBAL_API_KEY", valueFrom = local.from_secret["CONSOLE_GLOBAL_API_KEY"] },
+    { name = "LIGHTNING_CONSOLE_GLOBAL_API_SECRET", valueFrom = local.from_secret["CONSOLE_GLOBAL_API_SECRET"] },
   ]
 
   producer_env = [

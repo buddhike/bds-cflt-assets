@@ -69,6 +69,15 @@ type Config struct {
 	// CloudAPIKey is the control task's Cloud key: Confluent's usage metrics, read-only.
 	CloudAPIKey    string
 	CloudAPISecret string
+
+	// The console's keys are the control task's, for the read-after-write panel (Select,
+	// Query, Sell, Stock) that runs inside a request. They belong to the console service
+	// account, which no other task uses: the Kafka key has DeveloperWrite on the topic, the
+	// Global key DeveloperRead on the topic and on Schema Registry.
+	ConsoleKafkaAPIKey     string
+	ConsoleKafkaAPISecret  string
+	ConsoleGlobalAPIKey    string
+	ConsoleGlobalAPISecret string
 }
 
 // LogValue keeps secrets out of logs.
@@ -145,6 +154,7 @@ func Load(getenv func(string) string) (Config, error) {
 	both := []string{RoleProducer, RoleQuery}
 	all := []string{RoleControl, RoleProducer, RoleQuery}
 	ctlQ := []string{RoleControl, RoleQuery}
+	ctlP := []string{RoleControl, RoleProducer}
 
 	c := Config{
 		Role:      role,
@@ -156,11 +166,13 @@ func Load(getenv func(string) string) (Config, error) {
 		EnvironmentID:  req("LIGHTNING_ENVIRONMENT_ID", ctlQ...),
 		KafkaClusterID: req("LIGHTNING_KAFKA_CLUSTER_ID", ctlQ...),
 
-		KafkaBootstrap:  req("LIGHTNING_KAFKA_BOOTSTRAP", RoleProducer),
-		KafkaAPIKey:     req("LIGHTNING_KAFKA_API_KEY", RoleProducer),
-		KafkaAPISecret:  req("LIGHTNING_KAFKA_API_SECRET", RoleProducer),
-		ValueSchemaID:   0,
-		LocationsPerSKU: intv("LIGHTNING_LOCATIONS_PER_SKU", catalog.DefaultLocationsPerSKU, both...),
+		// Control writes single positions (the console), so it knows where Kafka is.
+		KafkaBootstrap: req("LIGHTNING_KAFKA_BOOTSTRAP", ctlP...),
+		KafkaAPIKey:    req("LIGHTNING_KAFKA_API_KEY", RoleProducer),
+		KafkaAPISecret: req("LIGHTNING_KAFKA_API_SECRET", RoleProducer),
+		ValueSchemaID:  0,
+		// Every role knows the catalogue: control checks that a position is in it.
+		LocationsPerSKU: intv("LIGHTNING_LOCATIONS_PER_SKU", catalog.DefaultLocationsPerSKU, all...),
 
 		MetricsNamespace: req("LIGHTNING_METRICS_NAMESPACE", ctlQ...),
 
@@ -176,9 +188,14 @@ func Load(getenv func(string) string) (Config, error) {
 
 		CloudAPIKey:    req("LIGHTNING_CLOUD_API_KEY", RoleControl),
 		CloudAPISecret: req("LIGHTNING_CLOUD_API_SECRET", RoleControl),
+
+		ConsoleKafkaAPIKey:     req("LIGHTNING_CONSOLE_KAFKA_API_KEY", RoleControl),
+		ConsoleKafkaAPISecret:  req("LIGHTNING_CONSOLE_KAFKA_API_SECRET", RoleControl),
+		ConsoleGlobalAPIKey:    req("LIGHTNING_CONSOLE_GLOBAL_API_KEY", RoleControl),
+		ConsoleGlobalAPISecret: req("LIGHTNING_CONSOLE_GLOBAL_API_SECRET", RoleControl),
 	}
-	if is(RoleProducer) {
-		c.ValueSchemaID = intv("LIGHTNING_VALUE_SCHEMA_ID", 0, RoleProducer)
+	if is(ctlP...) {
+		c.ValueSchemaID = intv("LIGHTNING_VALUE_SCHEMA_ID", 0, ctlP...)
 		if c.ValueSchemaID <= 0 {
 			problems = append(problems, "LIGHTNING_VALUE_SCHEMA_ID is not set")
 		}
@@ -198,9 +215,9 @@ func Load(getenv func(string) string) (Config, error) {
 		if err := checkControlURL(c.ControlURL); err != nil {
 			problems = append(problems, "LIGHTNING_CONTROL_URL: "+err.Error())
 		}
-		if _, err := catalog.New(c.LocationsPerSKU); err != nil {
-			problems = append(problems, "LIGHTNING_LOCATIONS_PER_SKU: "+err.Error())
-		}
+	}
+	if _, err := catalog.New(c.LocationsPerSKU); err != nil {
+		problems = append(problems, "LIGHTNING_LOCATIONS_PER_SKU: "+err.Error())
 	}
 	for name, tok := range map[string]string{"LIGHTNING_ACCESS_TOKEN": c.AccessToken, "LIGHTNING_WORKER_TOKEN": c.WorkerToken} {
 		if tok != "" && len(tok) < MinTokenLength {

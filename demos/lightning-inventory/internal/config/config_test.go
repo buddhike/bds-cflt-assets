@@ -18,6 +18,8 @@ func env(role string, extra map[string]string) func(string) string {
 		"LIGHTNING_ACCESS_TOKEN": tok, "LIGHTNING_STATUS_API_KEY": "st", "LIGHTNING_STATUS_API_SECRET": "sts", "LIGHTNING_CLOUD_API_KEY": "m", "LIGHTNING_CLOUD_API_SECRET": "ms",
 		"LIGHTNING_KAFKA_BOOTSTRAP": "b:9092", "LIGHTNING_KAFKA_API_KEY": "k", "LIGHTNING_KAFKA_API_SECRET": "s",
 		"LIGHTNING_VALUE_SCHEMA_ID": "100001", "LIGHTNING_CONTROL_URL": "http://alb",
+		"LIGHTNING_CONSOLE_KAFKA_API_KEY": "ck", "LIGHTNING_CONSOLE_KAFKA_API_SECRET": "cks",
+		"LIGHTNING_CONSOLE_GLOBAL_API_KEY": "cg", "LIGHTNING_CONSOLE_GLOBAL_API_SECRET": "cgs",
 	}
 	for k, v := range extra {
 		base[k] = v
@@ -38,17 +40,26 @@ func TestEachRole(t *testing.T) {
 }
 
 func TestRoleDoesNotReadOthersSecrets(t *testing.T) {
+	noConsole := func(c Config) bool {
+		return c.ConsoleKafkaAPIKey == "" && c.ConsoleKafkaAPISecret == "" && c.ConsoleGlobalAPIKey == "" && c.ConsoleGlobalAPISecret == ""
+	}
 	c, _ := Load(env(RoleProducer, nil))
-	if c.GlobalAPIKey != "" || c.StatusAPIKey != "" || c.StatusAPISecret != "" || c.CloudAPIKey != "" || c.AccessToken != "" {
-		t.Fatal("a producer must not hold the Global key, the status key, the Cloud key or the access token")
+	if c.GlobalAPIKey != "" || c.StatusAPIKey != "" || c.StatusAPISecret != "" || c.CloudAPIKey != "" || c.AccessToken != "" || !noConsole(c) {
+		t.Fatal("a producer must not hold the Global key, the status key, the Cloud key, the console's keys or the access token")
 	}
 	c, _ = Load(env(RoleQuery, nil))
-	if c.KafkaAPIKey != "" || c.AccessToken != "" || c.StatusAPIKey != "" || c.StatusAPISecret != "" || c.CloudAPIKey != "" {
-		t.Fatal("a query worker must not hold the Kafka key, the status key, the Cloud key or the access token")
+	if c.KafkaAPIKey != "" || c.AccessToken != "" || c.StatusAPIKey != "" || c.StatusAPISecret != "" || c.CloudAPIKey != "" || !noConsole(c) {
+		t.Fatal("a query worker must not hold the Kafka key, the status key, the Cloud key, the console's keys or the access token")
 	}
 	c, _ = Load(env(RoleControl, nil))
 	if c.GlobalAPIKey != "" || c.KafkaAPIKey != "" || c.StatusAPIKey == "" || c.StatusAPISecret == "" || c.CloudAPIKey == "" {
-		t.Fatal("the control task holds the status key (CloudClusterAdmin; the app only GETs) and the read-only Cloud key, not the query Global or Kafka key")
+		t.Fatal("the control task holds the status key (CloudClusterAdmin; the app only GETs) and the read-only Cloud key, not the producers' Kafka key or the query Global key")
+	}
+	if c.ConsoleKafkaAPIKey != "ck" || c.ConsoleKafkaAPISecret != "cks" || c.ConsoleGlobalAPIKey != "cg" || c.ConsoleGlobalAPISecret != "cgs" {
+		t.Fatal("the control task holds the console's Kafka and Global keys")
+	}
+	if c.KafkaBootstrap != "b:9092" || c.ValueSchemaID != 100001 || c.LocationsPerSKU != 10 {
+		t.Fatalf("the control task writes records and checks the catalogue: %+v", c)
 	}
 }
 
@@ -74,6 +85,46 @@ func TestControlNeedsTheStatusKey(t *testing.T) {
 	}
 }
 
+func TestControlNeedsWhatTheConsoleUses(t *testing.T) {
+	_, err := Load(env(RoleControl, map[string]string{
+		"LIGHTNING_CONSOLE_KAFKA_API_KEY": "", "LIGHTNING_CONSOLE_KAFKA_API_SECRET": "",
+		"LIGHTNING_CONSOLE_GLOBAL_API_KEY": "", "LIGHTNING_CONSOLE_GLOBAL_API_SECRET": "",
+		"LIGHTNING_KAFKA_BOOTSTRAP": "", "LIGHTNING_VALUE_SCHEMA_ID": "",
+	}))
+	if err == nil {
+		t.Fatal("accepted")
+	}
+	for _, name := range []string{
+		"LIGHTNING_CONSOLE_KAFKA_API_KEY", "LIGHTNING_CONSOLE_KAFKA_API_SECRET",
+		"LIGHTNING_CONSOLE_GLOBAL_API_KEY", "LIGHTNING_CONSOLE_GLOBAL_API_SECRET",
+		"LIGHTNING_KAFKA_BOOTSTRAP", "LIGHTNING_VALUE_SCHEMA_ID",
+	} {
+		if !strings.Contains(err.Error(), name+" is not set") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	// the workers are not asked for the console's keys
+	for _, role := range []string{RoleProducer, RoleQuery} {
+		if _, err := Load(env(role, map[string]string{"LIGHTNING_CONSOLE_KAFKA_API_KEY": ""})); err != nil {
+			t.Errorf("%s: %v", role, err)
+		}
+	}
+}
+
+// The catalogue is the same on every task: control reads the density too, and refuses one the
+// catalogue cannot have.
+func TestControlKnowsTheCatalogue(t *testing.T) {
+	c, err := Load(env(RoleControl, map[string]string{"LIGHTNING_LOCATIONS_PER_SKU": "25"}))
+	if err != nil || c.LocationsPerSKU != 25 {
+		t.Fatalf("%v %+v", err, c)
+	}
+	for _, v := range []string{"0", "101", "x"} {
+		if _, err := Load(env(RoleControl, map[string]string{"LIGHTNING_LOCATIONS_PER_SKU": v})); err == nil {
+			t.Errorf("a density of %q accepted", v)
+		}
+	}
+}
+
 func TestBounds(t *testing.T) {
 	for name, extra := range map[string]map[string]string{
 		"miss":    {"LIGHTNING_MISS_RATIO": "0.5"},
@@ -91,9 +142,14 @@ func TestBounds(t *testing.T) {
 }
 
 func TestRedaction(t *testing.T) {
-	c, _ := Load(env(RoleControl, map[string]string{"LIGHTNING_CLOUD_API_SECRET": "supersecretvalue", "LIGHTNING_STATUS_API_SECRET": "statussecretvalue"}))
+	c, _ := Load(env(RoleControl, map[string]string{
+		"LIGHTNING_CLOUD_API_SECRET": "supersecretvalue", "LIGHTNING_STATUS_API_SECRET": "statussecretvalue",
+		"LIGHTNING_CONSOLE_KAFKA_API_SECRET": "consolekafkasecret", "LIGHTNING_CONSOLE_GLOBAL_API_SECRET": "consoleglobalsecret",
+		"LIGHTNING_CONSOLE_KAFKA_API_KEY": "consolekafkakey", "LIGHTNING_CONSOLE_GLOBAL_API_KEY": "consoleglobalkey",
+	}))
 	for _, s := range []string{fmt.Sprint(c), fmt.Sprintf("%+v", c), fmt.Sprintf("%#v", c)} {
-		if strings.Contains(s, "supersecretvalue") || strings.Contains(s, "statussecretvalue") || strings.Contains(s, tok) {
+		if strings.Contains(s, "supersecretvalue") || strings.Contains(s, "statussecretvalue") || strings.Contains(s, tok) ||
+			strings.Contains(s, "consolekafka") || strings.Contains(s, "consoleglobal") {
 			t.Fatalf("secret leaked: %s", s)
 		}
 	}

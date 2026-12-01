@@ -244,12 +244,13 @@ Each query task publishes every second:
 ## Setup, in order
 
 1. Terraform creates the environment (with Schema Registry) and the Standard cluster.
-   * Then five service accounts (provisioner, producer, query, status, control) with their role bindings.
+   * Then six service accounts (provisioner, producer, query, status, control, console) with their role bindings.
    * Then their keys:
      * The provisioner's Kafka and Schema Registry keys (Terraform only).
      * The producers' Kafka key.
      * The query tasks' **Global** key.
      * The control task's **Global** key (status account, the table's status) and **Cloud** key (control account, the Metrics API).
+     * The control task's console keys: a **Kafka** key and a **Global** key of the console account (the read-after-write panel).
    * A 30 s wait for the provisioner's keys to take effect.
 2. The value schema, then the topic (6 partitions, compact), both with the provisioner's keys.
 3. The role bindings scoped to the topic and the other keys, then a 30 s wait for those keys.
@@ -288,9 +289,9 @@ Variables per role (x = set, opt = optional):
 | `LIGHTNING_LISTEN` | opt | | | Default `:8080` |
 | `LIGHTNING_ENVIRONMENT_ID`, `LIGHTNING_KAFKA_CLUSTER_ID` | x | | x | `catalog_name`, `database_name`; the table's scope |
 | `LIGHTNING_TOPIC` | x | x | x | `inventory_positions` |
-| `LIGHTNING_KAFKA_BOOTSTRAP` | | x | | |
-| `LIGHTNING_VALUE_SCHEMA_ID` | | x | | Avro wire format |
-| `LIGHTNING_LOCATIONS_PER_SKU` | | x | x | Catalogue density; same value for both |
+| `LIGHTNING_KAFKA_BOOTSTRAP` | x | x | | Control writes the console's single positions |
+| `LIGHTNING_VALUE_SCHEMA_ID` | x | x | | Avro wire format; control encodes the console's writes with the schema Terraform registered |
+| `LIGHTNING_LOCATIONS_PER_SKU` | x | x | x | Catalogue density; same value for all three. Control checks that a position is in the catalogue |
 | `LIGHTNING_MISS_RATIO` | | | x | |
 | `LIGHTNING_METRICS_NAMESPACE` | x | | x | CloudWatch namespace |
 | `LIGHTNING_CONTROL_URL` | | x | x | `http://<internal ALB>` |
@@ -300,6 +301,8 @@ Variables per role (x = set, opt = optional):
 | `LIGHTNING_GLOBAL_API_KEY`, `LIGHTNING_GLOBAL_API_SECRET` (secret) | | | x | Queries. Global key of the query service account (`DeveloperRead`) |
 | `LIGHTNING_STATUS_API_KEY`, `LIGHTNING_STATUS_API_SECRET` (secret) | x | | | The table's status. Global key of the status service account (`CloudClusterAdmin` on the cluster): the app only GETs |
 | `LIGHTNING_CLOUD_API_KEY`, `LIGHTNING_CLOUD_API_SECRET` (secret) | x | | | Metrics API. Cloud key of the control service account (`MetricsViewer`): read-only |
+| `LIGHTNING_CONSOLE_KAFKA_API_KEY`, `LIGHTNING_CONSOLE_KAFKA_API_SECRET` (secret) | x | | | The console's writes (Sell, Stock). Kafka cluster key of the console service account (`DeveloperWrite` on the topic) |
+| `LIGHTNING_CONSOLE_GLOBAL_API_KEY`, `LIGHTNING_CONSOLE_GLOBAL_API_SECRET` (secret) | x | | | The console's look-ups (Query, and the read of Sell and Stock). Global key of the console service account (`DeveloperRead` on the topic and Schema Registry) |
 
 Bounds that are code, not configuration (the cluster is billed):
 
@@ -341,7 +344,7 @@ The skill says the app gets no AWS permissions unless it truly needs them. Two r
 
 The execution role (image pull, secrets) is separate and unchanged from the other demos.
 
-## Confluent permissions (five service accounts)
+## Confluent permissions (six service accounts)
 
 No task holds an administrator role except the status account's `CloudClusterAdmin` (see "Accepted risks"). Terraform's own provider credentials (the launching user's Cloud API key) create the table.
 
@@ -354,11 +357,13 @@ Service accounts, their roles and keys:
 | query | `DeveloperRead` on the topic, `DeveloperRead` on Schema Registry subjects (the registry holds this demo's one schema) | Global | query tasks |
 | status | `CloudClusterAdmin` on the cluster | Global | control task (the table's status) |
 | control | `MetricsViewer` on the cluster | Cloud | control task (the Metrics API) |
+| console | `DeveloperWrite` on the topic; `DeveloperRead` on the topic; `DeveloperRead` on Schema Registry subjects | Kafka (cluster-scoped), Global | control task only (the read-after-write panel: Query, Sell, Stock) |
 
 `tf/tests` and `contract_test.go` check the split:
 
-* A single `EnvironmentAdmin`, on the provisioner.
-* Each key owned by its role's account.
+* A single `EnvironmentAdmin`, on the provisioner, and a single `CloudClusterAdmin`, on the status account.
+* Each key owned by its role's account, and each account's keys reaching one role only (the chain from the environment variable to the owning account is checked).
+* The console's three bindings are the producers' write role and the query tasks' two read roles, on the topic and Schema Registry only.
 * The provisioner's keys referenced nowhere but Terraform.
 
 ### Accepted risks
