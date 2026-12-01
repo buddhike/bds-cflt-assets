@@ -92,6 +92,52 @@ func (c Catalog) Pairs() int64 {
 	return n
 }
 
+// Pick returns a random position the catalogue stocks: a SKU, and one of the locations that
+// stock it. intn returns a number in [0, n): pass math/rand/v2's IntN, which is safe for
+// concurrent use, or a seeded source in a test.
+func (c Catalog) Pick(intn func(n int) int) (sku, location string) {
+	i := intn(SKUs)
+	return SKU(i), Location(c.LocationAt(i, intn(c.Count(i))))
+}
+
+// Stocks reports whether the catalogue has this position: sku and location are written the
+// way SKU and Location write them (nothing else is accepted, not even a sign or a space),
+// and the location is one of those that stock the SKU. It is pure, so any task answers the
+// same. A caller that must not trust its input checks it here before it builds a query or a
+// record from it.
+func (c Catalog) Stocks(sku, location string) bool {
+	i, ok := idNumber(sku, "SKU-", 7, SKUs)
+	if !ok {
+		return false
+	}
+	j, ok := idNumber(location, "LOC-", 4, Locations)
+	if !ok {
+		return false
+	}
+	for k := 0; k < c.Count(i); k++ {
+		if c.LocationAt(i, k) == j {
+			return true
+		}
+	}
+	return false
+}
+
+// idNumber reads the number of an id written as prefix and exactly width ASCII digits, and
+// reports whether it is below limit.
+func idNumber(id, prefix string, width, limit int) (int, bool) {
+	if len(id) != len(prefix)+width || id[:len(prefix)] != prefix {
+		return 0, false
+	}
+	n := 0
+	for _, d := range []byte(id[len(prefix):]) {
+		if d < '0' || d > '9' {
+			return 0, false
+		}
+		n = n*10 + int(d-'0')
+	}
+	return n, n < limit
+}
+
 // ShardOf is the shard SKU number i belongs to.
 func ShardOf(i int) int { return i % Shards }
 

@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"fmt"
+	"math/rand/v2"
 	"testing"
 )
 
@@ -122,5 +123,116 @@ func TestQueryKey(t *testing.T) {
 	}
 	if miss < 800 || miss > 1200 {
 		t.Fatalf("%d misses of 5000", miss)
+	}
+}
+
+// Whatever Pick returns, Stocks accepts, and the pair is written the way the producer writes it.
+func TestPickReturnsStockedPairs(t *testing.T) {
+	c, _ := New(10)
+	rnd := rand.New(rand.NewPCG(7, 8))
+	skus, locs := map[string]bool{}, map[string]bool{}
+	for n := 0; n < 20_000; n++ {
+		sku, loc := c.Pick(rnd.IntN)
+		if !c.Stocks(sku, loc) {
+			t.Fatalf("%s at %s is picked but not stocked", sku, loc)
+		}
+		skus[sku], locs[loc] = true, true
+	}
+	if len(skus) < 19_000 || len(locs) < 1500 {
+		t.Fatalf("the pick is not spread: %d SKUs and %d locations in 20000", len(skus), len(locs))
+	}
+	// the live pick works too, and is not tied to a seed
+	sku, loc := c.Pick(rand.IntN)
+	if !c.Stocks(sku, loc) {
+		t.Fatalf("%s at %s", sku, loc)
+	}
+}
+
+// Pick draws the SKU first and then one of its locations, whatever intn says.
+func TestPickUsesTheCatalogue(t *testing.T) {
+	c, _ := New(10)
+	for _, i := range []int{0, 1, 999_999} {
+		for j := 0; j < c.Count(i); j++ {
+			calls := 0
+			sku, loc := c.Pick(func(n int) int {
+				calls++
+				if calls == 1 {
+					return i
+				}
+				return j
+			})
+			if sku != SKU(i) || loc != Location(c.LocationAt(i, j)) {
+				t.Fatalf("sku %d slot %d: %s at %s", i, j, sku, loc)
+			}
+		}
+	}
+}
+
+// For a SKU, Stocks accepts exactly the locations LocationAt gives, among all 2000.
+func TestStocksIsExactForASKU(t *testing.T) {
+	for _, avg := range []int{1, 10, 100} {
+		c, _ := New(avg)
+		for _, i := range []int{0, 1, 2, 17, 12345, 999_999} {
+			want := map[int]bool{}
+			for k := 0; k < c.Count(i); k++ {
+				want[c.LocationAt(i, k)] = true
+			}
+			for j := 0; j < Locations; j++ {
+				if got := c.Stocks(SKU(i), Location(j)); got != want[j] {
+					t.Fatalf("avg %d, sku %d, location %d: Stocks %v, want %v", avg, i, j, got, want[j])
+				}
+			}
+		}
+	}
+}
+
+func TestStocksRefusesWhatTheCatalogueDoesNotWrite(t *testing.T) {
+	c, _ := New(10)
+	n := SKU(0)
+	l := Location(c.LocationAt(0, 0))
+	if !c.Stocks(n, l) {
+		t.Fatal("setup")
+	}
+	// a well-formed location that SKU 0 does not have
+	other := ""
+	for j := 0; j < Locations && other == ""; j++ {
+		if !c.Stocks(n, Location(j)) {
+			other = Location(j)
+		}
+	}
+	for name, p := range map[string][2]string{
+		"empty":                 {"", ""},
+		"no sku":                {"", l},
+		"no location":           {n, ""},
+		"swapped":               {l, n},
+		"lower case sku":        {"sku-0000000", l},
+		"lower case location":   {n, "loc-1126"},
+		"short sku":             {"SKU-000000", l},
+		"long sku":              {"SKU-00000000", l},
+		"short location":        {n, "LOC-112"},
+		"long location":         {n, "LOC-01126"},
+		"sku past the last":     {"SKU-1000000", l},
+		"far past the last":     {"SKU-9999999", l},
+		"location past the end": {n, "LOC-2000"},
+		"a sign":                {"SKU-+000000", l},
+		"a minus":               {"SKU--000001", l},
+		"a space":               {"SKU- 000000", l},
+		"a trailing space":      {n + " ", l},
+		"a leading space":       {" " + n, l},
+		"a newline":             {n + "\n", l},
+		"other digits":          {"SKU-٠٠٠٠٠٠٠", l}, // Arabic-Indic digits are not 0-9
+		"a hex literal":         {"SKU-0x00000", l},
+		"a key":                 {Key(n, l), l},
+		"sql in the sku":        {"SKU-0000000' OR '1'='1", l},
+		"sql in the location":   {n, "LOC-1126' OR '1'='1"},
+		"a null byte":           {n + "\x00", l},
+		"a location it lacks":   {n, other},
+	} {
+		if c.Stocks(p[0], p[1]) {
+			t.Errorf("%s: %q at %q is accepted", name, p[0], p[1])
+		}
+	}
+	if other == "" {
+		t.Fatal("SKU 0 is stocked at every location: the case is not tested")
 	}
 }
