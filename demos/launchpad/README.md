@@ -58,17 +58,23 @@ before running the script.
    - The `SignInNotSent` metric on the dashboard shows the same.
 2. Save your Confluent Cloud API key under **Confluent Cloud key** if the demo needs one.
 3. **Launch** a demo. When it is running, **Open demo** goes to its address. **Tear down** deletes everything it created.
-4. To change a running demo, push the change to the branch demos are read from (`main` unless you set `DemosRef`). Then click **Update** on its card.
-   - The card says when a newer version of that demo is available.
+   - A demo can run more than once. **Launch another** adds an instance, with an optional name to tell it from the others.
+   - Each instance has its own address, log, **Update** and **Tear down**. Tearing one down leaves the others as they are.
+   - A demo can have 5 instances. Each one builds its own network and, for most demos, its own Confluent Cloud environment, so the AWS and Confluent Cloud limits on those apply.
+4. To change a running instance, push the change to the branch demos are read from (`main` unless you set `DemosRef`). Then click **Update** on its row.
+   - The row says when a newer version of that demo is available.
    - Only a change inside the demo's own directory counts, not a push that touches other demos.
    - The repository is read now and then, so right after a push the button may say **Check for update**. Pressing it reads the repository and applies the update if there is one.
    - The update runs `terraform apply` of the new code over the running demo. It does not tear it down first.
    - If it fails, **Retry update** tries again with the newest commit. **Tear down** is still there.
-   - Only the person who launched a demo, or the admin, can update it.
+   - Only the person who launched an instance, or the admin, can update it.
    - A demo that needs Confluent Cloud is updated with the launcher's saved key.
 
 Everything Launchpad creates carries the tag `launchpad:managed=true`.
-Everything a demo creates is also tagged `launchpad:demo=<id>`.
+Everything a demo creates is also tagged `launchpad:demo=<id>`, and
+`launchpad:instance=<instance>` for an instance that is not the `default` one.
+The `default` instance is a demo that was launched before instances existed. It is not
+retagged, so updating it changes nothing about its tags.
 
 ## Adding a demo
 
@@ -89,6 +95,7 @@ Launchpad sets these Terraform variables, so declare the ones you use:
 | `aws_region` | yes | The region Launchpad runs in |
 | `launchpad_tags` | yes | Map of tags. Put it in the AWS provider's `default_tags` |
 | `launchpad_demo_id` | no | The directory name |
+| `launchpad_instance_id` | no | Which instance this is: `default`, or 6 hex characters. Two instances of a demo have the same code and different values |
 | `launchpad_ref` | no | The commit SHA the demo was downloaded at. Use it as the image tag, so that an update deploys the images of that commit |
 | `confluent_cloud_api_key`, `confluent_cloud_api_secret` | no | The launching user's key. Declare both, and Launchpad makes the user save one before launching. The Confluent provider also reads them from its environment variables |
 
@@ -98,7 +105,15 @@ And it reads this output:
 |---|---|---|
 | `launchpad_url` | yes | Where the user goes to use the demo. An empty string is allowed |
 
-Do not declare a `backend`. Launchpad uses an S3 backend and keeps state at `demos/<id>/terraform.tfstate` in the state bucket.
+Do not declare a `backend`. Launchpad uses an S3 backend and keeps state in the state bucket,
+at `demos/<id>/terraform.tfstate` for the `default` instance and at
+`demos/<id>/instances/<instance>/terraform.tfstate` for any other.
+
+Instances of one demo run side by side in one AWS account and one Confluent Cloud organisation.
+Name every resource so that two instances never collide. The existing demos build names from
+`<launchpad_demo_id>-<random_id>`, and each instance makes its own `random_id`. Do not set a
+fixed name that must be unique in the account or the organisation, such as an S3 bucket or an
+IAM role.
 
 - Each Lambda invocation runs for at most 15 minutes. Launchpad resumes runs, so a slow `apply` is fine.
 - Make `apply` and `destroy` safe to repeat.
