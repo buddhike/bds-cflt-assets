@@ -25,10 +25,11 @@ func SKUQuery(topic, sku string) string {
 }
 
 // KeyQuery is scenario by_key: the primary key look-up of one position. It compares the
-// table's key column with the Kafka record key, built the way the simulator builds it
-// (catalog.Key). The values come from the catalogue's own generator, never from the browser.
+// table's key column (BYTES) with the Kafka record key, built the way the simulator builds
+// it (catalog.Key), written as a varbinary literal: x'<hex of the key>'. The values come
+// from the catalogue's own generator, never from the browser.
 func KeyQuery(topic, sku, location string) string {
-	return fmt.Sprintf("SELECT * FROM `%s` WHERE key = '%s'", topic, catalog.Key(sku, location))
+	return fmt.Sprintf("SELECT * FROM `%s` WHERE key = x'%x'", topic, catalog.Key(sku, location))
 }
 
 // inListMax is the most values in one IN list. Calcite rewrites a list of 20 values into a

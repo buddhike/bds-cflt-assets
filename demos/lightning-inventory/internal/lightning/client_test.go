@@ -244,7 +244,7 @@ func TestTableStatusStopsAfterMaxPages(t *testing.T) {
 }
 
 func TestKeyQuery(t *testing.T) {
-	want := "SELECT * FROM `t` WHERE key = 'SKU-1|LOC-2'"
+	want := "SELECT * FROM `t` WHERE key = x'534b552d317c4c4f432d32'"
 	if got := KeyQuery("t", "SKU-1", "LOC-2"); got != want {
 		t.Fatalf("got %q", got)
 	}
