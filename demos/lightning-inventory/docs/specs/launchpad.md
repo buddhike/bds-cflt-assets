@@ -285,7 +285,7 @@ An adjust response says what Kafka did. **It does not claim the table shows the 
 | 429 | Always with `Retry-After: 1`. Over the server's rate; or another adjustment was still running when the wait for its turn ended (the text says so); or the table answered 429. |
 | 500 | The record could not be built (a fault in the code). Nothing was written, and the text says so. |
 | 502 | The table refused the query (the text gives its HTTP status), answered 202 (not followed), answered something that is not the documented shape, or could not be reached. Or Kafka did not acknowledge the write. |
-| 503 | The control task was not given the console's configuration (a misconfigured task only). |
+| 503 | The console is off: one of its settings is present and wrong (see "Known limits"). |
 | 504 | The table or Kafka did not answer in 10 s. For a write, the record may or may not have been written. |
 
 The text of an error is a fixed message for the kind of failure, plus the HTTP status when the table refused. **What the other side said is not in the response**: Confluent's detail, a network error with its addresses, a Kafka client error with its brokers. It goes to the control task's log, on one line of at most 300 characters. The messages for 502 point there.
@@ -561,6 +561,7 @@ Service accounts, their roles and keys:
   * A flush that fails counts in the UI's error count.
 
 * **Console.**
+  * A missing console variable stops the control task at start, naming it (`config.Load`). A setting that is present and wrong (a Kafka bootstrap that is not `host:port`, say) does not: the control task logs an Error, "The inventory console is off", and runs with the console off. Its three endpoints answer 503, and the UI, the heartbeat and every load work. The console does not come back until the task restarts.
   * A read right after a write may return the old quantity: the lag is the demo, and no delay is stated (item 10 of "Not documented").
   * Adjustments are serialised inside one control task, and there is only one.
   * The console is refused until the table is ACTIVE, as the loads are.

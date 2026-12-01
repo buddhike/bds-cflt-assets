@@ -81,33 +81,18 @@ func runControl(ctx context.Context, cfg config.Config) error {
 	if err != nil {
 		return fmt.Errorf("could not load the AWS configuration: %w", err)
 	}
-	// The console (Select, Query, Sell, Stock) works on one position at a time inside a request.
-	// It looks the position up with the console account's Global key, and writes it with that
-	// account's Kafka key, never the producers' or the query tasks' keys. The Kafka client
-	// connects on the first write, and creates no topic: it has no permission to.
-	cat, err := catalog.New(cfg.LocationsPerSKU)
-	if err != nil {
-		return err
-	}
-	codec, err := worker.NewCodec(cfg.ValueSchemaID)
-	if err != nil {
-		return err
-	}
-	sender, err := worker.NewKafkaSender(cfg.KafkaBootstrap, cfg.ConsoleKafkaAPIKey, cfg.ConsoleKafkaAPISecret, cfg.Topic)
-	if err != nil {
-		return err
-	}
-	defer sender.Close()
 	hc := &http.Client{Timeout: 30 * time.Second}
+	con := newConsole(cfg, hc)
+	defer con.close()
 	svc := server.New(server.Options{
 		DemoName: cfg.DemoName, Region: cfg.AWSRegion, Topic: cfg.Topic, Namespace: cfg.MetricsNamespace,
 		AccessToken: cfg.AccessToken, WorkerToken: cfg.WorkerToken,
 		Tables:    lightning.NewTables(cfg.EnvironmentID, cfg.KafkaClusterID, cfg.Topic, lightning.Auth{Key: cfg.StatusAPIKey, Secret: cfg.StatusAPISecret}, hc),
 		Latency:   &cw.Reader{API: cloudwatch.NewFromConfig(awsCfg), Namespace: cfg.MetricsNamespace},
 		Usage:     confluentmetrics.New(cfg.CloudAPIKey, cfg.CloudAPISecret, cfg.KafkaClusterID, cfg.Topic, hc),
-		Catalog:   cat,
-		Positions: lightning.NewQuerier(cfg.AWSRegion, cfg.EnvironmentID, cfg.KafkaClusterID, lightning.Auth{Key: cfg.ConsoleGlobalAPIKey, Secret: cfg.ConsoleGlobalAPISecret}, hc),
-		Writer:    &worker.Writer{Codec: codec, Sender: sender},
+		Catalog:   con.catalog,
+		Positions: con.positions,
+		Writer:    con.writer,
 	})
 	assets, err := fs.Sub(frontend.Dist, "dist")
 	if err != nil {
@@ -144,6 +129,50 @@ func runControl(ctx context.Context, cfg config.Config) error {
 		return err
 	}
 	return nil
+}
+
+// console is what the inventory console needs. The zero value is a console that is off: the
+// server answers 503 for its endpoints and everything else works.
+type console struct {
+	catalog   catalog.Catalog
+	positions server.PositionReader
+	writer    server.PositionWriter
+	close     func()
+}
+
+// newConsole builds the console's catalogue, codec and clients, for the control task. The
+// console (Select, Query, Sell, Stock) works on one position at a time inside a request. It
+// looks the position up with the console account's Global key and writes it with that account's
+// Kafka key, never the producers' or the query tasks' keys. The Kafka client connects on the
+// first write and creates no topic.
+//
+// If anything cannot be built it logs an Error and returns the console off. A bad console
+// setting must not take down the UI, the heartbeat and every load with it: the demo's other
+// parts do not depend on the console. (config.Load has already refused missing values; this is
+// for one that is there and wrong.)
+func newConsole(cfg config.Config, hc *http.Client) console {
+	off := console{close: func() {}}
+	cat, err := catalog.New(cfg.LocationsPerSKU)
+	if err != nil {
+		slog.Error("The inventory console is off: its catalogue is invalid", "error", err)
+		return off
+	}
+	codec, err := worker.NewCodec(cfg.ValueSchemaID)
+	if err != nil {
+		slog.Error("The inventory console is off: its schema id is invalid", "error", err)
+		return off
+	}
+	sender, err := worker.NewKafkaSender(cfg.KafkaBootstrap, cfg.ConsoleKafkaAPIKey, cfg.ConsoleKafkaAPISecret, cfg.Topic)
+	if err != nil {
+		slog.Error("The inventory console is off: its Kafka client could not be made", "error", err)
+		return off
+	}
+	return console{
+		catalog:   cat,
+		positions: lightning.NewQuerier(cfg.AWSRegion, cfg.EnvironmentID, cfg.KafkaClusterID, lightning.Auth{Key: cfg.ConsoleGlobalAPIKey, Secret: cfg.ConsoleGlobalAPISecret}, hc),
+		writer:    &worker.Writer{Codec: codec, Sender: sender},
+		close:     sender.Close,
+	}
 }
 
 func runProducer(ctx context.Context, cfg config.Config) error {
