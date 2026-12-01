@@ -1,10 +1,13 @@
 package runs_test
 
 import (
+	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"launchpad/internal/apperr"
 	"launchpad/internal/db"
 	"launchpad/internal/runs"
 	"launchpad/internal/testenv"
@@ -169,10 +172,9 @@ func TestADemoHasAtMostFiveInstances(t *testing.T) {
 	// The default instance counts too.
 	_, err = runs.RequestLaunch(ctx, env.Services, runs.DefaultOf("plain"), ann.Email)
 	wantAPIError(t, err, 409, "too_many_instances")
-	// Other demos are not affected.
-	if _, err := runs.RequestNewInstance(ctx, env.Services, "bad", "", ann.Email); err == nil {
-		t.Fatal("an invalid demo must still be refused")
-	}
+	// Other demos are not affected, and are refused for their own reasons.
+	_, err = runs.RequestNewInstance(ctx, env.Services, "bad", "", ann.Email)
+	wantAPIError(t, err, 409, "invalid_demo")
 
 	// A torn down instance makes room.
 	if _, err := runs.RequestTeardown(ctx, env.Services, targets[0], ann); err != nil {
@@ -183,6 +185,120 @@ func TestADemoHasAtMostFiveInstances(t *testing.T) {
 	}
 	if _, err := runs.RequestNewInstance(ctx, env.Services, "plain", "", ann.Email); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestInstancesInEveryStatusCountTowardTheLimit(t *testing.T) {
+	env := fixture(t)
+	failed := newInstance(t, env, "plain", "")
+	tearing := newInstance(t, env, "plain", "")
+	launching, err := runs.RequestNewInstance(ctx, env.Services, "plain", "", ann.Email)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newInstance(t, env, "plain", "")
+	newInstance(t, env, "plain", "")
+	if ok, err := runs.Finish(ctx, env.Services, failed, rawOf(t, env, failed).RunID, runs.LaunchFailed, runs.Outcome{Error: "x"}); !ok || err != nil {
+		t.Fatalf("%v, %v", ok, err)
+	}
+	if _, err := runs.RequestTeardown(ctx, env.Services, tearing, ann); err != nil {
+		t.Fatal(err)
+	}
+	if rawOf(t, env, runs.Target{Demo: "plain", Instance: launching.Instance}).Status != runs.Launching {
+		t.Fatal("one instance should still be launching")
+	}
+	_, err = runs.RequestNewInstance(ctx, env.Services, "plain", "", ann.Email)
+	wantAPIError(t, err, 409, "too_many_instances")
+}
+
+// rival writes another instance of the demo as soon as a Put succeeds, as a launch at the same
+// moment would, so that the count after the write is over the limit.
+type rival struct {
+	db.DB
+	once sync.Once
+	add  func()
+}
+
+func (r *rival) Put(c context.Context, item db.Item, cond db.Cond) error {
+	err := r.DB.Put(c, item, cond)
+	if err == nil {
+		r.once.Do(r.add)
+	}
+	return err
+}
+
+func TestALaunchThatFindsTheDemoFullAfterItWritesTakesItselfBack(t *testing.T) {
+	env := fixture(t)
+	for i := 0; i < runs.MaxInstances-1; i++ {
+		newInstance(t, env, "plain", "")
+	}
+	real := env.Services.DB
+	env.Services.DB = &rival{DB: real, add: func() {
+		item, err := db.Marshal(runs.State{PK: "DEMO#plain", SK: "STATE#aaaaaa", Status: runs.Launching, RunID: "rival", LaunchedBy: bob.Email})
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		if err := real.Put(ctx, item, nil); err != nil {
+			t.Error(err)
+		}
+	}}
+	env.Lambda.Clear()
+
+	_, err := runs.RequestNewInstance(ctx, env.Services, "plain", "late", ann.Email)
+	wantAPIError(t, err, 409, "too_many_instances")
+
+	all, err := runs.Instances(ctx, env.Services, "plain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != runs.MaxInstances {
+		t.Fatalf("%d instances, want %d", len(all), runs.MaxInstances)
+	}
+	for _, st := range all {
+		if st.Label == "late" {
+			t.Fatalf("the instance that did not fit is still there: %+v", st)
+		}
+	}
+	if len(env.Lambda.Calls()) != 0 {
+		t.Fatal("a runner was started for an instance that was taken back")
+	}
+	if got := strings.Count(env.Emitted(), `"DemoLaunchRequested":1`); got != runs.MaxInstances-1 {
+		t.Fatalf("%d launches were counted, want %d: %s", got, runs.MaxInstances-1, env.Emitted())
+	}
+}
+
+func TestLaunchesAtTheSameMomentNeverLeaveMoreThanTheLimit(t *testing.T) {
+	env := fixture(t)
+	const racers = 12
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	succeeded := 0
+	for i := 0; i < racers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := runs.RequestNewInstance(ctx, env.Services, "plain", "", ann.Email); err == nil {
+				mu.Lock()
+				succeeded++
+				mu.Unlock()
+			} else if appErr, ok := apperr.As(err); !ok || appErr.Code != "too_many_instances" {
+				t.Errorf("unexpected error %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	all, err := runs.Instances(ctx, env.Services, "plain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) > runs.MaxInstances {
+		t.Fatalf("%d instances, the limit is %d", len(all), runs.MaxInstances)
+	}
+	// Every launch that was accepted is there, and has a runner. Every other left nothing behind.
+	if len(all) != succeeded || len(env.Lambda.Calls()) != succeeded {
+		t.Fatalf("%d accepted, %d instances, %d runners", succeeded, len(all), len(env.Lambda.Calls()))
 	}
 }
 
@@ -229,6 +345,9 @@ func TestALabelIsTrimmedAndBounded(t *testing.T) {
 		"control":         "a\x00b",
 		"newline":         "a\nb",
 		"multibyte count": strings.Repeat("é", 41),
+		"bidi override":   "a\u202eb",
+		"zero width":      "\u200b",
+		"line separator":  "a\u2028b",
 	} {
 		_, err := runs.RequestNewInstance(ctx, env.Services, "plain", label, ann.Email)
 		if err == nil {
@@ -269,5 +388,45 @@ func TestTheTerraformStateAndTheScratchNameOfEachInstanceDiffer(t *testing.T) {
 	}
 	if a.Slug() == b.Slug() || a.Slug() == runs.DefaultOf("pims").Slug() || runs.DefaultOf("pims").Slug() != (runs.Target{Demo: "pims"}).Slug() {
 		t.Fatalf("%q %q %q", a.Slug(), b.Slug(), runs.DefaultOf("pims").Slug())
+	}
+}
+
+func TestAKeyThatIsNotAnInstancesDoesNotCountAsOne(t *testing.T) {
+	env := fixture(t)
+	launched(t, env, "plain", ann.Email)
+	item, err := db.Marshal(map[string]any{"pk": "DEMO#plain", "sk": "STATEMENT", "status": runs.Running})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := env.Services.DB.Put(ctx, item, nil); err != nil {
+		t.Fatal(err)
+	}
+	all, err := runs.Instances(ctx, env.Services, "plain")
+	if err != nil || len(all) != 1 || all[0].Instance() != runs.Default {
+		t.Fatalf("%+v, %v", all, err)
+	}
+}
+
+func TestARetriedLegacyDefaultStillComesFirst(t *testing.T) {
+	env := fixture(t)
+	// A failed launch as the code from before instances wrote it: no createdAt.
+	item, err := db.Marshal(map[string]any{
+		"pk": "DEMO#plain", "sk": "STATE", "status": runs.LaunchFailed, "action": runs.Apply, "runId": "r1", "ref": testenv.SHA,
+		"path": "demos/plain", "launchedBy": ann.Email, "credsOwner": ann.Email, "resumes": int64(0), "updatedAt": int64(5),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := env.Services.DB.Put(ctx, item, nil); err != nil {
+		t.Fatal(err)
+	}
+	env.Advance(time.Hour)
+	newInstance(t, env, "plain", "later")
+	if _, err := runs.RequestLaunch(ctx, env.Services, runs.DefaultOf("plain"), ann.Email); err != nil {
+		t.Fatal(err)
+	}
+	all, err := runs.Instances(ctx, env.Services, "plain")
+	if err != nil || len(all) != 2 || all[0].Instance() != runs.Default || all[0].CreatedAt != 0 || all[0].Status != runs.Launching {
+		t.Fatalf("%+v, %v", all, err)
 	}
 }

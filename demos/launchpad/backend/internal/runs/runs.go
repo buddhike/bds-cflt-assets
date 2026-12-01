@@ -105,7 +105,8 @@ func (t Target) StateKey() string {
 // and -, so the dot cannot be part of either.
 func (t Target) Slug() string { return t.Demo + "." + t.ID() }
 
-// valid is whether the instance id is one Launchpad could have made.
+// valid is whether the instance id has the form of one Launchpad makes: "" (the default), or one
+// that ValidInstance accepts. It keeps any other string out of a key.
 func (t Target) valid() bool { return t.Instance == "" || ValidInstance(t.Instance) }
 
 // State is the item that holds an instance's deployment.
@@ -214,9 +215,16 @@ func GetRaw(ctx context.Context, svc *services.Services, t Target) (*State, erro
 
 // Instances is every instance of a demo that is deployed, oldest first.
 func Instances(ctx context.Context, svc *services.Services, demoID string) ([]State, error) {
-	list, err := db.QueryAs[State](ctx, svc.DB, key(demoID), statePrefix)
+	all, err := db.QueryAs[State](ctx, svc.DB, key(demoID), statePrefix)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("list the instances of %s: %w", demoID, err)
+	}
+	// The prefix also matches a key that is not an instance's. Take only the keys that are.
+	list := all[:0]
+	for _, st := range all {
+		if st.SK == statePrefix || strings.HasPrefix(st.SK, statePrefix+"#") {
+			list = append(list, st)
+		}
 	}
 	// A state from before instances were kept has no CreatedAt, so it sorts first.
 	sort.Slice(list, func(i, j int) bool {
@@ -270,10 +278,26 @@ func InvokeResume(ctx context.Context, svc *services.Services, t Target, runID s
 	return invoke(ctx, svc, t, runID, resumes)
 }
 
+// launchMode says which instances a launch may write to.
+type launchMode int
+
+const (
+	// retryOnly needs the instance to exist and to be a failed launch.
+	retryOnly launchMode = iota
+	// defaultOrNew is for the default instance: it may be absent, or a failed launch.
+	defaultOrNew
+	// freshOnly is for a new instance id: the item must be absent.
+	freshOnly
+)
+
 // RequestLaunch records a launch of an instance and starts the runner. Only the default
 // instance may be absent. Any other must be a failed launch that is retried.
 func RequestLaunch(ctx context.Context, svc *services.Services, t Target, email string) (*Public, error) {
-	return launch(ctx, svc, t, "", email, t.IsDefault())
+	mode := retryOnly
+	if t.IsDefault() {
+		mode = defaultOrNew
+	}
+	return launch(ctx, svc, t, "", email, mode)
 }
 
 // RequestNewInstance launches a new instance of a demo, under an id of Launchpad's own making.
@@ -282,24 +306,51 @@ func RequestNewInstance(ctx context.Context, svc *services.Services, demoID, lab
 	if err != nil {
 		return nil, err
 	}
-	id, err := newInstanceID()
-	if err != nil {
-		return nil, err
+	// A new id is taken only if nothing has it. A clash is 1 in 16 million, and the write
+	// refuses it anyway, but a retry of another instance must never pass for a new one.
+	var t Target
+	for attempt := 0; ; attempt++ {
+		id, err := newInstanceID()
+		if err != nil {
+			return nil, err
+		}
+		t = Target{Demo: demoID, Instance: id}
+		taken, err := GetRaw(ctx, svc, t)
+		if err != nil {
+			return nil, err
+		}
+		if taken == nil {
+			break
+		}
+		if attempt == 4 {
+			return nil, fmt.Errorf("no free instance id for %s after %d tries", demoID, attempt+1)
+		}
 	}
-	return launch(ctx, svc, Target{Demo: demoID, Instance: id}, label, email, true)
+	out, err := launch(ctx, svc, t, label, email, freshOnly)
+	if err == nil && out == nil {
+		return nil, apperr.Conflict("not_launchable", "The instance changed while it was being launched. Try again")
+	}
+	return out, err
 }
 
-// cleanLabel trims a label and refuses one that is too long or holds control characters.
+// hidden is whether a character is not drawn, or changes how the text around it is drawn: a control
+// character, a format character such as a zero width space or a right to left override, or a line
+// or paragraph separator.
+func hidden(r rune) bool {
+	return unicode.In(r, unicode.Cc, unicode.Cf, unicode.Zl, unicode.Zp)
+}
+
+// cleanLabel trims a label and refuses one that is too long or holds hidden characters.
 func cleanLabel(label string) (string, error) {
 	label = strings.TrimSpace(label)
-	if utf8.RuneCountInString(label) > maxLabel || strings.IndexFunc(label, unicode.IsControl) >= 0 {
-		return "", apperr.BadRequest("invalid_label", fmt.Sprintf("A label is at most %d characters, with no control characters", maxLabel))
+	if utf8.RuneCountInString(label) > maxLabel || strings.IndexFunc(label, hidden) >= 0 {
+		return "", apperr.BadRequest("invalid_label", fmt.Sprintf("A label is at most %d characters, with no control or format characters", maxLabel))
 	}
 	return label, nil
 }
 
-// launch writes the state of a launch. create says whether the instance may be new.
-func launch(ctx context.Context, svc *services.Services, t Target, label, email string, create bool) (*Public, error) {
+// launch writes the state of a launch.
+func launch(ctx context.Context, svc *services.Services, t Target, label, email string, mode launchMode) (*Public, error) {
 	if !t.valid() {
 		return nil, apperr.NotFound("The demo is not deployed")
 	}
@@ -327,21 +378,24 @@ func launch(ctx context.Context, svc *services.Services, t Target, label, email 
 	if err != nil {
 		return nil, err
 	}
-	cond := db.Cond(db.Equal("status", LaunchFailed))
-	if create {
-		cond = db.Or(db.Absent("pk"), cond)
-	}
-	if existing == nil {
-		if !create {
+	var cond db.Cond
+	switch mode {
+	case retryOnly:
+		if existing == nil {
 			return nil, apperr.NotFound("The demo is not deployed")
 		}
-		// Not atomic with the write below: two launches at once can both get in. See the design doc.
-		all, err := Instances(ctx, svc, t.Demo)
-		if err != nil {
+		cond = db.Equal("status", LaunchFailed)
+	case defaultOrNew:
+		cond = db.Or(db.Absent("pk"), db.Equal("status", LaunchFailed))
+	case freshOnly:
+		cond = db.Absent("pk")
+	}
+	creating := existing == nil
+	if creating {
+		// A first look, so that a demo that is full is refused before anything is written. It
+		// cannot stop launches at the same moment, which each see room. confirmRoom does.
+		if err := checkRoom(ctx, svc, t); err != nil {
 			return nil, err
-		}
-		if len(all) >= MaxInstances {
-			return nil, apperr.Conflict("too_many_instances", fmt.Sprintf("A demo can have %d instances. Tear one down first", MaxInstances))
 		}
 	}
 
@@ -356,11 +410,9 @@ func launch(ctx context.Context, svc *services.Services, t Target, label, email 
 		Label: label, CreatedAt: svc.Now(),
 	}
 	if existing != nil {
-		// A retry is a new run of the same instance.
-		state.Label = existing.Label
-		if existing.CreatedAt != 0 {
-			state.CreatedAt = existing.CreatedAt
-		}
+		// A retry is a new run of the same instance, which keeps its label and its place in the
+		// order. A state from before instances had no creation time, and keeps having none.
+		state.Label, state.CreatedAt = existing.Label, existing.CreatedAt
 	}
 	err = db.PutAs(ctx, svc.DB, state, cond)
 	if errors.Is(err, db.ErrConditionFailed) {
@@ -373,12 +425,55 @@ func launch(ctx context.Context, svc *services.Services, t Target, label, email 
 	if err != nil {
 		return nil, err
 	}
+	if creating {
+		if err := confirmRoom(ctx, svc, t, runID); err != nil {
+			return nil, err
+		}
+	}
 	svc.Metrics.Count("DemoLaunchRequested", "demo", t.Demo)
 	if err := start(ctx, svc, t, runID, LaunchFailed, Outcome{}); err != nil {
 		return nil, err
 	}
 	current, err := GetRaw(ctx, svc, t)
 	return current.Public(), err
+}
+
+func tooManyInstances() error {
+	return apperr.Conflict("too_many_instances", fmt.Sprintf("A demo can have %d instances. Tear one down first", MaxInstances))
+}
+
+// checkRoom refuses a new instance of a demo that already has the most it may.
+func checkRoom(ctx context.Context, svc *services.Services, t Target) error {
+	all, err := Instances(ctx, svc, t.Demo)
+	if err != nil {
+		return err
+	}
+	if len(all) >= MaxInstances {
+		return tooManyInstances()
+	}
+	return nil
+}
+
+// confirmRoom counts the instances again once a new one is written. Two launches at the same moment
+// both saw room before they wrote, but each sees the other now. One that finds the demo over the
+// limit takes its own item back before any runner starts, so a demo never keeps more than
+// MaxInstances. If two race for the last place both may withdraw, and the person launches again.
+func confirmRoom(ctx context.Context, svc *services.Services, t Target, runID string) error {
+	all, err := Instances(ctx, svc, t.Demo)
+	if err == nil && len(all) <= MaxInstances {
+		return nil
+	}
+	if delErr := svc.DB.Delete(ctx, t.pk(), t.sk(), db.Equal("runId", runID)); delErr != nil && !errors.Is(delErr, db.ErrConditionFailed) {
+		svc.Log.Error("Could not take back an instance over the limit", "demo", t.Demo, "instance", t.ID(), "error", delErr)
+		// No runner was started, so it must not stay launching. A failed launch can be torn down.
+		if _, finErr := Finish(ctx, svc, t, runID, LaunchFailed, Outcome{Error: "There was no room for this instance"}); finErr != nil {
+			svc.Log.Error("Could not record that there was no room", "demo", t.Demo, "instance", t.ID(), "error", finErr)
+		}
+	}
+	if err != nil {
+		return err
+	}
+	return tooManyInstances()
 }
 
 // RequestTeardown records a teardown and starts the runner.

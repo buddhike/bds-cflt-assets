@@ -90,8 +90,10 @@ The table holds these items:
 * Deletion is lazy, so a read of an expired item must still check `ttl`.
 * The key schema and the index are unchanged by instances. Only the sort key of
   an extra instance is new, so no item is rewritten.
-* `Query(pk=DEMO#<id>, sk begins_with STATE)` returns every instance of a demo,
-  `default` first. The instance is read from the sort key and is not an attribute.
+* `Query(pk=DEMO#<id>, sk begins_with STATE)` returns every instance of a demo.
+  The instance is read from the sort key and is not an attribute. Launchpad keeps
+  only the keys `STATE` and `STATE#<instance>`, and lists instances oldest first
+  by `createdAt`. An item with no `createdAt` sorts first.
 * `label` and `createdAt` are absent on items written before instances existed.
   A reader treats a missing `label` as empty and a missing `createdAt` as 0.
 
@@ -166,7 +168,8 @@ instance id that Launchpad could not have made. The one exception is `launch` of
 `200` with a `null` `state` when `default` is not deployed.
 
 `POST /api/demos/{id}/instances` answers `400 invalid_label` for a label that is
-not text, is over 40 characters or has a control character. It answers `409
+not text, is over 40 characters or has a control character or a format character
+(such as a zero width space or a right to left override). It answers `409
 too_many_instances` when the demo has 5.
 
 Each demo in `GET /api/demos`, `GET /api/demos/{id}` and the answers of the
@@ -257,9 +260,15 @@ Rules:
 * Only `POST /api/demos/{id}/instances` creates an instance with a generated id.
   `POST /api/demos/{id}/launch` creates `default` if it is absent. No other id can
   be created by naming it.
-* The limit is checked by counting the demo's items before the write. Two
-  launches at the same moment can both pass, so a demo can briefly have one
-  instance too many. This is accepted, because Launchpad has one signed-in owner.
+* The limit counts every instance of the demo, whatever its status.
+  * A launch counts them before it writes, and refuses a demo that is full.
+  * Launches at the same moment each see room, so a launch counts again after it
+    writes. If the demo is then over the limit, the launch deletes its own item
+    before any runner starts and answers `409 too_many_instances`.
+  * A demo therefore never keeps more than 5. Two launches that race for the last
+    place can both withdraw, and the person launches again.
+* Each click of **Launch another** is a new instance. Two clicks start two
+  deployments, up to the limit.
 * The `launchpad:instance` tag is not set on `default`. Adding it would change
   the tags of every demo that is already running on its next update.
 * A Launchpad from before instances cannot see a `STATE#<instance>` item. After a
@@ -489,7 +498,7 @@ Steps of a run:
      to 8 times.
 6. After an interrupted run, the state lock may be stale. The runner clears it
    with `force-unlock`. This is safe because the `runId` proves no other run of
-   this demo is active.
+   this instance is active.
 7. On success, read `launchpad_url` with `terraform output`.
 
 Secrets reach Terraform only as process environment (`TF_VAR_*`, and
