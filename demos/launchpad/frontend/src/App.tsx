@@ -1,5 +1,5 @@
 import {useCallback, useEffect, useState} from 'react';
-import {api, ApiError, User} from './api';
+import {api, ApiError, DEFAULT_INSTANCE, User} from './api';
 import {CredentialsPage} from './components/CredentialsPage';
 import {Demos} from './components/Demos';
 import {Logo} from './components/Logo';
@@ -10,8 +10,9 @@ import {SignIn} from './components/SignIn';
 type View = 'demos' | 'credentials';
 const VIEWS: View[] = ['demos', 'credentials'];
 
-// A demo's log has a page of its own: #log/<demo id>.
-type Route = {view: View} | {log: string};
+// An instance's log has a page of its own: #log/<demo id>/<instance id>. An address without
+// the instance, from before instances existed, is for the default one.
+type Route = {view: View} | {log: string; instance: string};
 const LOG_PREFIX = 'log/';
 
 // The address bar holds the page in the hash, so the page has no routes for the host to know about.
@@ -19,7 +20,8 @@ const fromHash = (): Route => {
   const h = window.location.hash.slice(1);
   if (h.startsWith(LOG_PREFIX) && h.length > LOG_PREFIX.length) {
     try {
-      return {log: decodeURIComponent(h.slice(LOG_PREFIX.length))};
+      const [log, instance] = h.slice(LOG_PREFIX.length).split('/');
+      return {log: decodeURIComponent(log), instance: instance ? decodeURIComponent(instance) : DEFAULT_INSTANCE};
     } catch {
       return {view: 'demos'};
     }
@@ -51,7 +53,9 @@ export default function App() {
   }, []);
 
   const go = (v: View) => { window.location.hash = v; };
-  const showLog = (id: string) => { window.location.hash = LOG_PREFIX + encodeURIComponent(id); };
+  const showLog = (id: string, instance: string) => {
+    window.location.hash = `${LOG_PREFIX}${encodeURIComponent(id)}/${encodeURIComponent(instance)}`;
+  };
 
   if (loadError) return <main className="gate"><Notice tone="danger" alert>{loadError}</Notice><div><button onClick={loadUser}>Retry</button></div></main>;
   if (user === undefined) return <main className="gate"><p className="muted">Loading…</p></main>;
@@ -78,7 +82,7 @@ export default function App() {
         </span>
       </header>
       <main className={`page${'log' in view ? ' wide' : ''}`}>
-        {'log' in view && <LogView key={view.log} id={view.log} onBack={() => go('demos')} />}
+        {'log' in view && <LogView key={`${view.log}/${view.instance}`} id={view.log} instance={view.instance} onBack={() => go('demos')} />}
         {'view' in view && view.view === 'demos' && <Demos user={user} onNeedCredentials={() => go('credentials')} onShowLog={showLog} />}
         {'view' in view && view.view === 'credentials' && <CredentialsPage current={user.credentials} onChanged={loadUser} />}
       </main>

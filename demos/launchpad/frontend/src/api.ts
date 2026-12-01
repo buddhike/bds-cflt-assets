@@ -23,7 +23,19 @@ export type DemoStatus =
   | 'tearing_down'
   | 'teardown_failed';
 
+/** The id of the instance that deployments made before instances existed became. */
+export const DEFAULT_INSTANCE = 'default';
+
+/** How many instances of one demo may exist. The server enforces it. */
+export const MAX_INSTANCES = 5;
+
+/** One deployment of a demo. */
 export interface DemoState {
+  /** The instance id: `default`, or 6 hex characters. */
+  instance: string;
+  /** What the person who launched it called it. Empty if nothing. */
+  label: string;
+  createdAt: number;
   status: DemoStatus;
   url: string;
   error: string;
@@ -51,7 +63,10 @@ export interface Demo {
   valid: boolean;
   problems: string[];
   needsConfluent: boolean;
+  /** The instance the request named, with its log tail on a request for one demo. */
   state: DemoState | null;
+  /** Every instance of the demo, oldest first, without log tails. */
+  instances: DemoState[];
 }
 
 export class ApiError extends Error {
@@ -84,6 +99,9 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
   return data as T;
 }
 
+const instancePath = (id: string, instance: string) =>
+  `/demos/${encodeURIComponent(id)}/instances/${encodeURIComponent(instance)}`;
+
 export const api = {
   me: () => call<User>('GET', '/me'),
   /** Always answers that a code was sent, whatever the number is. Only a malformed number is refused. */
@@ -91,11 +109,14 @@ export const api = {
   verify: (otp: string) => call<{user: User}>('POST', '/auth/verify', {otp}),
   logout: () => call<{ok: boolean}>('POST', '/auth/logout'),
   demos: () => call<{demos: Demo[]}>('GET', '/demos'),
-  demo: (id: string) => call<Demo>('GET', `/demos/${encodeURIComponent(id)}`),
+  /** One instance of a demo, with its log. An instance that is not deployed is a 404. */
+  instance: (id: string, instance: string) => call<Demo>('GET', instancePath(id, instance)),
   refreshDemos: () => call<{demos: Demo[]}>('POST', '/demos/refresh'),
-  launch: (id: string) => call<Demo>('POST', `/demos/${encodeURIComponent(id)}/launch`),
-  update: (id: string) => call<Demo>('POST', `/demos/${encodeURIComponent(id)}/update`),
-  teardown: (id: string) => call<Demo>('POST', `/demos/${encodeURIComponent(id)}/teardown`),
+  /** Launches a new instance, and answers with the demo, whose `state` is the new instance. */
+  launch: (id: string, label: string) => call<Demo>('POST', `/demos/${encodeURIComponent(id)}/instances`, {label}),
+  retryLaunch: (id: string, instance: string) => call<Demo>('POST', `${instancePath(id, instance)}/launch`),
+  update: (id: string, instance: string) => call<Demo>('POST', `${instancePath(id, instance)}/update`),
+  teardown: (id: string, instance: string) => call<Demo>('POST', `${instancePath(id, instance)}/teardown`),
   credentials: () => call<Credentials>('GET', '/credentials'),
   saveCredentials: (apiKey: string, apiSecret: string) =>
     call<Credentials>('PUT', '/credentials', {apiKey, apiSecret}),

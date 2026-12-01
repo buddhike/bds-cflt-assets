@@ -222,6 +222,7 @@ The components, their classes and their rules:
 | Tag | `ul.tags > li.tag` | The Confluent Cloud products a demo shows, in the order of `demo.json` |
 | Notice | `.notice` + `.ok` `.warn` `.danger`, an icon, a bold lead-in | For anything a person must read. A left bar, never a full tint |
 | Card | `.card` in `.cards` | `.card-head` has a `.tile`, an `h3` and a `.pill`. Buttons sit in `.actions` at the bottom |
+| Instances | `ul.instances > li.instance` in a `.card` | One row per deployment of a demo, under a hairline. Each has a name, its own `.pill` and its own buttons, so it has its own `.primary`. The card's `.actions` button is `.primary` only while the demo has no instance |
 | Panel | `.panel` with `.panel-head` | A titled region of a workbench |
 | KPI | `.kpis > .kpi` | `.label`, `.kpi-value`, `.kpi-sub` (+ `.ok` `.warn` `.danger`) |
 | Health tile | `.health` + `.warn` `.danger` | A named thing and two numbers, with a left bar in the status tone |
@@ -283,6 +284,8 @@ Launchpad uses comfortable density.
 * `.page` is 64rem wide, centred.
 * A page begins with `.page-head` (title, one sentence, the page's one action).
 * Demos are `.cards`.
+* A demo that is deployed lists its instances in its card. The card's form
+  launches another, with an optional name.
 * Sign in and "credentials needed" use `.gate`.
 * A demo's log opens on its own `.page.wide` and uses `.log`.
 
