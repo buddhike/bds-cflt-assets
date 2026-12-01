@@ -85,8 +85,11 @@ type consoleState struct {
 	adjust  *tokenBucket
 	lookup  *tokenBucket
 	timeout time.Duration
-	// slot holds one token while an adjustment runs. Adjustments run one at a time, so that
-	// two clicks cannot both read the same quantity and write the same result.
+	// slot holds one token while an adjustment runs, so that two adjustments never interleave
+	// their read-modify-write cycles. That is all it does. It does not make a result right: the
+	// table lags, so two clicks inside the lag both read the old quantity and write the same
+	// one (which is the demo), and other writers (the live events, the catalogue load) can write
+	// the key between a read and a write.
 	slot chan struct{}
 }
 

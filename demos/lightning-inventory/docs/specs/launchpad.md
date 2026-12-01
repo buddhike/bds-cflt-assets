@@ -312,7 +312,10 @@ Rules of Sell and Stock, after the table is read:
 | One console request | 10 s, the wait for another adjustment included |
 | Adjustments at once | 1 (see below) |
 
-* Adjustments run **one at a time** in the control task. Two concurrent clicks cannot both read one quantity and write the same result because of a race in the server. A request waits for its turn inside its 10 s.
+* Adjustments run **one at a time** in the control task, so two adjustments never interleave their read-modify-write cycles. A request waits for its turn inside its 10 s. This is all the lock does. It does not make a result right:
+  * The table lags. Two clicks inside the lag both read the old quantity and write the same one. That is the demo, and the responses show it.
+  * Other writers (the live events and the catalogue load) can write the same key between an adjustment's read and its write, and the adjustment then overwrites theirs.
+  * The server keeps no record of what it last wrote, so a write the table has not shown yet is not known to the next read.
 * There is exactly one control task (`desired_count = 1`, never two at once), so one task serialises them all. Two control tasks would not serialise against each other. The catalogue check is stateless, so it would work with any number of them.
 * An adjustment that has started is finished or abandoned within the timeout even if the browser leaves, because its read and write belong together.
 * A write that gets no acknowledgement in time returns 504 or 502 and says the record **may or may not** have been written. Query shows what the table has. The write is an absolute quantity, so a retry is harmless.
@@ -484,7 +487,7 @@ Service accounts, their roles and keys:
 | query | `DeveloperRead` on the topic, `DeveloperRead` on Schema Registry subjects (the registry holds this demo's one schema) | Global | query tasks |
 | status | `CloudClusterAdmin` on the cluster | Global | control task (the table's status) |
 | control | `MetricsViewer` on the cluster | Cloud | control task (the Metrics API) |
-| console | `DeveloperWrite` on the topic; `DeveloperRead` on the topic; `DeveloperRead` on Schema Registry subjects | Kafka (cluster-scoped), Global | control task only (the read-after-write panel: Query, Sell, Stock) |
+| console | `DeveloperWrite` on the topic; `DeveloperRead` on the topic; `DeveloperRead` on Schema Registry subjects | Kafka (cluster-scoped), Global | control task only (the read-after-write panel: Query, Sell, Stock). Roles are on the account, so each key carries all of them |
 
 `tf/tests` and `contract_test.go` check the split:
 
@@ -510,11 +513,15 @@ Service accounts, their roles and keys:
   * It is a separate account so the control account's Cloud key keeps only `MetricsViewer`. The cluster holds only this demo's topic.
   * `ResourceOwner` on the topic, the narrowest documented management role, was suggested but is not known to work.
 * The query account reads every subject of the registry. So does the console account.
-* **The control task, which people reach through the UI, holds a key that can write the topic** (the console's Kafka key, `DeveloperWrite` on the topic).
+* **The control task, which people reach through the UI, holds keys that can write the topic** (the console account's).
+  * Roles are bound to the account, not to a key, so each of the console's two keys carries all three roles of the account: `DeveloperWrite` and `DeveloperRead` on the topic, `DeveloperRead` on Schema Registry.
+  * The Kafka key, used to write, can also read the topic.
+  * The Global key, used to look up, belongs to an account that also holds `DeveloperWrite` on the topic. Whether a Global key can write to Kafka is not documented here, so treat it as able to.
   * The code writes one position the catalogue stocks, with a quantity of 0 to 500, at most 5 times per second.
-  * A compromised control task could write other records to this topic. The key is confined to that topic and cannot create or delete anything.
-  * The console's Global key is read-only (`DeveloperRead`), like the query tasks'.
+  * A compromised control task could write other records to this topic. **That includes a record with a null value, which deletes that key's row from the compacted topic and from the Lightning Table** (Modes row of "Verified facts"). The producers' key could do the same.
+  * The keys cannot create or delete topics, schemas or tables.
   * Both are in the control task's definition only, injected from Secrets Manager, and are the console account's alone.
+  * One console account was chosen over a read account and a write account, so this stays.
 
 ## Launchpad contract
 
@@ -563,7 +570,7 @@ Service accounts, their roles and keys:
 * **Console.**
   * A missing console variable stops the control task at start, naming it (`config.Load`). A setting that is present and wrong (a Kafka bootstrap that is not `host:port`, say) does not: the control task logs an Error, "The inventory console is off", and runs with the console off. Its three endpoints answer 503, and the UI, the heartbeat and every load work. The console does not come back until the task restarts.
   * A read right after a write may return the old quantity: the lag is the demo, and no delay is stated (item 10 of "Not documented").
-  * Adjustments are serialised inside one control task, and there is only one.
+  * Adjustments are serialised inside one control task, and there is only one. That stops interleaved cycles only: a read inside the table's lag, or a write by the live events or the catalogue load between a read and a write, still gives a result the user did not expect.
   * The console is refused until the table is ACTIVE, as the loads are.
   * It reads the table with a Global key whose behaviour on a Standard cluster is unverified (checklist item 3 for the query account, item 11 for the console's).
   * A control task replaced by an update has no console state to lose: the limits refill at start.
@@ -617,6 +624,6 @@ Moving a running demo from the earlier design (app-enabled table) to this one:
 9. The producers' key (`DeveloperWrite` on the topic only) can produce, with the cluster-scoped key.
 10. CloudWatch shows `Latency` percentiles at 1 s for two tasks together.
 11. **Console look-up.** The console's Global key (`DeveloperRead` on the topic and the subjects) authenticates to the query endpoint. `WHERE key = x'<hex>'` is accepted. The answer's schema has a `quantity` column and one row for a loaded position (item 9 of "Not documented"). A failure shows in the console's error as a kind (refused with its HTTP status, not the documented shape, unreachable). The control task's log has the detail.
-12. **Console write.** The console's Kafka key (`DeveloperWrite` on the topic only, cluster-scoped) can produce one record with acks from all replicas from the control task, and the response has a partition and an offset. The first write includes the connection, so its `ack_ms` is higher.
+12. **Console write.** The console's Kafka key (cluster-scoped; its account holds `DeveloperWrite` and `DeveloperRead` on the topic) can produce one record with acks from all replicas from the control task, and the response has a partition and an offset. The first write includes the connection, so its `ack_ms` is higher.
 13. **Read-after-write.** Click Sell, then Query repeatedly. Note how long the table takes to show the new quantity. Nothing documents it (item 10 of "Not documented").
 14. **Console refusals.** Sell at 0 and Stock at 500 answer 409. A position not yet loaded answers 404.

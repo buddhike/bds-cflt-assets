@@ -482,8 +482,8 @@ func TestSellAndStockWriteAndTheTableLags(t *testing.T) {
 		t.Fatalf("written %v", w)
 	}
 
-	// two clicks inside the lag both read the old quantity: the table lags, the server has not
-	// raced, and the responses say what was read and what was written
+	// two clicks inside the lag both read the old quantity and write the same one: that is the
+	// table lagging, not the cycles interleaving, and the responses say what was read and written
 	c.table.apply()
 	r1, r2 := decodeMap(t, c.adjust("sell")), decodeMap(t, c.adjust("sell"))
 	if r1["previous_quantity"] != float64(10) || r2["previous_quantity"] != float64(10) || r1["written_quantity"] != float64(9) || r2["written_quantity"] != float64(9) {
@@ -549,9 +549,9 @@ func TestAdjustRefusals(t *testing.T) {
 	}
 }
 
-// Adjustments run one at a time, so two clicks cannot both read a quantity and write the same
-// result. The table here is instant, so the only way two sells can write the same quantity is
-// to run side by side.
+// Adjustments run one at a time, so their read-modify-write cycles never interleave. The table
+// here is instant (no lag, no other writer), so the only way two sells can write the same
+// quantity is to run side by side.
 func TestAdjustmentsAreSerialised(t *testing.T) {
 	c := newConsole(t)
 	c.s.console.adjust = newTokenBucket(1000, 1000, *c.clock) // not what this test is about

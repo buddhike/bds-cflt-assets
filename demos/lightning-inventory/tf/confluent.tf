@@ -63,10 +63,12 @@ data "confluent_schema_registry_cluster" "demo" {
 #   status       CloudClusterAdmin on the cluster: the control task reads the table's status
 #                with its Global key, and never writes (the client only GETs).
 #   console      the control task's own account for the read-after-write panel (Select,
-#                Query, Sell, Stock), which runs inside a request: DeveloperWrite on the
-#                topic (a Kafka key), DeveloperRead on the topic and on Schema Registry (a
-#                Global key). The same roles as producer and query, in an account of their
-#                own, so that no worker's key is ever given to the control task.
+#                Query, Sell, Stock), which runs inside a request: DeveloperWrite and
+#                DeveloperRead on the topic, DeveloperRead on Schema Registry. The roles of
+#                producer and query together, in an account of their own, so that no worker's
+#                key is ever given to the control task. The Kafka key is used to write and the
+#                Global key to look up, but the roles are on the account, so each key carries
+#                them all.
 #
 # The Lightning Table itself is created by the provider's own credentials (the launching
 # user's Cloud API key), not by any of these.
@@ -245,7 +247,8 @@ resource "confluent_api_key" "producer_kafka" {
 }
 
 # The console's Kafka key, to write a position (Sell, Stock). Like the producers', a
-# cluster-scoped key: it has the roles of the console account, which write the topic only.
+# cluster-scoped key. Roles are bound to the account, not to a key, so this key carries all of
+# the console account's roles: it can read the topic as well as write it.
 resource "confluent_api_key" "console_kafka" {
   display_name = "${local.name}-console-kafka"
   description  = "The control task writing one position at a time to the topic"
@@ -292,8 +295,9 @@ resource "confluent_api_key" "query_global" {
 }
 
 # The console's Global key, to look a position up in the Lightning Table (Query, and the read
-# of Sell and Stock). Like the query tasks', it grants nothing by itself: it has the roles of
-# the console account.
+# of Sell and Stock). It grants nothing by itself: it has the roles of the console account,
+# which include DeveloperWrite on the topic. Whether a Global key can write to Kafka is not
+# documented here, so treat it as able to.
 resource "confluent_api_key" "console_global" {
   display_name = "${local.name}-console-global"
   description  = "The control task looking one position up in the Lightning Table"

@@ -72,8 +72,9 @@ type Config struct {
 
 	// The console's keys are the control task's, for the read-after-write panel (Select,
 	// Query, Sell, Stock) that runs inside a request. They belong to the console service
-	// account, which no other task uses: the Kafka key has DeveloperWrite on the topic, the
-	// Global key DeveloperRead on the topic and on Schema Registry.
+	// account, which no other task uses. The account holds DeveloperWrite and DeveloperRead on
+	// the topic and DeveloperRead on Schema Registry, and roles are on the account, not on a
+	// key: the Kafka key is used to write and the Global key to look up, but each carries all.
 	ConsoleKafkaAPIKey     string
 	ConsoleKafkaAPISecret  string
 	ConsoleGlobalAPIKey    string
