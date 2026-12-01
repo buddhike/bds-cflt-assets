@@ -27,6 +27,9 @@ import (
 const (
 	managedKey = "launchpad:managed"
 	demoKey    = "launchpad:demo"
+	// instanceKey tags what an instance other than the default creates. The default is not
+	// tagged, so a demo that was applied before instances existed is not retagged by an update.
+	instanceKey = "launchpad:instance"
 
 	// Results of a slice, for the logs and for tests.
 	Stale     = "stale"
@@ -45,10 +48,15 @@ var passThrough = []string{"PATH", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
 
 // Event is the payload the runner is invoked with.
 type Event struct {
-	DemoID  string `json:"demoId"`
-	RunID   string `json:"runId"`
-	Resumes int    `json:"resumes"`
+	DemoID string `json:"demoId"`
+	// Instance is empty in an event sent before instances existed, which is for the default.
+	Instance string `json:"instance"`
+	RunID    string `json:"runId"`
+	Resumes  int    `json:"resumes"`
 }
+
+// Target is the instance the event is for.
+func (e Event) Target() runs.Target { return runs.Target{Demo: e.DemoID, Instance: e.Instance} }
 
 // Runner does slices of runs.
 type Runner struct {
@@ -90,10 +98,10 @@ type failure string
 
 func (f failure) Error() string { return string(f) }
 
-func backendArgs(svc *services.Services, demoID string) []string {
+func backendArgs(svc *services.Services, t runs.Target) []string {
 	return []string{
 		"-backend-config=bucket=" + svc.Settings.StateBucket,
-		"-backend-config=key=demos/" + demoID + "/terraform.tfstate",
+		"-backend-config=key=" + t.StateKey(),
 		"-backend-config=region=" + svc.Settings.Region,
 		"-backend-config=use_lockfile=true",
 		"-backend-config=encrypt=true",
@@ -102,28 +110,33 @@ func backendArgs(svc *services.Services, demoID string) []string {
 
 // BuildEnv is the environment Terraform runs with. ref is the commit the demo was
 // downloaded at: a demo that publishes an image per commit can deploy exactly that one.
-func (r *Runner) BuildEnv(demoID, ref string, creds *credentials.Credentials) (map[string]string, error) {
+func (r *Runner) BuildEnv(t runs.Target, ref string, creds *credentials.Credentials) (map[string]string, error) {
 	env := map[string]string{}
 	for _, k := range passThrough {
 		if v, ok := r.LookupEnv(k); ok {
 			env[k] = v
 		}
 	}
-	tags, err := json.Marshal(map[string]string{managedKey: "true", demoKey: demoID})
+	tagMap := map[string]string{managedKey: "true", demoKey: t.Demo}
+	if !t.IsDefault() {
+		tagMap[instanceKey] = t.Instance
+	}
+	tags, err := json.Marshal(tagMap)
 	if err != nil {
 		return nil, err
 	}
 	for k, v := range map[string]string{
-		"HOME":                     filepath.Join(r.Work, "home"),
-		"TF_IN_AUTOMATION":         "1",
-		"TF_INPUT":                 "0",
-		"TF_CLI_ARGS":              "-no-color",
-		"TF_DATA_DIR":              filepath.Join(r.Work, "data", demoID),
-		"TF_PLUGIN_CACHE_DIR":      filepath.Join(r.Work, "plugin-cache"),
-		"TF_VAR_aws_region":        r.Svc.Settings.Region,
-		"TF_VAR_launchpad_demo_id": demoID,
-		"TF_VAR_launchpad_ref":     ref,
-		"TF_VAR_launchpad_tags":    string(tags),
+		"HOME":                         filepath.Join(r.Work, "home"),
+		"TF_IN_AUTOMATION":             "1",
+		"TF_INPUT":                     "0",
+		"TF_CLI_ARGS":                  "-no-color",
+		"TF_DATA_DIR":                  filepath.Join(r.Work, "data", t.Slug()),
+		"TF_PLUGIN_CACHE_DIR":          filepath.Join(r.Work, "plugin-cache"),
+		"TF_VAR_aws_region":            r.Svc.Settings.Region,
+		"TF_VAR_launchpad_demo_id":     t.Demo,
+		"TF_VAR_launchpad_instance_id": t.ID(),
+		"TF_VAR_launchpad_ref":         ref,
+		"TF_VAR_launchpad_tags":        string(tags),
 	} {
 		env[k] = v
 	}
@@ -154,12 +167,13 @@ func environ(env map[string]string) []string {
 // it was.
 func (r *Runner) Run(ctx context.Context, ev Event, remaining func() time.Duration) (string, error) {
 	svc := r.Svc
-	state, err := runs.GetRaw(ctx, svc, runs.DefaultOf(ev.DemoID))
+	target := ev.Target()
+	state, err := runs.GetRaw(ctx, svc, target)
 	if err != nil {
 		return "", err
 	}
 	if state == nil || state.RunID != ev.RunID || (state.Status != runs.Launching && state.Status != runs.Updating && state.Status != runs.TearingDown) {
-		svc.Log.Warn("Ignoring a runner invocation for a run that is no longer current", "demo", ev.DemoID)
+		svc.Log.Warn("Ignoring a runner invocation for a run that is no longer current", "demo", ev.DemoID, "instance", target.ID())
 		return Stale, nil
 	}
 
@@ -180,7 +194,7 @@ func (r *Runner) Run(ctx context.Context, ev Event, remaining func() time.Durati
 	if err == nil {
 		return result, nil
 	}
-	svc.Log.Error("Run failed", "demo", ev.DemoID, "error", err)
+	svc.Log.Error("Run failed", "demo", ev.DemoID, "instance", target.ID(), "error", err)
 	message := err.Error()
 	if len(message) > maxMessage {
 		message = strings.ToValidUTF8(message[:maxMessage], "")
@@ -196,7 +210,7 @@ func (r *Runner) Run(ctx context.Context, ev Event, remaining func() time.Durati
 			outcome.Restore = state.Previous()
 		}
 	}
-	if _, ferr := runs.Finish(ctx, svc, runs.DefaultOf(ev.DemoID), ev.RunID, a.failedStatus, outcome); ferr != nil {
+	if _, ferr := runs.Finish(ctx, svc, target, ev.RunID, a.failedStatus, outcome); ferr != nil {
 		return "", ferr
 	}
 	svc.Metrics.Count(a.failedMetric, "demo", ev.DemoID)
@@ -225,6 +239,7 @@ type slice struct {
 // do the work of the slice. Any error it returns fails the run.
 func (a *slice) do(ctx context.Context) (string, error) {
 	svc, ev, state := a.Svc, a.ev, a.state
+	target := ev.Target()
 	var creds *credentials.Credentials
 	if state.NeedsConfluent {
 		var err error
@@ -249,15 +264,19 @@ func (a *slice) do(ctx context.Context) (string, error) {
 	if len(ref) > 12 {
 		ref = ref[:12]
 	}
-	log.Add(fmt.Sprintf("Launchpad: %s %s at %s (slice %d)", action, ev.DemoID, ref, ev.Resumes+1))
+	name := ev.DemoID
+	if !target.IsDefault() {
+		name += " instance " + target.Instance
+	}
+	log.Add(fmt.Sprintf("Launchpad: %s %s at %s (slice %d)", action, name, ref, ev.Resumes+1))
 
 	// Terraform fails on a plugin cache or data directory that does not exist.
-	for _, sub := range []string{"home", "plugin-cache", filepath.Join("data", ev.DemoID)} {
+	for _, sub := range []string{"home", "plugin-cache", filepath.Join("data", target.Slug())} {
 		if err := os.MkdirAll(filepath.Join(a.Work, sub), 0o755); err != nil {
 			return "", err
 		}
 	}
-	demoDir, err := source.Download(ctx, svc, state.Ref, state.Path, filepath.Join(a.Work, "src", ev.DemoID))
+	demoDir, err := source.Download(ctx, svc, state.Ref, state.Path, filepath.Join(a.Work, "src", target.Slug()))
 	if err != nil {
 		return "", err
 	}
@@ -277,19 +296,19 @@ func (a *slice) do(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	env, err := a.BuildEnv(ev.DemoID, state.Ref, creds)
+	env, err := a.BuildEnv(target, state.Ref, creds)
 	if err != nil {
 		return "", err
 	}
 	onTick := func() {
-		if _, err := runs.UpdateLog(ctx, svc, runs.DefaultOf(ev.DemoID), ev.RunID, log.Text()); err != nil {
-			svc.Log.Warn("Could not record progress", "demo", ev.DemoID, "error", err)
+		if _, err := runs.UpdateLog(ctx, svc, target, ev.RunID, log.Text()); err != nil {
+			svc.Log.Warn("Could not record progress", "demo", ev.DemoID, "instance", target.ID(), "error", err)
 		}
 	}
 	tf := terraform.New(binary, tfDir, environ(env), log, onTick)
 	tf.Grace = a.Grace
 
-	initArgs := append([]string{"init", "-input=false", "-reconfigure"}, backendArgs(svc, ev.DemoID)...)
+	initArgs := append([]string{"init", "-input=false", "-reconfigure"}, backendArgs(svc, target)...)
 	init, err := tf.Run(ctx, time.Time{}, initArgs...)
 	if err != nil {
 		return "", err
@@ -354,13 +373,13 @@ func (a *slice) do(ctx context.Context) (string, error) {
 	}
 	svc.Metrics.Emit("TerraformSeconds", time.Since(a.started).Seconds(), "Seconds", "action", a.verb)
 	if a.destroy {
-		if _, err := runs.FinishGone(ctx, svc, runs.DefaultOf(ev.DemoID), ev.RunID); err != nil {
+		if _, err := runs.FinishGone(ctx, svc, target, ev.RunID); err != nil {
 			return "", err
 		}
 		return Destroyed, nil
 	}
 	text := log.Text()
-	if _, err := runs.Finish(ctx, svc, runs.DefaultOf(ev.DemoID), ev.RunID, runs.Running, runs.Outcome{URL: url, Tail: &text}); err != nil {
+	if _, err := runs.Finish(ctx, svc, target, ev.RunID, runs.Running, runs.Outcome{URL: url, Tail: &text}); err != nil {
 		return "", err
 	}
 	svc.Metrics.Count(a.doneMetric, "demo", ev.DemoID)
@@ -405,14 +424,14 @@ func (a *slice) resume(ctx context.Context, why string) (string, error) {
 		return "", failure(fmt.Sprintf("Not finished after %d attempts", a.MaxResumes+1))
 	}
 	a.tail.Add(fmt.Sprintf("Launchpad: %s, continuing in a new invocation", why))
-	current, err := runs.UpdateLogAndResumes(ctx, svc, runs.DefaultOf(ev.DemoID), ev.RunID, a.tail.Text(), ev.Resumes+1)
+	current, err := runs.UpdateLogAndResumes(ctx, svc, ev.Target(), ev.RunID, a.tail.Text(), ev.Resumes+1)
 	if err != nil {
 		return "", err
 	}
 	if !current {
 		return Stale, nil
 	}
-	if err := runs.InvokeResume(ctx, svc, runs.DefaultOf(ev.DemoID), ev.RunID, ev.Resumes+1); err != nil {
+	if err := runs.InvokeResume(ctx, svc, ev.Target(), ev.RunID, ev.Resumes+1); err != nil {
 		return "", fmt.Errorf("continue the run: %w", err)
 	}
 	return Resumed, nil

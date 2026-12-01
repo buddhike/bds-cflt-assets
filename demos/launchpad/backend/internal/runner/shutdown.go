@@ -69,7 +69,7 @@ func (a *slice) shutDownDemo(ctx context.Context, tf *terraform.Terraform, creds
 	h, err := parseHook(raw)
 	if err != nil {
 		log.Add("Launchpad: not asking the demo to shut down, because its " + shutdownOutput + " output is unusable: " + err.Error())
-		a.Svc.Log.Warn("Unusable shutdown output", "demo", a.ev.DemoID, "problem", err.Error())
+		a.Svc.Log.Warn("Unusable shutdown output", "demo", a.ev.DemoID, "instance", a.ev.Target().ID(), "problem", err.Error())
 		return nil
 	}
 	log.Hide(h.Token)
