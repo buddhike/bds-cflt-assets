@@ -11,6 +11,9 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -292,14 +295,40 @@ func TestAnUnusableRecordIsNotRetried(t *testing.T) {
 	if !errors.Is(err, catalogstore.ErrNotUsable) || f.calls != 1 || time.Since(start) > 5*time.Second {
 		t.Fatalf("%v after %d calls in %v", err, f.calls, time.Since(start))
 	}
+	// The operator is told what mends it, because the task will not.
+	if !strings.Contains(err.Error(), "delete the item with id catalogue") {
+		t.Fatalf("no remedy in %q", err)
+	}
 }
 
-// The whole of the retries fits inside the health check's grace period, with each call at its
-// longest (a read and a first write, 5 s apiece, as catalogstore bounds them).
+// The restore, at its slowest, ends before the control service's health check gives up on the task,
+// leaving the load balancer the time it needs to see the task healthy: a task that listens late
+// is stopped as unhealthy. The limits are read from the Terraform, not copied here.
 func TestTheRestoreFitsInTheHealthCheckGrace(t *testing.T) {
+	number := func(file, pattern string) int {
+		t.Helper()
+		b, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := regexp.MustCompile(pattern).FindSubmatch(b)
+		if m == nil {
+			t.Fatalf("%s has no %s", file, pattern)
+		}
+		n, err := strconv.Atoi(string(m[1]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	grace := time.Duration(number("../../tf/ecs.tf", `(?m)^\s*health_check_grace_period_seconds\s*=\s*(\d+)`)) * time.Second
+	interval := time.Duration(number("../../tf/network.tf", `(?m)^\s*interval\s*=\s*(\d+)`)) * time.Second
+	checks := number("../../tf/network.tf", `(?m)^\s*healthy_threshold\s*=\s*(\d+)`)
+	// Each attempt is a read and a first write, each as long as catalogstore lets a call take.
 	worst := time.Duration(restoreAttempts)*2*catalogstore.DefaultTimeout + time.Duration(restoreAttempts-1)*restoreWait
-	if worst >= 60*time.Second {
-		t.Fatalf("the restore can take %v, past the 60 s the control service's health check allows", worst)
+	healthy := time.Duration(checks) * interval
+	if worst+healthy >= grace {
+		t.Fatalf("the restore can take %v and the load balancer needs %v more to see the task healthy, past the %v the control service is given", worst, healthy, grace)
 	}
 }
 

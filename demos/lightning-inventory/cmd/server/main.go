@@ -172,7 +172,8 @@ type restorer interface {
 // before the task starts, and a new permission can take a few seconds to be in effect.
 const (
 	// Four attempts, each at worst a read and a first write of 5 s apiece, with 3 s between
-	// them, end inside the 60 s the control service's health check is given (tf/ecs.tf).
+	// them, are 49 s at worst. The control service's health check grace (tf/ecs.tf) covers that
+	// and the time the load balancer needs to see the task healthy; main_test.go checks it.
 	restoreAttempts = 4
 	restoreWait     = 3 * time.Second
 )
@@ -197,6 +198,10 @@ func restoreCatalogue(ctx context.Context, r restorer, attempts int, wait time.D
 			t.Stop()
 		case <-t.C:
 		}
+	}
+	if errors.Is(err, catalogstore.ErrNotUsable) {
+		// Nothing a restart does will mend it, so say what will.
+		return fmt.Errorf("the catalogue's state could not be restored: %w (delete the item with id catalogue from the catalogue table to start afresh: see Restore in docs/specs/launchpad.md)", err)
 	}
 	return fmt.Errorf("the catalogue's state could not be restored: %w", err)
 }

@@ -266,7 +266,10 @@ resource "aws_ecs_service" "control" {
 
   deployment_minimum_healthy_percent = 0
   deployment_maximum_percent         = 100
-  health_check_grace_period_seconds  = 60
+  # The task reads its saved state from DynamoDB before it listens (cmd/server, restoreCatalogue:
+  # at worst 49 s), and the load balancer then needs two good checks 15 s apart. A task that is not
+  # healthy by the end of this is stopped, so it covers both with room to spare.
+  health_check_grace_period_seconds = 120
 
   # A task that cannot start, for example because the image is private, fails the
   # apply instead of retrying until the wait times out.
