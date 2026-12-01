@@ -232,9 +232,12 @@ func (s *Service) QueryPosition(ctx context.Context, p Position) (QueryResult, e
 }
 
 // AdjustPosition is Sell and Stock: read the quantity from the table, write it minus or plus
-// one to the topic, and report what Kafka acknowledged. One adjustment runs at a time. It is
-// finished or abandoned within the console's timeout whether or not the browser is still
-// there: the read and the write belong together.
+// one to the topic, and report what Kafka acknowledged. One adjustment runs at a time.
+//
+// The whole request, the wait for its turn included, takes at most the console's timeout. A
+// request that is still waiting for its turn when the browser leaves is dropped and writes
+// nothing. Once it has its turn, the read and the write belong together: they are finished or
+// abandoned within the timeout whether or not the browser is still there.
 func (s *Service) AdjustPosition(ctx context.Context, req AdjustRequest) (AdjustResult, error) {
 	var delta int
 	switch req.Action {
@@ -254,14 +257,21 @@ func (s *Service) AdjustPosition(ctx context.Context, req AdjustRequest) (Adjust
 	if !s.console.adjust.allow(s.o.Now()) {
 		return AdjustResult{}, tooMany(fmt.Sprintf("at most %d adjustments per second", MaxAdjustmentsPerSec))
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.console.timeout)
-	defer cancel()
+	deadline := time.Now().Add(s.console.timeout)
+	waitCtx, cancelWait := context.WithDeadline(ctx, deadline)
+	defer cancelWait()
 	select {
 	case s.console.slot <- struct{}{}:
 		defer func() { <-s.console.slot }()
-	case <-ctx.Done():
+	case <-waitCtx.Done():
+		if ctx.Err() != nil {
+			return AdjustResult{}, ctx.Err() // the browser left while it waited: nothing is read or written
+		}
 		return AdjustResult{}, fmt.Errorf("%w: another adjustment is still running", ErrTimeout)
 	}
+	// It has its turn: from here on the read and the write are not tied to the browser.
+	ctx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
+	defer cancel()
 
 	prev, found, err := s.o.Positions.Lookup(ctx, s.o.Topic, req.SKU, req.LocationID)
 	if err != nil {

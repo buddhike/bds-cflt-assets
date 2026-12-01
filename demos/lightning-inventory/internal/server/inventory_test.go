@@ -105,6 +105,9 @@ func (w *fakeWriter) Write(ctx context.Context, sku, loc string, q int32) (worke
 	if w.onWrite != nil {
 		w.onWrite(ctx)
 	}
+	if err := ctx.Err(); err != nil { // as the real writer, whose context has ended
+		return worker.Ack{}, err
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.err != nil {
@@ -788,24 +791,27 @@ func TestConsoleRequestsAreBounded(t *testing.T) {
 	}
 }
 
-// Waiting behind another adjustment is part of the request's time: it ends with the timeout, and
-// the one that was running is not disturbed.
+// Waiting behind another adjustment is part of the request's time: it ends with the timeout.
+// The adjustment that was running has the same limit, from its own start, so one that is stuck
+// (here, a table that ignores its context) ends at its deadline too and writes nothing, and the
+// place in line is free again.
 func TestWaitingForAnotherAdjustmentIsBounded(t *testing.T) {
 	c := newConsole(t)
 	c.s.console.timeout = 200 * time.Millisecond
+	c.s.console.adjust = newTokenBucket(1000, 1000, *c.clock)
 	c.table.put(c.sku, c.loc, 10)
 	release := make(chan struct{})
 	started := make(chan struct{})
 	c.table.onLookup = func(_ context.Context, n int) {
 		if n == 1 {
 			close(started)
-			<-release // the first adjustment is slow, whatever its context says
+			<-release // the first adjustment is stuck, whatever its context says
 		}
 	}
 	first := make(chan *httptest.ResponseRecorder, 1)
 	go func() { first <- c.adjust("sell") }()
 	<-started
-	rec := c.adjust("sell")
+	rec := within(t, 5*time.Second, func() *httptest.ResponseRecorder { return c.adjust("sell") })
 	if rec.Code != 504 || !strings.Contains(rec.Body.String(), "another adjustment is still running") {
 		t.Fatalf("%d %s", rec.Code, rec.Body.String())
 	}
@@ -813,11 +819,15 @@ func TestWaitingForAnotherAdjustmentIsBounded(t *testing.T) {
 		t.Fatal("the waiting adjustment read the table before its turn")
 	}
 	close(release)
-	if rec := <-first; rec.Code != 200 {
-		t.Fatalf("the running adjustment: %d %s", rec.Code, rec.Body.String())
+	if rec := within(t, 5*time.Second, func() *httptest.ResponseRecorder { return <-first }); rec.Code != 504 {
+		t.Fatalf("the stuck adjustment ends at its own deadline: %d %s", rec.Code, rec.Body.String())
 	}
-	if w := c.w.all(); len(w) != 1 || w[0].quantity != 9 {
-		t.Fatalf("written %v", w)
+	if w := c.w.all(); len(w) != 0 {
+		t.Fatalf("written %v: a request past its deadline writes nothing", w)
+	}
+	c.table.onLookup = nil
+	if rec := within(t, 5*time.Second, func() *httptest.ResponseRecorder { return c.adjust("sell") }); rec.Code != 200 {
+		t.Fatalf("the place in line is free again: %d %s", rec.Code, rec.Body.String())
 	}
 }
 
@@ -839,10 +849,12 @@ func TestAPanicDoesNotBlockTheNextAdjustment(t *testing.T) {
 	}
 }
 
-// An adjustment is finished once it has started, whether or not the browser waits for it: the
-// read and the write belong together.
+// An adjustment that has its turn is finished whether or not the browser waits for it: the read
+// and the write belong together. The fakes end a call whose context has ended, as the real ones
+// do, so this fails if the adjustment is tied to the browser's context.
 func TestAdjustmentOutlivesTheBrowser(t *testing.T) {
 	c := newConsole(t)
+	c.table.ctxErr = true
 	c.table.put(c.sku, c.loc, 10)
 	ctx, cancel := context.WithCancel(context.Background())
 	c.table.onLookup = func(context.Context, int) { cancel() } // the browser goes away mid-adjustment
@@ -850,8 +862,76 @@ func TestAdjustmentOutlivesTheBrowser(t *testing.T) {
 	if err != nil || res.WrittenQuantity != 9 {
 		t.Fatalf("%+v %v", res, err)
 	}
-	if w := c.w.all(); len(w) != 1 {
+	if w := c.w.all(); len(w) != 1 || w[0].quantity != 9 {
 		t.Fatalf("written %v", w)
+	}
+	// and the same when the browser leaves while the record is being written
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	c.table.onLookup = nil
+	c.w.onWrite = func(context.Context) { cancel2() }
+	*c.clock = c.clock.Add(time.Minute)
+	if res, err := c.s.AdjustPosition(ctx2, AdjustRequest{SKU: c.sku, LocationID: c.loc, Action: ActionSell}); err != nil || res.WrittenQuantity != 8 {
+		t.Fatalf("%+v %v", res, err)
+	}
+}
+
+// An adjustment that is still waiting for its turn when the browser leaves writes nothing, and
+// does not even read: the browser is not there to see the result.
+func TestQueuedAdjustmentLeavesWithItsBrowser(t *testing.T) {
+	c := newConsole(t)
+	c.s.console.adjust = newTokenBucket(1000, 1000, *c.clock)
+	c.table.put(c.sku, c.loc, 10)
+	release := make(chan struct{})
+	started := make(chan struct{})
+	c.table.onLookup = func(_ context.Context, n int) {
+		if n == 1 {
+			close(started)
+			<-release
+		}
+	}
+	first := make(chan *httptest.ResponseRecorder, 1)
+	go func() { first <- c.adjust("sell") }()
+	<-started
+
+	// one through the service, one through the handler, both queued behind the first
+	svcCtx, svcCancel := context.WithCancel(context.Background())
+	svcDone := make(chan error, 1)
+	go func() {
+		_, err := c.s.AdjustPosition(svcCtx, AdjustRequest{SKU: c.sku, LocationID: c.loc, Action: ActionSell})
+		svcDone <- err
+	}()
+	reqCtx, reqCancel := context.WithCancel(context.Background())
+	hdr := cookieHdr()
+	hdr[CSRFHeader] = "1"
+	req := httptest.NewRequest("POST", "/api/inventory/adjust",
+		strings.NewReader(fmt.Sprintf(`{"sku":%q,"location_id":%q,"action":"sell"}`, c.sku, c.loc))).WithContext(reqCtx)
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	handled := make(chan struct{})
+	go func() { c.h.ServeHTTP(rec, req); close(handled) }()
+	time.Sleep(100 * time.Millisecond) // both are waiting for their turn
+
+	svcCancel()
+	reqCancel()
+	if err := within(t, 5*time.Second, func() error { return <-svcDone }); !errors.Is(err, context.Canceled) {
+		t.Fatalf("the queued adjustment, browser gone: %v", err)
+	}
+	within(t, 5*time.Second, func() struct{} { <-handled; return struct{}{} })
+	if rec.Body.Len() != 0 {
+		t.Fatalf("a request whose browser left was answered: %d %s", rec.Code, rec.Body.String())
+	}
+
+	close(release)
+	if r := within(t, 5*time.Second, func() *httptest.ResponseRecorder { return <-first }); r.Code != 200 {
+		t.Fatalf("the running adjustment: %d %s", r.Code, r.Body.String())
+	}
+	if n := c.table.lookupCount(); n != 1 {
+		t.Fatalf("%d look-ups: a queued adjustment whose browser had left still read the table", n)
+	}
+	if w := c.w.all(); len(w) != 1 || w[0].quantity != 9 {
+		t.Fatalf("written %v: only the adjustment that had its turn writes", w)
 	}
 }
 
