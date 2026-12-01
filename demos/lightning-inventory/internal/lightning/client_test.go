@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestQueries(t *testing.T) {
@@ -247,5 +248,141 @@ func TestKeyQuery(t *testing.T) {
 	want := "SELECT * FROM `t` WHERE key = x'534b552d317c4c4f432d32'"
 	if got := KeyQuery("t", "SKU-1", "LOC-2"); got != want {
 		t.Fatalf("got %q", got)
+	}
+}
+
+// answer is a 200 body of the documented shape: a schema with the named columns, and rows.
+func answer(columns []string, rows ...string) string {
+	var cols []string
+	for _, c := range columns {
+		cols = append(cols, `{"name":"`+c+`","type":{"type":"VARCHAR","nullable":false,"length":2147483647}}`)
+	}
+	return `{"api_version":"query/v1","kind":"Statement","result":{"result_format":"JSON","schema":{"columns":[` +
+		strings.Join(cols, ",") + `]},"data":[` + strings.Join(rows, ",") + `]}}`
+}
+
+func TestLookup(t *testing.T) {
+	var gotBody map[string]any
+	var user, pass string
+	status, body := http.StatusOK, ""
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, pass, _ = r.BasicAuth()
+		gotBody = nil
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+	q := &Querier{Endpoint: srv.URL, Catalog: "env-1", Database: "lkc-1", Auth: Auth{"k", "s"}, HTTP: srv.Client()}
+	ctx := context.Background()
+
+	// the request is the primary key look-up, and it is bounded
+	body = answer([]string{"key", "sku", "location_id", "quantity"}, `["534b","SKU-0000001","LOC-0002","42"]`)
+	n, found, err := q.Lookup(ctx, "t", "SKU-0000001", "LOC-0002")
+	if err != nil || !found || n != 42 {
+		t.Fatal(n, found, err)
+	}
+	if want := KeyQuery("t", "SKU-0000001", "LOC-0002"); gotBody["query"] != want {
+		t.Fatalf("query %v, want %q", gotBody["query"], want)
+	}
+	if user != "k" || pass != "s" || gotBody["catalog_name"] != "env-1" || gotBody["database_name"] != "lkc-1" {
+		t.Fatalf("request: %v %v %v", user, pass, gotBody)
+	}
+	opts, _ := gotBody["options"].(map[string]any)
+	if opts["result_format"] != "JSON" || opts["max_result_rows"] != float64(lookupRows) {
+		t.Fatalf("options %v", opts)
+	}
+
+	for name, c := range map[string]struct {
+		body  string
+		want  int
+		found bool
+	}{
+		// the column is found by its name, wherever SELECT * puts it
+		"quantity first":   {answer([]string{"quantity", "sku"}, `["7","SKU-1"]`), 7, true},
+		"quantity last":    {answer([]string{"key", "sku", "location_id", "quantity"}, `["a","b","c","0"]`), 0, true},
+		"upper case name":  {answer([]string{"SKU", "QUANTITY"}, `["x","499"]`), 499, true},
+		"a bare number":    {answer([]string{"quantity"}, `[12]`), 12, true},
+		"no row":           {answer([]string{"key", "sku", "location_id", "quantity"}), 0, false},
+		"no row, no shape": {`{"result":{"data":[]}}`, 0, false},
+	} {
+		body = c.body
+		n, found, err := q.Lookup(ctx, "t", "SKU-0000001", "LOC-0002")
+		if err != nil || n != c.want || found != c.found {
+			t.Errorf("%s: %d %v %v", name, n, found, err)
+		}
+	}
+
+	// an answer that is not what was documented is an error, never a guess
+	for name, b := range map[string]string{
+		"not json":            `<html>`,
+		"rows are not arrays": `{"result":{"data":[{"quantity":1}]}}`,
+		"no schema":           `{"result":{"data":[["1"]]}}`,
+		"no quantity column":  answer([]string{"sku", "location_id"}, `["a","b"]`),
+		"two quantity cols":   answer([]string{"quantity", "Quantity"}, `["1","2"]`),
+		"short row":           answer([]string{"sku", "quantity"}, `["a"]`),
+		"null":                answer([]string{"quantity"}, `[null]`),
+		"not a number":        answer([]string{"quantity"}, `["lots"]`),
+		"a fraction":          answer([]string{"quantity"}, `["1.5"]`),
+		"too big":             answer([]string{"quantity"}, `["3000000000"]`),
+		"an object":           answer([]string{"quantity"}, `[{"v":1}]`),
+		"two rows":            answer([]string{"quantity"}, `["1"]`, `["2"]`),
+	} {
+		body = b
+		if _, found, err := q.Lookup(ctx, "t", "SKU-0000001", "LOC-0002"); err == nil || found {
+			t.Errorf("%s: found=%v err=%v", name, found, err)
+		}
+	}
+
+	// the same failures as Query
+	for st, want := range map[int]error{202: ErrAsync, 429: ErrRateLimited, 404: ErrNotFound} {
+		status = st
+		if _, _, err := q.Lookup(ctx, "t", "SKU-0000001", "LOC-0002"); err != want {
+			t.Errorf("%d: %v", st, err)
+		}
+	}
+	status, body = 400, `{"errors":[{"code":"bad_request","detail":"nope"}]}`
+	if _, _, err := q.Lookup(ctx, "t", "SKU-0000001", "LOC-0002"); err == nil || !strings.Contains(err.Error(), "bad_request: nope") {
+		t.Errorf("a 400 names what Confluent said: %v", err)
+	}
+	status = 500
+	var se *StatusError
+	if _, _, err := q.Lookup(ctx, "t", "SKU-0000001", "LOC-0002"); !errors.As(err, &se) || se.Status != 500 {
+		t.Errorf("500: %v", err)
+	}
+}
+
+// The look-up ends with its context: a table that does not answer cannot hold a request for ever.
+func TestLookupStopsWithItsContext(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+	defer close(release)
+	q := &Querier{Endpoint: srv.URL, Auth: Auth{"k", "s"}, HTTP: srv.Client()}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, _, err := q.Lookup(ctx, "t", "SKU-0000001", "LOC-0002"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	if time.Since(start) > 5*time.Second {
+		t.Fatal("the look-up did not stop at its deadline")
+	}
+}
+
+// The hot path keeps counting rows by whatever shape they have: only Lookup reads values.
+func TestQueryStillCountsRows(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(answer([]string{"a", "b"}, `["1","2"]`, `["3","4"]`, `["5","6"]`)))
+	}))
+	defer srv.Close()
+	q := &Querier{Endpoint: srv.URL, Auth: Auth{"k", "s"}, HTTP: srv.Client()}
+	if n, err := q.Query(context.Background(), "SELECT 1"); err != nil || n != 3 {
+		t.Fatal(n, err)
 	}
 }

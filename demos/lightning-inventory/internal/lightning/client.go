@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -122,36 +123,9 @@ const MaxResultRows = 2500
 // Query runs sql and returns how many rows came back. It reads the whole body, so the
 // caller's timer covers the transfer too.
 func (q *Querier) Query(ctx context.Context, sql string) (rows int, err error) {
-	body, _ := json.Marshal(queryRequest{
-		CatalogName: q.Catalog, DatabaseName: q.Database, Query: sql,
-		Options: queryOptions{MaxResultRows: MaxResultRows, ResultFormat: "JSON"},
-	})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, q.Endpoint, bytes.NewReader(body))
+	raw, err := q.post(ctx, sql, MaxResultRows)
 	if err != nil {
 		return 0, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", protocol.UserAgent)
-	q.Auth.apply(req)
-	resp, err := q.HTTP.Do(req)
-	if err != nil {
-		return 0, err
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse))
-	if err != nil {
-		return 0, err
-	}
-	switch resp.StatusCode {
-	case http.StatusOK:
-	case http.StatusAccepted:
-		return 0, ErrAsync
-	case http.StatusTooManyRequests:
-		return 0, ErrRateLimited
-	case http.StatusNotFound:
-		return 0, ErrNotFound
-	default:
-		return 0, &StatusError{Status: resp.StatusCode, Detail: errorDetail(raw)}
 	}
 	var out struct {
 		Result struct {
@@ -162,6 +136,119 @@ func (q *Querier) Query(ctx context.Context, sql string) (rows int, err error) {
 		return 0, fmt.Errorf("the response is not the documented JSON: %w", err)
 	}
 	return len(out.Result.Data), nil
+}
+
+// post sends sql, asking for at most maxRows rows, and returns the body of a 200 answer.
+func (q *Querier) post(ctx context.Context, sql string, maxRows int) ([]byte, error) {
+	body, _ := json.Marshal(queryRequest{
+		CatalogName: q.Catalog, DatabaseName: q.Database, Query: sql,
+		Options: queryOptions{MaxResultRows: maxRows, ResultFormat: "JSON"},
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, q.Endpoint, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", protocol.UserAgent)
+	q.Auth.apply(req)
+	resp, err := q.HTTP.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse))
+	if err != nil {
+		return nil, err
+	}
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return raw, nil
+	case http.StatusAccepted:
+		return nil, ErrAsync
+	case http.StatusTooManyRequests:
+		return nil, ErrRateLimited
+	case http.StatusNotFound:
+		return nil, ErrNotFound
+	default:
+		return nil, &StatusError{Status: resp.StatusCode, Detail: errorDetail(raw)}
+	}
+}
+
+// lookupRows is how many rows a primary key look-up asks for. The key is unique, so one is
+// the answer; asking for two makes a table that breaks that visible instead of hiding it.
+const lookupRows = 2
+
+// Lookup is the primary key look-up of one position (KeyQuery) and returns its quantity.
+// found is false when the table has no row for the key: that is an answer, not an error.
+//
+// The quantity is read by the column's name from the result's schema, never by its place,
+// because the order of the columns of SELECT * is not documented. The documented JSON
+// result is {"result":{"schema":{"columns":[{"name":..}]},"data":[[..string values..]]}}
+// (docs.confluent.io/cloud/current/lightning-tables/query/api.html). The caller checks that
+// sku and location are in the catalogue: the SQL carries only the hex of their key.
+func (q *Querier) Lookup(ctx context.Context, topic, sku, location string) (quantity int, found bool, err error) {
+	raw, err := q.post(ctx, KeyQuery(topic, sku, location), lookupRows)
+	if err != nil {
+		return 0, false, err
+	}
+	return quantityOf(raw)
+}
+
+// quantityOf reads the quantity of the one row of a look-up's answer.
+func quantityOf(raw []byte) (quantity int, found bool, err error) {
+	var out struct {
+		Result struct {
+			Schema struct {
+				Columns []struct {
+					Name string `json:"name"`
+				} `json:"columns"`
+			} `json:"schema"`
+			Data [][]json.RawMessage `json:"data"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return 0, false, fmt.Errorf("the response is not the documented JSON: %w", err)
+	}
+	rows := out.Result.Data
+	switch {
+	case len(rows) == 0:
+		return 0, false, nil
+	case len(rows) > 1:
+		return 0, false, errors.New("the table returned more than one row for a primary key")
+	}
+	col := -1
+	for i, c := range out.Result.Schema.Columns {
+		if strings.EqualFold(c.Name, "quantity") {
+			if col >= 0 {
+				return 0, false, errors.New("the result has more than one quantity column")
+			}
+			col = i
+		}
+	}
+	if col < 0 || col >= len(rows[0]) {
+		return 0, false, errors.New("the result has no quantity column in its schema")
+	}
+	q, err := parseQuantity(rows[0][col])
+	if err != nil {
+		return 0, false, err
+	}
+	return q, true, nil
+}
+
+// parseQuantity reads one cell. The documented JSON format encodes every value as a string,
+// so "42"; a bare number is accepted too. Anything else, a null included, is an error.
+func parseQuantity(cell json.RawMessage) (int, error) {
+	s := strings.TrimSpace(string(cell))
+	if strings.HasPrefix(s, `"`) {
+		if err := json.Unmarshal(cell, &s); err != nil {
+			return 0, errors.New("the quantity is not a whole number")
+		}
+	}
+	n, err := strconv.ParseInt(s, 10, 32)
+	if err != nil {
+		return 0, errors.New("the quantity is not a whole number")
+	}
+	return int(n), nil
 }
 
 // Phase is a Lightning Table's lifecycle phase, as the rtce-topics API reports it.
