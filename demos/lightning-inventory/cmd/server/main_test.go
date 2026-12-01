@@ -170,12 +170,16 @@ func (r *recordingRT) signedBy() (users, pass []string) {
 	return append([]string(nil), r.users...), append([]string(nil), r.pass...)
 }
 
-// Which credential each client of the control task signs with. The browser can reach the console
-// (Query, Sell, Stock), so the console must use the console account's keys and never the status
-// account's, which is CloudClusterAdmin. The config has a different value for every key, so a
-// client wired to another one shows. Nothing else pins this: a typo at that line would pass every
-// other test.
-func TestEachClientOfTheControlTaskUsesItsOwnAccountsKey(t *testing.T) {
+// Which credential three of the control task's clients sign with: the console's look-up (its
+// Global key), the console's Kafka client (its Kafka key) and the table's status reader (the
+// status key). The browser can reach the console (Query, Sell, Stock), so the console must use the
+// console account's keys and never the status account's, which is CloudClusterAdmin. The config has
+// a different value for every key, so a client wired to another one shows.
+//
+// It pins the helpers newConsole and newTables, and the constructor newKafkaSender. It does NOT
+// cover runControl's own wiring of those helpers into server.Options, nor the fourth client, the
+// Metrics API's, built there from the Cloud key (confluentmetrics.New).
+func TestTheHelpersBuildingTheConsoleAndStatusClientsUseTheRightKeys(t *testing.T) {
 	cfg := controlConfig(t)
 	keys := map[string]string{"console Global": cfg.ConsoleGlobalAPIKey, "console Kafka": cfg.ConsoleKafkaAPIKey, "status": cfg.StatusAPIKey, "cloud": cfg.CloudAPIKey}
 	seen := map[string]string{}
