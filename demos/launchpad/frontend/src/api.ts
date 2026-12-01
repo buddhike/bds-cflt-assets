@@ -63,7 +63,7 @@ export interface Demo {
   valid: boolean;
   problems: string[];
   needsConfluent: boolean;
-  /** The instance the request named, with its log tail on a request for one demo. */
+  /** The instance the request named, with its log tail. In a list, the `default` instance, without one. */
   state: DemoState | null;
   /** Every instance of the demo, oldest first, without log tails. */
   instances: DemoState[];

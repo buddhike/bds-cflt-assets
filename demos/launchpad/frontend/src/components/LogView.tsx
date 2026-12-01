@@ -17,6 +17,7 @@ interface Props {
 export function LogView({id, instance, onBack}: Props) {
   const [demo, setDemo] = useState<Demo | null>(null);
   const [error, setError] = useState('');
+  // True once the instance is not there: it never was, or its tear down finished while the page was open.
   const [gone, setGone] = useState(false);
   const box = useRef<HTMLPreElement>(null);
   const following = useRef(true);
@@ -25,9 +26,14 @@ export function LogView({id, instance, onBack}: Props) {
     try {
       setDemo(await api.instance(id, instance));
       setError('');
+      setGone(false);
     } catch (err) {
-      if (err instanceof ApiError && err.status === 404) setGone(true);
-      else setError(errorText(err));
+      if (err instanceof ApiError && err.status === 404) {
+        setGone(true);
+        setError('');
+      } else {
+        setError(errorText(err));
+      }
     }
   }, [id, instance]);
 
@@ -35,12 +41,13 @@ export function LogView({id, instance, onBack}: Props) {
 
   const state = demo?.state;
   const status = state?.status;
-  const busy = !!status && BUSY.includes(status);
+  const busy = !gone && !!status && BUSY.includes(status);
   useEffect(() => {
+    if (gone) return; // nothing will come back
     // The log only grows while a run is going, so otherwise there is little to ask for.
     const t = setInterval(() => { void load(); }, busy ? 3000 : 30000);
     return () => clearInterval(t);
-  }, [busy, load]);
+  }, [busy, gone, load]);
 
   const log = state?.logTail ?? '';
   // Stay at the end of a growing log, unless the reader scrolled up to read something.
@@ -69,16 +76,16 @@ export function LogView({id, instance, onBack}: Props) {
       <div className="log-head">
         <button className="quiet" onClick={onBack}>← Demos</button>
         <h1>{heading}</h1>
-        {status && <span className={`pill ${tone(status)}`}>{statusText(status)}</span>}
+        {status && !gone && <span className={`pill ${tone(status)}`}>{statusText(status)}</span>}
         <span className="grow" />
         {log && <button onClick={toEnd}>Jump to end</button>}
       </div>
       {error && <Notice tone="danger" alert>{error}</Notice>}
-      {gone && <p className="muted">“{id}” has no deployed instance “{instance}”.</p>}
-      {demo && !state && <p className="muted">This demo is not launched, so it has no log.</p>}
+      {gone && !demo && <p className="muted">“{id}” has no deployed instance “{instance}”.</p>}
+      {gone && demo && <p className="muted">This instance is gone. Below is the log of its last run.</p>}
       {!demo && !error && !gone && <p className="muted">Loading…</p>}
       {state && (
-        <pre className="log" ref={box} onScroll={onScroll} tabIndex={0} aria-label={`${name} log`}>
+        <pre className="log" ref={box} onScroll={onScroll} tabIndex={0} aria-label={`${heading} log`}>
           {log || 'No output yet.'}
         </pre>
       )}

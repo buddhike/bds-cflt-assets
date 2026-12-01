@@ -21,6 +21,7 @@ const fromHash = (): Route => {
   if (h.startsWith(LOG_PREFIX) && h.length > LOG_PREFIX.length) {
     try {
       const [log, instance] = h.slice(LOG_PREFIX.length).split('/');
+      if (!log) return {view: 'demos'};
       return {log: decodeURIComponent(log), instance: instance ? decodeURIComponent(instance) : DEFAULT_INSTANCE};
     } catch {
       return {view: 'demos'};
