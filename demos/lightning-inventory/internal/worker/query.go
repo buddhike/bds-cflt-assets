@@ -47,11 +47,12 @@ const outcomeLogEvery = 10 * time.Second
 
 // Querier is the load generator of one task.
 type Querier struct {
-	Ctl       *Control
-	Query     QueryFunc
-	Rec       *cw.Recorder
-	Pub       Publisher
-	Topic     string
+	Ctl   *Control
+	Query QueryFunc
+	Rec   *cw.Recorder
+	Pub   Publisher
+	Topic string
+	// Catalog is the configured density at the full size. The size is the plan's.
 	Catalog   catalog.Catalog
 	MissRatio float64
 	Seed      uint64
@@ -147,7 +148,8 @@ func (q *Querier) Run(ctx context.Context) {
 	go q.publishLoop(ctx)
 	go q.outcomeLoop(ctx)
 
-	s := catalog.NewSampler(q.Catalog, q.MissRatio, q.Seed)
+	// The queries follow the catalogue the plan describes.
+	follow := sampling{base: q.Catalog, missRatio: q.MissRatio, seed: q.Seed}
 	// The plan is read once per tick, so the decision to fire and the scenarios it fires
 	// from are the same plan: a stopped scenario cannot fire after a newer plan arrives.
 	var pl protocol.Plan
@@ -157,7 +159,7 @@ func (q *Querier) Run(ctx context.Context) {
 			return 0
 		}
 		return min(pl.Rate, MaxQueriesPerSec)
-	}, func() { q.fire(ctx, pl, s) })
+	}, func() { q.fire(ctx, pl, follow.sampler(pl)) })
 	q.wg.Wait()
 	q.flush(context.Background())
 }

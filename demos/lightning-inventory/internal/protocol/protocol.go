@@ -139,6 +139,14 @@ type Plan struct {
 	// Workers is how many workers of this role control counts.
 	Workers int `json:"workers"`
 
+	// SKUs and Locations are the size of the catalogue the workers produce and query: SKU
+	// numbers below SKUs and location numbers below Locations exist. Both zero (a control that
+	// predates sizes, or a plan gone stale) is the full-size catalogue, which is what such a
+	// control had. Control sends them with every plan, so a worker needs no setting of its own
+	// for them.
+	SKUs      int `json:"skus,omitempty"`
+	Locations int `json:"locations,omitempty"`
+
 	// SeedEpoch counts the catalogue loads the operator has started (1 for the first). A
 	// producer that sees a new one forgets which shards it had finished.
 	SeedEpoch int `json:"seed_epoch,omitempty"`

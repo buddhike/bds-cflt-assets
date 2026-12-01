@@ -108,9 +108,11 @@ func (k *KafkaSender) Close() { k.cl.Close() }
 
 // Producer runs the live events and the load of the catalogue on one task.
 type Producer struct {
-	Ctl     *Control
-	Sender  Sender
-	Codec   *Codec
+	Ctl    *Control
+	Sender Sender
+	Codec  *Codec
+	// Catalog is the configured density at the full size. The size, for the events and for every
+	// shard of the load, is the plan's (Plan.SKUs and Plan.Locations).
 	Catalog catalog.Catalog
 	Seed    uint64
 
@@ -210,15 +212,18 @@ func (p *Producer) Run(ctx context.Context) {
 	stopBackstop := context.AfterFunc(ctx, func() { time.AfterFunc(stopGrace+time.Second, rcancel) })
 	defer stopBackstop()
 
-	s := catalog.NewSampler(p.Catalog, 0, p.Seed)
+	// The events follow the catalogue the plan describes. The plan is read once per tick, so
+	// the decision to fire and the catalogue it fires from are the same plan.
+	follow := sampling{base: p.Catalog, seed: p.Seed}
+	var pl protocol.Plan
 	Pace(ctx, func() float64 {
-		pl := p.Ctl.Plan()
+		pl = p.Ctl.Plan()
 		if !pl.Run {
 			return 0
 		}
 		return min(pl.Rate, MaxEventsPerSec)
 	}, func() {
-		sku, loc, q := s.Event()
+		sku, loc, q := follow.sampler(pl).Event()
 		p.send(rctx, sku, loc, q, &p.produced, &p.produceErrs, nil, nil)
 	})
 	fctx, cancel := context.WithTimeout(context.Background(), stopGrace)
@@ -363,6 +368,17 @@ var errLeaseLost = errors.New("control no longer leases the shard to this task")
 // not be delivered. recCtx is cancelled early only to abandon the shard (lease lost, the task
 // stopping).
 func (p *Producer) loadShard(ctx context.Context, shard, epoch int) (int64, error) {
+	// The catalogue is the plan's, taken once: the size cannot change while a load is under way,
+	// and a plan that is not this load's (gone stale, or another load) has nothing to load.
+	pl := p.Ctl.Plan()
+	if pl.SeedEpoch != epoch {
+		return 0, errLeaseLost
+	}
+	cat, err := planCatalog(p.Catalog, pl)
+	if err != nil {
+		return 0, fmt.Errorf("the plan's catalogue size is not valid: %w", err)
+	}
+	skus := cat.Size().SKUs
 	sku, j := shard, 0
 	var shardOK, shardErrs, hbErrs atomic.Int64
 	var lost atomic.Bool
@@ -407,14 +423,14 @@ func (p *Producer) loadShard(ctx context.Context, shard, epoch int) (int64, erro
 		}
 		return min(p.Ctl.Plan().SeedRate, SeedRecordsPerSec)
 	}, func() {
-		if sku >= p.Catalog.Size().SKUs {
+		if sku >= skus {
 			stopPacer() // not abandon: the buffered records must still be delivered
 			return
 		}
-		loc := catalog.Location(p.Catalog.LocationAt(sku, j))
+		loc := catalog.Location(cat.LocationAt(sku, j))
 		// Seed quantities are the same every time, so loading twice changes nothing.
 		p.send(recCtx, catalog.SKU(sku), loc, (sku+j)%(catalog.MaxQuantity+1), nil, &hbErrs, &shardOK, &shardErrs)
-		if j++; j >= p.Catalog.Count(sku) {
+		if j++; j >= cat.Count(sku) {
 			sku, j = sku+catalog.Shards, 0
 		}
 	})
