@@ -202,7 +202,10 @@ func (q *Querier) post(ctx context.Context, sql string, maxRows int) ([]byte, er
 const lookupRows = 2
 
 // Lookup is the primary key look-up of one position (KeyQuery) and returns its quantity.
-// found is false when the table has no row for the key: that is an answer, not an error.
+// found is false when the table has no row for the key: that is an answer, not an error. A 200
+// with an empty `data`, or with no `data` at all, reads as no row: whether the API sends `data`
+// for zero rows is not documented (design doc, "Not documented"), so a 200 that left it out
+// cannot be told from a table that has no such row.
 //
 // The quantity is read by the column's name from the result's schema, never by its place,
 // because the order of the columns of SELECT * is not documented. The documented JSON

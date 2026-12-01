@@ -957,13 +957,13 @@ func TestConsoleRequestsAreBounded(t *testing.T) {
 	c.table.onLookup = func(ctx context.Context, _ int) { <-ctx.Done() }
 	c.table.ctxErr = true
 	start := time.Now()
-	if rec := c.query(); rec.Code != 504 {
+	if rec := within(t, 5*time.Second, func() *httptest.ResponseRecorder { return c.query() }); rec.Code != 504 {
 		t.Fatalf("query: %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := c.adjust("sell"); rec.Code != 504 {
+	if rec := within(t, 5*time.Second, func() *httptest.ResponseRecorder { return c.adjust("sell") }); rec.Code != 504 {
 		t.Fatalf("sell: %d %s", rec.Code, rec.Body.String())
 	}
-	if time.Since(start) > 5*time.Second {
+	if time.Since(start) > 3*time.Second {
 		t.Fatal("the requests were not bounded")
 	}
 
@@ -972,14 +972,14 @@ func TestConsoleRequestsAreBounded(t *testing.T) {
 	c.w.onWrite = func(ctx context.Context) { <-ctx.Done() }
 	c.w.err = context.DeadlineExceeded
 	*c.clock = c.clock.Add(time.Minute)
-	if rec := c.adjust("sell"); rec.Code != 504 || !strings.Contains(rec.Body.String(), "may or may not") {
+	if rec := within(t, 5*time.Second, func() *httptest.ResponseRecorder { return c.adjust("sell") }); rec.Code != 504 || !strings.Contains(rec.Body.String(), "may or may not") {
 		t.Fatalf("write: %d %s", rec.Code, rec.Body.String())
 	}
 
 	// and the place in line is free again
 	c.w.onWrite, c.w.err = nil, nil
 	*c.clock = c.clock.Add(time.Minute)
-	if rec := c.adjust("sell"); rec.Code != 200 {
+	if rec := within(t, 5*time.Second, func() *httptest.ResponseRecorder { return c.adjust("sell") }); rec.Code != 200 {
 		t.Fatalf("after the timeouts: %d %s", rec.Code, rec.Body.String())
 	}
 }
@@ -1176,27 +1176,51 @@ func TestConsoleWithTheRealQuerier(t *testing.T) {
 	}
 }
 
-// Nothing the console logs holds a token, a cookie or a key: a position, an action and
-// quantities, and the errors of Confluent.
+// Nothing the console logs holds a token, a cookie or a key. The credentials of the request (the
+// access cookie, the tokens, an Authorization header) and the keys the console's clients hold are
+// all put where a careless log line could reach them, and each path that logs is taken: a success,
+// a refusal by the table, an unreachable table and a Kafka error. An upstream that echoed a
+// credential into its own error text would reach the log: the app cannot know what an upstream
+// invents, and the credentials it holds never enter an error (Auth redacts itself).
 func TestConsoleLogsHoldNoSecrets(t *testing.T) {
-	buf := captureLogs(t)
+	const key, secret = "CONSOLEKEY1234567", "CONSOLESECRET7654321"
+	refuse := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(403)
+		_, _ = w.Write([]byte(`{"errors":[{"code":"user_unauthorized","detail":"the role is missing"}]}`))
+	}))
+	defer refuse.Close()
+	gone := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	goneURL := gone.URL
+	gone.Close() // nothing listens here any more
 
+	logs := captureLogs(t)
 	c := newConsole(t)
 	c.table.put(c.sku, c.loc, 10)
-	c.adjust("sell")
-	*c.clock = c.clock.Add(time.Minute)
-	c.table.err = &lightning.StatusError{Status: 403, Detail: "missing role"}
-	c.adjust("sell")
-	c.table.err = nil
+	hdr := cookieHdr()
+	hdr[CSRFHeader] = "1"
+	hdr["Authorization"] = "Bearer " + wtok // a request that carries every credential there is
+	req := func(path, body string) *httptest.ResponseRecorder { return do(c.h, "POST", path, hdr, body) }
+	adjust := fmt.Sprintf(`{"sku":%q,"location_id":%q,"action":"sell"}`, c.sku, c.loc)
+
+	req("/api/inventory/adjust", adjust) // a success
+	for _, endpoint := range []string{refuse.URL, goneURL} {
+		c.s.o.Positions = &lightning.Querier{Endpoint: endpoint, Catalog: "env-1", Database: "lkc-1", Auth: lightning.Auth{Key: key, Secret: secret}, HTTP: http.DefaultClient}
+		*c.clock = c.clock.Add(time.Minute)
+		req("/api/inventory/query", c.body(c.sku, c.loc))
+		req("/api/inventory/adjust", adjust)
+	}
+	c.s.o.Positions = c.table
 	c.w.err = errors.New("NOT_ENOUGH_REPLICAS")
 	*c.clock = c.clock.Add(time.Minute)
-	c.adjust("sell")
+	req("/api/inventory/adjust", adjust)
 
-	out := buf.String()
-	if !strings.Contains(out, "The console wrote a position") || !strings.Contains(out, "Kafka did not acknowledge a console write") {
-		t.Fatalf("expected log lines are missing:\n%s", out)
+	out := logs.String()
+	for _, want := range []string{"The console wrote a position", "The Lightning Table refused a console look-up", "Could not reach the Lightning Table for a console look-up", "Kafka did not acknowledge a console write"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("the path that logs %q was not taken, so the check proves nothing:\n%s", want, out)
+		}
 	}
-	for _, secret := range []string{access, wtok, cookieValue(access), "Authorization", "Bearer", CookieName} {
+	for _, secret := range []string{access, wtok, cookieValue(access), key, secret, "Authorization", "Bearer", CookieName, CSRFHeader} {
 		if strings.Contains(out, secret) {
 			t.Fatalf("the log holds %q:\n%s", secret, out)
 		}

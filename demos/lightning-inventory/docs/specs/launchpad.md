@@ -79,6 +79,9 @@ Facts verified from Confluent's documentation pages under `https://docs.confluen
     * The console states no delay. Its response says only that Kafka acknowledged the write, and that the table may still return the previous quantity.
     * The user's repeated **Query** clicks measure it.
 11. **Whether `DeveloperWrite` on the topic is enough for the console's Kafka key** to produce with the default idempotent producer, as for the producers (checklist item 9).
+12. **Whether a 200 for zero rows has `data` (an empty array) or leaves it out.** The docs show `data` only with rows.
+    * `Lookup` reads both an empty `data` and a missing one as "no such row" (`found` false). It does not require `data`.
+    * So a 200 that left `data` out cannot be told from a table with no such row. A row that is present must have the documented shape, or the look-up is an error.
 
 ## Decision on who enables the table
 

@@ -307,6 +307,10 @@ func TestLookup(t *testing.T) {
 		"a bare number":    {answer([]string{"quantity"}, `[12]`), 12, true},
 		"no row":           {answer([]string{"key", "sku", "location_id", "quantity"}), 0, false},
 		"no row, no shape": {`{"result":{"data":[]}}`, 0, false},
+		// not documented whether `data` is sent for zero rows: a 200 without it reads as no row,
+		// the same as an empty one (the design doc lists this as unknown)
+		"no data at all": {`{"result":{"schema":{"columns":[{"name":"quantity"}]}}}`, 0, false},
+		"no result":      {`{}`, 0, false},
 	} {
 		body = c.body
 		n, found, err := q.Lookup(ctx, "t", "SKU-0000001", "LOC-0002")
@@ -315,8 +319,9 @@ func TestLookup(t *testing.T) {
 		}
 	}
 
-	// an answer that is not the documented shape is an error, and one of a kind callers can tell
-	// from a network failure; it never yields a quantity
+	// A row that is not of the documented shape is an error, and one of a kind callers can tell
+	// from a network failure, and it never yields a quantity. (A 200 with no row at all, or with
+	// no `data`, is not here: it reads as no such row, above.)
 	for name, b := range map[string]string{
 		"not json":            `<html>`,
 		"rows are not arrays": `{"result":{"data":[{"quantity":1}]}}`,

@@ -316,3 +316,29 @@ func TestWriterSaysWhenARecordCannotBeBuilt(t *testing.T) {
 		t.Fatalf("%d records sent for a record that could not be built", n)
 	}
 }
+
+// SendSync gives back the partition and offset the client wrote the record at, and hands the
+// client the key and the value as bytes. The client is a fake here: the real one needs a broker.
+func TestSendSyncReturnsWhereTheRecordWasWritten(t *testing.T) {
+	var got *kgo.Record
+	k := &KafkaSender{produceSync: func(_ context.Context, r *kgo.Record) (*kgo.Record, error) {
+		got = r
+		r.Partition, r.Offset = 5, 77 // as the client sets them once the brokers have acknowledged
+		return r, nil
+	}}
+	p, o, err := k.SendSync(context.Background(), "SKU-0000001|LOC-0002", []byte{0, 0, 0, 0, 1, 2})
+	if err != nil || p != 5 || o != 77 {
+		t.Fatalf("partition %d, offset %d, %v", p, o, err)
+	}
+	if string(got.Key) != "SKU-0000001|LOC-0002" || !bytes.Equal(got.Value, []byte{0, 0, 0, 0, 1, 2}) {
+		t.Fatalf("the client was given %q % x", got.Key, got.Value)
+	}
+
+	boom := errors.New("NOT_ENOUGH_REPLICAS")
+	k = &KafkaSender{produceSync: func(context.Context, *kgo.Record) (*kgo.Record, error) {
+		return &kgo.Record{Partition: 9, Offset: 9}, boom
+	}}
+	if p, o, err := k.SendSync(context.Background(), "k", nil); !errors.Is(err, boom) || p != 0 || o != 0 {
+		t.Fatalf("a failed produce reports a position: %d %d %v", p, o, err)
+	}
+}

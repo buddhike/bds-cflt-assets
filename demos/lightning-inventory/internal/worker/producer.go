@@ -43,6 +43,9 @@ type Sender interface {
 // KafkaSender produces to one topic.
 type KafkaSender struct {
 	cl *kgo.Client
+	// produceSync produces one record and waits for it. The client's ProduceSync when nil; a test
+	// replaces it.
+	produceSync func(ctx context.Context, r *kgo.Record) (*kgo.Record, error)
 }
 
 // NewKafkaSender connects to Confluent Cloud with the cluster's API key. The default
@@ -89,7 +92,11 @@ func (k *KafkaSender) Flush(ctx context.Context) error { return k.cl.Flush(ctx) 
 // cancelled with an idempotent producer, so this can return well after ctx ended. Writer is
 // what bounds the wait, and a caller with a deadline must go through it.
 func (k *KafkaSender) SendSync(ctx context.Context, key string, value []byte) (partition int32, offset int64, err error) {
-	r, err := k.cl.ProduceSync(ctx, &kgo.Record{Key: []byte(key), Value: value}).First()
+	produce := k.produceSync
+	if produce == nil {
+		produce = func(ctx context.Context, r *kgo.Record) (*kgo.Record, error) { return k.cl.ProduceSync(ctx, r).First() }
+	}
+	r, err := produce(ctx, &kgo.Record{Key: []byte(key), Value: value})
 	if err != nil {
 		return 0, 0, err
 	}
