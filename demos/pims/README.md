@@ -52,7 +52,7 @@ The left rail has three pages and three drawers.
 | Item | Kind | What it does |
 |---|---|---|
 | **Console** | Page | Works the clinic's records by hand. It opens first. |
-| **DuckDB** | Page | Runs SQL on the Tableflow tables. |
+| **DuckDB** | Page | Runs SQL on the Tableflow tables. A carousel offers 50 ready-made queries. |
 | **Simulate** | Page | Starts and stops the simulator, sets its rate and shows its counts. |
 | **Metrics** | Drawer | Charts how fresh the Tableflow tables are. |
 | **Logs** | Drawer | Lists every setup step and poll. |

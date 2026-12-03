@@ -103,7 +103,7 @@ export default function App() {
             <ConsolePanel ready={schemaReady} providers={state.providers ?? []}/>
           </Page>
           <Page id="duckdb" current={page}>
-            <QueryPanel info={state.query ?? {}} ready={queryReady}/>
+            <QueryPanel info={state.query ?? {}} ready={queryReady} active={page === 'duckdb'}/>
           </Page>
           <Page id="simulate" current={page} card>
             <SimulatePanel sim={state.sim} limits={state.limits} ready={schemaReady} seeding={seeding}/>

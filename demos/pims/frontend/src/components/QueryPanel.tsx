@@ -1,7 +1,9 @@
-import {useEffect, useMemo, useRef, useState} from 'react';
+import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {api, errorText, QueryInfo, QueryResult} from '../api';
 import {useResize} from '../useResize';
+import {renderSql, SAMPLE_QUERIES} from '../sampleQueries';
 import {fmtDuration} from './LatencyChart';
+import {QueryCarousel} from './QueryCarousel';
 import {qualifiedName, SchemaHelper} from './SchemaHelper';
 import {SqlEditor, SqlEditorHandle} from './SqlEditor';
 
@@ -20,13 +22,6 @@ function useElapsed(active: boolean): number {
     return () => clearInterval(id);
   }, [active]);
   return secs;
-}
-
-/** The query the editor starts with: the first Tableflow table when there is one. */
-function starterQuery(info: QueryInfo): string {
-  const table = info.tables?.[0];
-  if (!info.catalog || !info.namespace || !table) return 'SELECT version();\n';
-  return `SELECT *\nFROM ${qualifiedName(info, table)}\nLIMIT 10;\n`;
 }
 
 const SCHEMA_OPEN_KEY = 'pims.schema.open';
@@ -50,11 +45,24 @@ function useSchemaOpen(): [boolean, (open: boolean) => void] {
   }];
 }
 
-export function QueryPanel({info, ready}: {info: QueryInfo; ready: boolean}) {
-  const starter = useMemo(() => starterQuery(info), [info.catalog, info.namespace, info.tables?.[0]]);
-  const [text, setText] = useState(starter);
+interface Props {
+  info: QueryInfo;
+  ready: boolean;
+  /** Whether this page is the one showing, which is when the carousel answers the arrow keys. */
+  active: boolean;
+}
+
+export function QueryPanel({info, ready, active}: Props) {
+  // The carousel's query, with the table names this session's catalog gives them.
+  const [pick, setPick] = useState(0);
+  const sqlFor = useCallback(
+    (i: number) => renderSql(SAMPLE_QUERIES[i].sql, (t) => qualifiedName(info, t)),
+    [info.catalog, info.namespace],
+  );
+  const [text, setText] = useState(() => sqlFor(0));
   const [selected, setSelected] = useState('');
-  // Once the operator has typed, the starter query no longer replaces their text.
+  // Once the operator has typed, a change of table names no longer replaces their text. Choosing
+  // another query from the carousel still does.
   const [edited, setEdited] = useState(false);
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<QueryResult | null>(null);
@@ -63,18 +71,27 @@ export function QueryPanel({info, ready}: {info: QueryInfo; ready: boolean}) {
   const elapsed = useElapsed(running);
   const editor = useRef<SqlEditorHandle>(null);
   const main = useRef<HTMLDivElement>(null);
+  const carousel = useRef<HTMLDivElement>(null);
   // The editor takes the height the operator drags it to; the results get the rest.
   const split = useResize({
     axis: 'y',
-    initial: 200,
+    // Tall enough for the longest ready-made query, which is 11 lines.
+    initial: 250,
     min: 80,
-    max: () => Math.max(80, (main.current?.clientHeight ?? 600) - 120),
+    max: () => Math.max(80, (main.current?.clientHeight ?? 600) - (carousel.current?.offsetHeight ?? 0) - 120),
     storageKey: 'pims.query.editor',
   });
 
   useEffect(() => {
-    if (!edited) setText(starter);
-  }, [starter, edited]);
+    if (!edited) setText(sqlFor(pick));
+  }, [sqlFor, pick, edited]);
+
+  function choose(i: number) {
+    setPick(i);
+    setEdited(false);
+    // In the same update, so the description and the SQL beside it never disagree.
+    setText(sqlFor(i));
+  }
 
   // The selection is what runs when there is one, as in most SQL editors.
   const toRun = selected.trim() ? selected : text;
@@ -115,6 +132,9 @@ export function QueryPanel({info, ready}: {info: QueryInfo; ready: boolean}) {
 
       <div className="query-body">
         <div className="query-main" ref={main}>
+          <div className="query-pick" ref={carousel}>
+            <QueryCarousel queries={SAMPLE_QUERIES} index={pick} onChange={choose} active={active}/>
+          </div>
           <div className="query-editor" style={{height: split.size}}>
             <SqlEditor
               handle={editor}
@@ -139,7 +159,7 @@ export function QueryPanel({info, ready}: {info: QueryInfo; ready: boolean}) {
                 {info.catalog && info.namespace
                   ? <>The Tableflow tables are attached as <code>{info.catalog}."{info.namespace}".&lt;table&gt;</code>
                     {tables.length > 0 && <>: {tables.map((t, i) => <span key={t}>{i > 0 && ', '}<code>{t}</code></span>)}</>}.
-                    {' '}Try <code>DESCRIBE</code> to see a table's columns.</>
+                    {' '}Pick a query above and run it, or write your own.</>
                   : <>Tableflow tables appear here once Tableflow is enabled.</>}
               </p>
             )}

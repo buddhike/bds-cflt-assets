@@ -178,7 +178,7 @@ The UI has a rail on the left. The rail holds pages and drawers.
 | Item | Kind | Shows |
 |---|---|---|
 | Console | Page | The patient and appointment flows. See [Console](#console). |
-| DuckDB | Page | The query editor and the table helper. See [Querying the Tableflow tables](#querying-the-tableflow-tables). |
+| DuckDB | Page | The query carousel, the query editor and the table helper. See [Querying the Tableflow tables](#querying-the-tableflow-tables). |
 | Simulate | Page | Start and stop, the rate, the counts and the events by kind. |
 | Metrics | Drawer | Tableflow's freshness charts. |
 | Logs | Drawer | The activity log. |
@@ -510,8 +510,8 @@ MySQL.
   `tableflow`.
 * The tables are `tableflow."<kafka cluster id>".patients`, `.appointments`
   and `.visits`.
-* The page shows the exact names and starts the operator off with a query for
-  one of them.
+* The page shows the exact names. A carousel above the editor offers ready-made
+  queries. See [Ready-made queries](#ready-made-queries).
 * `DESCRIBE` shows a table's columns.
 
 A **Tables** helper beside the editor:
@@ -521,7 +521,50 @@ A **Tables** helper beside the editor:
 * Describes the MySQL tables, so `DESCRIBE` is the way to see the Iceberg
   tables' own types.
 
+#### Ready-made queries
+
+The carousel lets an operator show what the tables can do without writing SQL.
+It holds 50 queries, in `frontend/src/sampleQueries.ts`.
+
+| Category | Count | Shows |
+|---|---|---|
+| Projections | 11 | Choosing columns and rows: `DESCRIBE`, filters, `LIKE`, sampling. |
+| Aggregates | 12 | `GROUP BY`, `FILTER`, `PIVOT`, row counts and table freshness. |
+| Joins | 12 | Inner, left and anti joins, three tables at once, an inline lookup table. |
+| Statistics | 10 | `SUMMARIZE`, percentiles, correlation, standard deviation, outliers, text bar charts. |
+| Trends | 5 | Window functions, `QUALIFY`, and rows changing per minute. |
+
 How it behaves:
+
+- Each query has a plain-English description, a category and its position.
+- The arrow buttons and the left and right keys step through the queries. The
+  carousel wraps round at either end.
+- Choosing a query puts its SQL in the editor and replaces what was there. It
+  does not run it.
+- The editor shows each query with the tables' full names, so it runs as it is.
+- The keys step only while the DuckDB page shows. They leave the editor, the
+  results and the drawers alone, because arrow keys move a caret or scroll there.
+  Click outside the editor to hand the keys back.
+- A query's text is plain DuckDB SQL. An operator can edit it before running it.
+- A query reads each table it names, so on a slow network a join costs more than
+  a one-table query. `DESCRIBE` reads only metadata. See the notes below.
+
+Rules for writing a query:
+
+- Business times (`scheduled_at`, `appointment_date`, `check_in_at`,
+  `check_out_at`) are the simulator's clock, which runs ahead of the wall clock.
+  Never compare them with `now()` or `current_date`.
+- `created_at` and `updated_at` are MySQL's wall clock, so `now()` is safe with them.
+- Ages use `current_date`. The simulator draws birth dates against its own
+  clock, so an age can be off by however far that clock has run ahead.
+- Tableflow chooses the Iceberg column types. Use only functions that accept both
+  `TIMESTAMP` and `TIMESTAMPTZ`.
+- Return rows on thin data. Rank or limit rather than filter on a threshold that
+  may match nothing.
+- Keep a query under 12 lines, so the editor shows all of it.
+- Run all 50 again when `schema.sql` or the DuckDB version changes.
+
+#### Running a query
 
 - Each run is a fresh DuckDB session. The catalog is attached again, which takes
   a couple of seconds. Nothing a run creates is there for the next one.
