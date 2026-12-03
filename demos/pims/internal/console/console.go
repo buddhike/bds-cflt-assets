@@ -1,7 +1,7 @@
 // Package console is the backend of the UI's console. It registers patients,
-// finds them by medical record number (MRN) and edits them by hand, in the
-// tables the simulator writes to. It also makes up fake data for the console's
-// forms, from the same sources as the simulator.
+// finds them by medical record number (MRN), edits them, and books and edits
+// appointments by hand, in the tables the simulator writes to. It also makes up
+// fake data for the console's forms, from the same sources as the simulator.
 package console
 
 import (
@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -41,6 +42,7 @@ func invalid(format string, a ...any) error { return &problem{ErrInvalid, fmt.Sp
 func notFound(format string, a ...any) error {
 	return &problem{ErrNotFound, fmt.Sprintf(format, a...)}
 }
+func conflict(format string, a ...any) error { return &problem{ErrConflict, fmt.Sprintf(format, a...)} }
 
 // problems collects what is wrong with a request, so the person fixes it in
 // one go.
@@ -71,6 +73,13 @@ func (p *problems) text(name, value string, max int, required bool) {
 	}
 }
 
+// afterWrite returns the context to read back what was just written with. The
+// write has happened, so the caller giving up meanwhile must not turn it into an
+// error: the person would try again and be told the record exists.
+func afterWrite(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+}
+
 var mrnPattern = regexp.MustCompile(`^[A-Z0-9]{1,16}$`)
 
 // NormalizeMRN returns mrn as the database holds it: trimmed and in capitals.
@@ -93,6 +102,15 @@ type Service interface {
 	FindPatient(ctx context.Context, mrn string) (Patient, error)
 	// UpdatePatient replaces the patient's details; the MRN stays.
 	UpdatePatient(ctx context.Context, mrn string, in PatientInput) (Patient, error)
+
+	// FakeAppointment makes up a booking the clinic's rules allow for the patient.
+	FakeAppointment(ctx context.Context, mrn string) (AppointmentInput, error)
+	// Appointments lists the patient's appointments, the latest first.
+	Appointments(ctx context.Context, mrn string) ([]Appointment, error)
+	// CreateAppointment books an appointment for the patient.
+	CreateAppointment(ctx context.Context, mrn string, in AppointmentInput) (Appointment, error)
+	// UpdateAppointment changes a scheduled appointment, or cancels it.
+	UpdateAppointment(ctx context.Context, id int64, in AppointmentInput) (Appointment, error)
 }
 
 var _ Service = (*MySQL)(nil)

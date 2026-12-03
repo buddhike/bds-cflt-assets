@@ -93,6 +93,9 @@ type MySQL struct {
 	// mrnMu serialises the allocation of MRNs, so two registrations do not draw
 	// the same number. Only this process allocates the console's MRNs.
 	mrnMu sync.Mutex
+	// bookMu serialises booking: the checks of the clinic's rules and the write that
+	// follows them, so two bookings cannot each pass the check and overlap.
+	bookMu sync.Mutex
 	// nextMRN returns the MRN a new patient is offered; readNextMRN, except in tests.
 	nextMRN func(ctx context.Context) (string, error)
 }
@@ -157,6 +160,8 @@ func (m *MySQL) CreatePatient(ctx context.Context, in PatientInput) (Patient, er
 		if err != nil {
 			return Patient{}, fmt.Errorf("read the new patient's id: %w", err)
 		}
+		ctx, cancel := afterWrite(ctx)
+		defer cancel()
 		return m.patientByID(ctx, id)
 	}
 	return Patient{}, errors.New("could not allocate a medical record number")
@@ -207,6 +212,8 @@ func (m *MySQL) UpdatePatient(ctx context.Context, mrn string, in PatientInput) 
 	if err != nil {
 		return Patient{}, fmt.Errorf("update patient: %w", err)
 	}
+	ctx, cancel := afterWrite(ctx)
+	defer cancel()
 	return m.patientByID(ctx, cur.ID)
 }
 
