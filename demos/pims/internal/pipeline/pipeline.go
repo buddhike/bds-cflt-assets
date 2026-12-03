@@ -36,9 +36,10 @@ var ErrQueryBusy = errors.New("a query is already running")
 // ErrClosed is returned once the pipeline is closed.
 var ErrClosed = errors.New("pipeline is shutting down")
 
-// DefaultRate is the event rate the simulator starts at during setup. Some
+// DefaultRate is the event rate the simulator runs at during setup. Some
 // rows must exist before Debezium registers the topic schemas, and
-// Tableflow can only be enabled once they do.
+// Tableflow can only be enabled once they do. Setup stops the simulator again
+// once they do: after setup it is off until the operator starts it.
 const DefaultRate = 2.0
 
 // StepID identifies a setup step.
@@ -67,7 +68,7 @@ var Steps = []struct {
 	{StepServices, "Start MySQL, Kafka Connect and DuckDB"},
 	{StepSchema, "Install MySQL schema"},
 	{StepConnector, "Start Debezium connector"},
-	{StepSimulate, "Start simulator"},
+	{StepSimulate, "Run simulator to seed the topics"},
 	{StepSchemas, "Wait for topic schemas"},
 	{StepTableflow, "Enable Tableflow"},
 	{StepLatency, "Start Tableflow metrics monitor"},
@@ -153,6 +154,14 @@ type Pipeline struct {
 	// rate is the last event rate requested, reused when setup restarts
 	// the simulator.
 	rate float64
+	// seeding is true while the simulator runs only because setup started it,
+	// to give every topic its first record. Setup stops it once they have one.
+	// Any other start of the simulator, and any stop, ends the claim.
+	seeding bool
+	// simMu orders starting the simulator with the claim on it, and checking
+	// the claim with stopping it, so an operator's restart is never mistaken
+	// for setup's run. It is taken before mu, never after.
+	simMu sync.Mutex
 }
 
 // New returns a Pipeline. onStep and onLatency are called from background
@@ -292,13 +301,21 @@ func (p *Pipeline) Setup(ctx context.Context, creds config.Credentials) error {
 			p.mu.Lock()
 			rate := p.rate
 			p.mu.Unlock()
-			err := p.StartSimulation(ctx, rate)
+			err := p.startSimulation(ctx, rate, true)
 			if errors.Is(err, sim.ErrAlreadyRunning) {
 				return "Already running", nil
 			}
-			return fmt.Sprintf("%g events/sec", rate), err
+			return fmt.Sprintf("%g events/sec until every topic has data", rate), err
 		}},
-		{StepSchemas, func() (string, error) { return "", p.deps.WaitSchemas(ctx, out) }},
+		{StepSchemas, func() (string, error) {
+			if err := p.deps.WaitSchemas(ctx, out); err != nil {
+				return "", err
+			}
+			if p.stopSeeding() {
+				return "Simulator stopped", nil
+			}
+			return "", nil
+		}},
 		{StepTableflow, func() (string, error) {
 			o, err := p.deps.Provision(ctx, creds, terraform.ApplyOptions{EnableTableflow: true})
 			if err == nil {
@@ -416,6 +433,14 @@ func (p *Pipeline) Console() (console.Service, error) {
 // simulation runs until StopSimulation or Close, independent of
 // ctx's lifetime beyond startup.
 func (p *Pipeline) StartSimulation(ctx context.Context, rate float64) error {
+	return p.startSimulation(ctx, rate, false)
+}
+
+// startSimulation starts the simulator. bySetup says setup is starting it only
+// to seed the topics, so setup stops it again; see stopSeeding.
+func (p *Pipeline) startSimulation(ctx context.Context, rate float64, bySetup bool) error {
+	p.simMu.Lock()
+	defer p.simMu.Unlock()
 	s, err := p.simulator()
 	if err != nil {
 		return err
@@ -425,7 +450,34 @@ func (p *Pipeline) StartSimulation(ctx context.Context, rate float64) error {
 	p.mu.Unlock()
 	// Detach from the caller's context: a request context ends when the
 	// request returns, but the simulation should keep running.
-	return s.Start(context.WithoutCancel(ctx), rate)
+	if err := s.Start(context.WithoutCancel(ctx), rate); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	p.seeding = bySetup
+	p.mu.Unlock()
+	return nil
+}
+
+// stopSeeding stops the simulator when setup started it only to seed the
+// topics, and reports whether it did. A simulator the operator started stays
+// running.
+func (p *Pipeline) stopSeeding() bool {
+	p.simMu.Lock()
+	defer p.simMu.Unlock()
+	p.mu.Lock()
+	seeding := p.seeding
+	p.seeding = false
+	p.mu.Unlock()
+	if !seeding {
+		return false
+	}
+	s, err := p.simulator()
+	if err != nil {
+		return false
+	}
+	s.Stop()
+	return true
 }
 
 // SetRate changes the simulator's event rate.
@@ -447,6 +499,10 @@ func (p *Pipeline) StopSimulation() error {
 	if err != nil {
 		return err
 	}
+	// An operator's stop ends setup's claim, so setup does not report stopping a simulator that is already off.
+	p.mu.Lock()
+	p.seeding = false
+	p.mu.Unlock()
 	s.Stop()
 	return nil
 }

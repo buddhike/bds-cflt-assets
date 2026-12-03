@@ -123,10 +123,120 @@ func TestSetupRunsStepsInOrder(t *testing.T) {
 			t.Errorf("step %s = %s, want done", s.ID, s.Status)
 		}
 	}
-	if !p.SimStats().Running {
-		t.Fatal("simulator must be running before Tableflow is enabled")
+	if p.SimStats().Running {
+		t.Fatal("the simulator must be off once setup is done")
 	}
 	latencyResults.Wait() // the monitor polls immediately
+}
+
+// seedingRig is a pipeline whose WaitSchemas runs wait, with the pipeline
+// and the simulator's state while it waits in hand.
+func seedingRig(t *testing.T, wait func(p *Pipeline) error) *Pipeline {
+	t.Helper()
+	deps := fakeDeps(&recorder{})
+	var p *Pipeline
+	deps.WaitSchemas = func(context.Context, terraform.Outputs) error { return wait(p) }
+	p = New(deps, slog.New(slog.DiscardHandler), nil, nil)
+	t.Cleanup(p.Close)
+	return p
+}
+
+func stepDetail(p *Pipeline, id StepID) string {
+	for _, s := range p.StepStates() {
+		if s.ID == id {
+			return s.Detail
+		}
+	}
+	return ""
+}
+
+func TestSetupRunsTheSimulatorOnlyToSeedTheTopics(t *testing.T) {
+	var runningWhileWaiting bool
+	p := seedingRig(t, func(p *Pipeline) error {
+		runningWhileWaiting = p.SimStats().Running
+		return nil
+	})
+	if err := p.Setup(context.Background(), creds); err != nil {
+		t.Fatalf("Setup() = %v", err)
+	}
+	if !runningWhileWaiting {
+		t.Error("the simulator must run while setup waits: Debezium registers a topic's schema with its first record")
+	}
+	if p.SimStats().Running {
+		t.Error("the simulator must be off once the topics have their schemas")
+	}
+	if got := stepDetail(p, StepSchemas); got != "Simulator stopped" {
+		t.Errorf("schemas step detail = %q, want it to say the simulator stopped", got)
+	}
+}
+
+func TestSetupLeavesAnOperatorsSimulatorRunning(t *testing.T) {
+	p := seedingRig(t, func(*Pipeline) error { return nil })
+	ctx := context.Background()
+	if err := p.Setup(ctx, creds); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.StartSimulation(ctx, 5); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Setup(ctx, creds); err != nil {
+		t.Fatal(err)
+	}
+	if !p.SimStats().Running {
+		t.Error("setup stopped a simulator the operator had started")
+	}
+	if got := stepDetail(p, StepSchemas); got != "" {
+		t.Errorf("schemas step detail = %q, want none: setup stopped nothing", got)
+	}
+}
+
+func TestRetryingSetupStillStopsTheSeedingSimulator(t *testing.T) {
+	attempts := 0
+	p := seedingRig(t, func(*Pipeline) error {
+		attempts++
+		if attempts == 1 {
+			return errors.New("timed out waiting for schemas")
+		}
+		return nil
+	})
+	ctx := context.Background()
+	if err := p.Setup(ctx, creds); err == nil {
+		t.Fatal("Setup() = nil, want the timeout")
+	}
+	if !p.SimStats().Running {
+		t.Fatal("the simulator must keep running after a timeout: the schemas may still come")
+	}
+	if err := p.Setup(ctx, creds); err != nil {
+		t.Fatal(err)
+	}
+	if p.SimStats().Running {
+		t.Error("the retry left the simulator running")
+	}
+}
+
+func TestOperatorStoppingWhileSetupWaitsIsNotSetupsStop(t *testing.T) {
+	p := seedingRig(t, func(p *Pipeline) error { return p.StopSimulation() })
+	if err := p.Setup(context.Background(), creds); err != nil {
+		t.Fatal(err)
+	}
+	if got := stepDetail(p, StepSchemas); got != "" {
+		t.Errorf("schemas step detail = %q, want none: the operator stopped the simulator, not setup", got)
+	}
+}
+
+func TestOperatorTakingOverWhileSetupWaitsKeepsTheSimulatorRunning(t *testing.T) {
+	p := seedingRig(t, func(p *Pipeline) error {
+		if err := p.StopSimulation(); err != nil {
+			return err
+		}
+		return p.StartSimulation(context.Background(), 3)
+	})
+	if err := p.Setup(context.Background(), creds); err != nil {
+		t.Fatal(err)
+	}
+	if !p.SimStats().Running {
+		t.Error("setup stopped a simulator the operator restarted")
+	}
 }
 
 func TestSetupStopsAtFailedStep(t *testing.T) {

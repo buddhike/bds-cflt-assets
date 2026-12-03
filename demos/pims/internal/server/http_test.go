@@ -295,11 +295,14 @@ func TestSetupRunsOnStartAndTheUISeesIt(t *testing.T) {
 		t.Errorf("second setup: %d", res.StatusCode)
 	}
 	close(block)
-	waitFor(t, "setup to finish", func() bool { st = get(); return st.Busy == "" && st.Sim.Running })
+	waitFor(t, "setup to finish", func() bool { st = get(); return st.Busy == "" })
 	for _, s := range st.Steps {
 		if s.Status != "done" {
 			t.Errorf("step %s is %s", s.ID, s.Status)
 		}
+	}
+	if st.Sim.Running {
+		t.Error("the simulator must be off once setup is done")
 	}
 	if len(st.Logs) == 0 {
 		t.Error("the UI got no log history")
@@ -351,14 +354,18 @@ func TestErrorsMapToStatuses(t *testing.T) {
 		_, b := do(t, c, "GET", r.srv.URL+"/api/state", "", nil)
 		return strings.Contains(b, `"busy":""`)
 	})
+	// Setup leaves the simulator off, so the first start works and the second is refused.
+	if res, _ := do(t, c, "POST", r.srv.URL+"/api/simulation/start", `{"rate":2}`, post); res.StatusCode != http.StatusOK {
+		t.Errorf("start after setup: %d", res.StatusCode)
+	}
 	if res, _ := do(t, c, "POST", r.srv.URL+"/api/simulation/start", `{"rate":2}`, post); res.StatusCode != http.StatusConflict {
-		t.Errorf("start while running: %d", res.StatusCode) // setup already started it
+		t.Errorf("start while running: %d", res.StatusCode)
 	}
 	if res, _ := do(t, c, "POST", r.srv.URL+"/api/simulation/stop", "", post); res.StatusCode != http.StatusOK {
 		t.Errorf("stop: %d", res.StatusCode)
 	}
 	if res, _ := do(t, c, "POST", r.srv.URL+"/api/simulation/start", `{"rate":2}`, post); res.StatusCode != http.StatusOK {
-		t.Errorf("start: %d", res.StatusCode)
+		t.Errorf("start again: %d", res.StatusCode)
 	}
 	if res, _ := do(t, c, "POST", r.srv.URL+"/api/simulation/rate", "not json", post); res.StatusCode != http.StatusBadRequest {
 		t.Errorf("bad body: %d", res.StatusCode)
