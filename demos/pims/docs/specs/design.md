@@ -28,7 +28,7 @@ The operator brings almost nothing:
 - **No storage to arrange.** Tableflow uses Confluent managed storage. The
   operator needs no object store, bucket or cloud account beyond Confluent
   Cloud.
-- **No dashboards to build.** Freshness charts and a SQL window are part of the
+- **No dashboards to build.** Freshness charts and a DuckDB page are part of the
   app.
 
 ### What the operator provides
@@ -105,7 +105,7 @@ The containers:
 |---|---|---|
 | `mysql` | MySQL 8.4, row-based binlog with full row images and GTIDs, server time zone UTC | The system of record. Holds the `patients`, `visits` and `appointments` tables, installed by PIMS once the service is healthy. |
 | `connect` | Confluent Kafka Connect with the Debezium MySQL plugin | Runs the Debezium connector that reads the binlog and produces to Confluent Cloud. Connect's own state topics and the connector's schema history live in Confluent Cloud. |
-| `duckdb` | An idle container with the DuckDB CLI | Where the SQL window runs queries over the Iceberg tables. It is started next to the others and used on demand. |
+| `duckdb` | An idle container with the DuckDB CLI | Where the DuckDB page runs queries over the Iceberg tables. It is started next to the others and used on demand. |
 
 Debezium state is scoped to a MySQL "generation". Recreating the MySQL volume
 gives a new connector name and schema-history topic. Offsets from an earlier
@@ -139,9 +139,11 @@ Tableflow is enabled apart from Terraform:
 * It cannot be enabled on a topic that has no schema.
 * Debezium registers a topic's schema only when it produces the topic's first
   record.
+* Only the simulator writes visits, so the `visits` topic gets its first record
+  from the simulator.
 * Setup therefore starts CDC and the simulator, waits for the `<topic>-value`
-  subjects to appear, and only then enables Tableflow through the Confluent
-  Cloud API.
+  subjects to appear, stops the simulator, and only then enables Tableflow
+  through the Confluent Cloud API.
 
 The Metrics API is not provisioned. It is a Confluent Cloud service that the
 app reads, using the operator's own Cloud API key.
@@ -155,8 +157,8 @@ The server is the control plane. It also hosts the two long-running behaviours.
   2. Wait for MySQL, Kafka Connect and DuckDB.
   3. Install the MySQL schema.
   4. Start the Debezium connector.
-  5. Start the simulator.
-  6. Wait for the topic schemas.
+  5. Run the simulator.
+  6. Wait for the topic schemas, then stop the simulator.
   7. Enable Tableflow.
   8. Start the Tableflow metrics monitor.
 - **Simulator** writes the clinic's events to MySQL. See [Simulation](#simulation).
@@ -169,6 +171,27 @@ The server is the control plane. It also hosts the two long-running behaviours.
     to, or returned by, the Connect REST API.
   - Credential values redact themselves when logged or serialised.
 
+### The interface
+
+The UI has a rail on the left. The rail holds pages and drawers.
+
+| Item | Kind | Shows |
+|---|---|---|
+| Console | Page | The patient and appointment flows. See [Console](#console). |
+| DuckDB | Page | The query editor and the table helper. See [Querying the Tableflow tables](#querying-the-tableflow-tables). |
+| Simulate | Page | Start and stop, the rate, the counts and the events by kind. |
+| Metrics | Drawer | Tableflow's freshness charts. |
+| Logs | Drawer | The activity log. |
+| Data flow | Drawer | The write path, animated while the simulator runs. |
+
+Rules:
+
+- The console is the page the UI opens on.
+- Exactly one page shows. A page that is not showing stays mounted, so a form, a query and its result survive a page change.
+- A drawer opens beside the page and stays open across page changes. Each drawer remembers its width.
+- A green dot on **Simulate** shows the simulator running, from any page.
+- While setup seeds the topics, **Simulate** says so. The UI reads that from the step states: the simulator runs, `simulate` is done, and `schemas` is pending or running.
+
 ## Simulation
 
 The simulator plays a busy outpatient clinic: patients register, book,
@@ -178,10 +201,13 @@ gives Tableflow something to replicate at all times.
 
 ### Operator control
 
-* The simulator starts during setup at 2 events per second.
+* The simulator is off by default. Setup runs it at 2 events per second until
+  every topic has a schema, then stops it.
+* Retrying setup runs it again briefly, which resets its counters.
 * The operator can change the rate while it runs, between 0.2 and 200 events
   per second.
-* The operator can stop and start it.
+* The operator starts and stops it, and sets the rate, on the **Simulate** page.
+  Setup never stops a run the operator started.
 * Each event is one write against MySQL, or one transaction when it touches two
   tables.
 
@@ -299,7 +325,7 @@ simulator stops after 20 consecutive errors instead of spinning.
 
 The console writes to the clinic's database by hand. Each change goes to the
 tables the simulator writes to, so it reaches Debezium and Tableflow the same
-way. The operator can then find it with the SQL window.
+way. The operator can then find it on the DuckDB page.
 
 Scope: registering and editing patients, and booking, changing and cancelling
 appointments. Out of scope: visits, deleting anything, and limiting how fast a
@@ -311,7 +337,7 @@ is copied to Kafka and Tableflow, and the console cannot delete it.
 
 ### Flows
 
-Open the console with **Console** in the rail. It works once setup has
+The console is the page the UI opens on. It works once setup has
 installed the schema. The MRN box in each flow offers the MRN last registered or
 looked up.
 
@@ -378,7 +404,7 @@ The two write to the same rows. This is what each does about it.
 | Check-in while the console edits | The console reads the row with `FOR UPDATE`. A check-in in between waits, and the console then sees the new status and refuses. |
 | Provider changed under a running simulator | The simulator's check-in also guards on provider and department. A stale copy gets a conflict and is dropped. |
 | Time changed under a running simulator | Not seen. The simulator may still check the patient in, or mark them a no-show, at the old time. |
-| Appointments the console books | A running simulator does not load them. They stay scheduled until it restarts. |
+| Appointments the console books | A running simulator does not load them. One started later does. |
 | Overlap | The console serialises its own bookings, and a waiting request gives up when its own deadline ends. The simulator does not take that lock, so the two could overlap with different starts. |
 | Patient details | The last write wins. Neither checks `updated_at`. |
 
@@ -398,7 +424,7 @@ PIMS gives the operator two views of the pipeline:
 
 * The **freshness charts** show how far behind the Iceberg tables are, using
   Tableflow's own metrics.
-* The **SQL window** shows what is in them.
+* The **DuckDB** page shows what is in them.
 
 Alongside these:
 
@@ -472,11 +498,11 @@ Behaviour:
   produced.
 - The first values can take several minutes to appear after Tableflow is
   enabled. Until then the charts say they are waiting.
-- The charts do not read the Iceberg tables. The SQL window does.
+- The charts do not read the Iceberg tables. The DuckDB page does.
 
 ### Querying the Tableflow tables
 
-The **SQL** window runs the operator's own DuckDB SQL in the `duckdb`
+The **DuckDB** page runs the operator's own DuckDB SQL in the `duckdb`
 container. The operator can inspect the replicated data and compare it with
 MySQL.
 
@@ -484,7 +510,7 @@ MySQL.
   `tableflow`.
 * The tables are `tableflow."<kafka cluster id>".patients`, `.appointments`
   and `.visits`.
-* The window shows the exact names and starts the operator off with a query for
+* The page shows the exact names and starts the operator off with a query for
   one of them.
 * `DESCRIBE` shows a table's columns.
 

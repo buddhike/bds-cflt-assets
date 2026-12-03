@@ -18,7 +18,7 @@ One ECS Fargate task runs four containers behind an Application Load Balancer:
 | Go server | Simulator, UI and API in one binary |
 | MySQL | The clinic's operational database |
 | Kafka Connect | Runs Debezium |
-| DuckDB | Runs the SQL window's queries, through a small agent |
+| DuckDB | Runs the DuckDB page's queries, through a small agent |
 
 [docs/specs/launchpad.md](docs/specs/launchpad.md) covers how the parts fit and the order Terraform and the server set things up in.
 
@@ -45,11 +45,29 @@ One ECS Fargate task runs four containers behind an Application Load Balancer:
 cd tf && terraform init -backend=false && terraform test
 ```
 
+## Find your way around
+
+The left rail has three pages and three drawers.
+
+| Item | Kind | What it does |
+|---|---|---|
+| **Console** | Page | Works the clinic's records by hand. It opens first. |
+| **DuckDB** | Page | Runs SQL on the Tableflow tables. |
+| **Simulate** | Page | Starts and stops the simulator, sets its rate and shows its counts. |
+| **Metrics** | Drawer | Charts how fresh the Tableflow tables are. |
+| **Logs** | Drawer | Lists every setup step and poll. |
+| **Data flow** | Drawer | Draws the path of a change. It animates while the simulator runs. |
+
+- A page fills the main area. One shows at a time, and a page you leave keeps what you typed.
+- A drawer opens beside the page. It stays open when you change page.
+- The simulator is off by default. Setup runs it only until every topic has its first record, then stops it.
+- Start it on **Simulate**. A green dot on the rail shows it running.
+
 ## Work the records by hand
 
-The **Console** in the left rail writes to the clinic's MySQL by hand, next to the
+The **Console** page writes to the clinic's MySQL by hand, next to the
 simulator. Each change flows through Debezium to Tableflow, so you can find it
-in the SQL window a few minutes later. It works once setup has installed the schema.
+on the **DuckDB** page a few minutes later. It works once setup has installed the schema.
 
 | Tab | What you do |
 |---|---|
@@ -219,7 +237,7 @@ flowchart LR
         App["Clinic application<br/>(simulated by PIMS)"]
         MySQL[("MySQL<br/>patients, appointments, visits")]
         DBZ["Debezium<br/>on Kafka Connect"]
-        DuckDB["DuckDB<br/>SQL window"]
+        DuckDB["DuckDB<br/>SQL queries"]
         Charts["Freshness charts"]
     end
 
@@ -262,7 +280,7 @@ flowchart LR
 | **Schema Registry** | Holds the Avro schema of each topic. Debezium registers it with a topic's first record, and Tableflow uses it to create the Iceberg table. |
 | **Tableflow** | Materialises each topic as an Iceberg table and keeps it up to date, with no pipeline code to write or run. Its native Debezium support is in Early Access. |
 | **Iceberg tables** | The analytical state itself: `patients`, `appointments` and `visits` in an open, columnar table format, in Confluent-managed storage. |
-| **DuckDB** | Runs the business's SQL on the Iceberg tables, in the PIMS SQL window, with the tables attached through Tableflow's Iceberg REST catalog. |
+| **DuckDB** | Runs the business's SQL on the Iceberg tables, on the PIMS DuckDB page, with the tables attached through Tableflow's Iceberg REST catalog. |
 | **Metrics API and freshness charts** | Tableflow reports how fresh each table is. PIMS charts those metrics, so you can see how far the analytical state is behind the clinic. |
 
 The only change on the existing side is that MySQL runs with row-based binary

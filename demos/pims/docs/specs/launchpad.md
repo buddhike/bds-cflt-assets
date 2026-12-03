@@ -47,14 +47,14 @@ Terraform step.
 1. Wait for MySQL, Connect and the DuckDB agent.
 2. Install the schema.
 3. Register the Debezium connector.
-4. Start the simulator.
-5. Wait for the `<topic>-value` subjects in Schema Registry.
+4. Run the simulator.
+5. Wait for the `<topic>-value` subjects in Schema Registry, then stop the simulator.
 6. Enable Tableflow on each topic through the Confluent Cloud API
    (`POST /tableflow/v1/tableflow-topics`). Topics become Iceberg tables in
    managed storage. The call signs in with the Tableflow API key that Terraform
    made.
 7. Start the Tableflow metrics monitor.
-8. Let the query window attach the Tableflow catalog.
+8. Let the DuckDB page attach the Tableflow catalog.
 
 Step 6 details:
 

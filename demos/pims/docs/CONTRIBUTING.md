@@ -18,7 +18,7 @@ Each path and its role:
 | `internal/sim` | Clinic simulator: domain model, rate-limited runner, MySQL store. Also the roster, clinic hours and fake data the console shares |
 | `internal/console` | The console's backend: patients and appointments by hand, with the clinic's rules and fake data for the forms |
 | `internal/latency` | Metrics API client and monitor for Tableflow's freshness metrics |
-| `internal/query` | Runs the SQL window's queries in the DuckDB container and parses the results |
+| `internal/query` | Runs the DuckDB page's queries in the DuckDB container and parses the results |
 | `internal/config`, `logging`, `retry` | Credentials, slog tee to the UI, backoff |
 
 ## Releasing
