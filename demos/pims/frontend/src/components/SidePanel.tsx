@@ -1,5 +1,5 @@
 import {ReactNode} from 'react';
-import {LatencyResult, LogEntry} from '../api';
+import {LatencyResult, LogEntry, Provider} from '../api';
 import {useResize} from '../useResize';
 import {ActivityLog} from './ActivityLog';
 import {ConsolePanel} from './console/ConsolePanel';
@@ -33,12 +33,14 @@ interface Props {
   simRunning: boolean;
   /** The clinic's database exists, so the console can work. */
   consoleReady: boolean;
+  /** Who the console books appointments with. */
+  providers: Provider[];
   errorCount: number;
   warnCount: number;
 }
 
 /** SidePanel is a rail of section buttons and the drawer they draw out from the left edge. */
-export function SidePanel({section, onSelect, logs, latency, simRunning, consoleReady, errorCount, warnCount}: Props) {
+export function SidePanel({section, onSelect, logs, latency, simRunning, consoleReady, providers, errorCount, warnCount}: Props) {
   return (
     <>
       <nav className="rail" aria-label="Panels">
@@ -68,7 +70,7 @@ export function SidePanel({section, onSelect, logs, latency, simRunning, console
           {section === 'metrics' && <LatencyChart latency={latency}/>}
           {section === 'logs' && <ActivityLog logs={logs}/>}
           {section === 'flow' && <DataFlow active={simRunning}/>}
-          {section === 'console' && <ConsolePanel ready={consoleReady}/>}
+          {section === 'console' && <ConsolePanel ready={consoleReady} providers={providers}/>}
         </Drawer>
       )}
     </>

@@ -52,11 +52,16 @@
 .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .6rem .8rem; min-width: 0; margin: 0; padding: 0; border: 0; }
 .form-grid .wide { grid-column: 1 / -1; }
 /* A select cannot be read-only, nor can a date picker be kept from opening, so these take no clicks while the form fills itself in. */
-.form-grid.locked :is(select, input[type=date]) { pointer-events: none; }
+.form-grid.locked :is(select, input[type=date], input[type=datetime-local]) { pointer-events: none; }
 @media (max-width: 30rem) { .form-grid { grid-template-columns: 1fr; } }
 .mrn-search { display: flex; align-items: flex-end; gap: .6rem; }
 .mrn-search .field { flex: 1; min-width: 0; }
 .patient-line { margin: 0; overflow-wrap: anywhere; }
+tr.is-selected td { background: color-mix(in srgb, var(--accent) 8%, transparent); }
+.small-head { margin: .2rem 0 0; font-size: var(--fs-body); }
+.row .spacer-start { margin-left: auto; }
+/* A KPI that holds a name or a time, not a number, is set smaller so it fits. */
+.kpi-text { font-size: var(--fs-body); font-weight: 600; }
 
 /* Drag handles. The line only shows on hover, focus and drag. */
 .resizer { position: absolute; z-index: 5; touch-action: none; }

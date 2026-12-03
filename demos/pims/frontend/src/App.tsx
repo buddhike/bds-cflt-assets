@@ -89,6 +89,7 @@ export default function App() {
           latency={latency}
           simRunning={state.sim.running}
           consoleReady={schemaReady}
+          providers={state.providers ?? []}
           errorCount={errorCount}
           warnCount={warnCount}
         />
