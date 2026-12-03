@@ -45,6 +45,26 @@ One ECS Fargate task runs four containers behind an Application Load Balancer:
 cd tf && terraform init -backend=false && terraform test
 ```
 
+## Work the records by hand
+
+The **Console** in the left rail writes to the clinic's MySQL by hand, next to the
+simulator. Each change flows through Debezium to Tableflow, so you can find it
+in the SQL window a few minutes later. It works once setup has installed the schema.
+
+| Tab | What you do |
+|---|---|
+| New patient | Click **New patient**. The form fills itself in with made-up details. Click **Create patient**. The patient ID and MRN show. |
+| Edit patient | Find the patient by MRN. Change their details. Click **Save changes**. |
+| New appointment | Find the patient by MRN. Click **New appointment**. The form fills itself in. Click **Book appointment**. |
+| Update appointment | Find the patient by MRN. Select an appointment. Change it, or cancel it. |
+
+- Use made-up details only. Everything you save is copied to Kafka and Tableflow, and the console cannot delete it.
+- Patients you register get an MRN that starts with `MC`. The simulator's start with `M`.
+- The console follows the clinic's rules: one appointment per patient per day, no double-booked provider, weekday hours.
+- Only a scheduled appointment can be changed. Once the patient checks in it follows their visit.
+- The console covers patients and appointments. It does not cover visits or deleting.
+- [docs/specs/design.md](docs/specs/design.md#console) has the rules, the API and how the console and simulator share rows.
+
 ## How the clinic works
 
 PIMS models a busy outpatient clinic with General Practice, Paediatrics,

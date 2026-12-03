@@ -15,7 +15,8 @@ Each path and its role:
 | `internal/compose` | The Kafka Connect image source, and the MySQL secrets and exec error types the pipeline and query runner share |
 | `internal/schema` | MySQL schema and Debezium user |
 | `internal/connector` | Kafka Connect and Schema Registry REST clients |
-| `internal/sim` | Clinic simulator: domain model, rate-limited runner, MySQL store |
+| `internal/sim` | Clinic simulator: domain model, rate-limited runner, MySQL store. Also the roster, clinic hours and fake data the console shares |
+| `internal/console` | The console's backend: patients and appointments by hand, with the clinic's rules and fake data for the forms |
 | `internal/latency` | Metrics API client and monitor for Tableflow's freshness metrics |
 | `internal/query` | Runs the SQL window's queries in the DuckDB container and parses the results |
 | `internal/config`, `logging`, `retry` | Credentials, slog tee to the UI, backoff |
@@ -35,7 +36,7 @@ go test -run TestSimulationInvariants ./internal/sim # a single test
 # Opt-in integration tests
 docker run -d --name pims-test-mysql -e MYSQL_ROOT_PASSWORD=testroot -e MYSQL_DATABASE=pims \
   -p 127.0.0.1:33307:3306 mysql:8.4 --gtid-mode=ON --enforce-gtid-consistency=ON --default-time-zone=+00:00
-PIMS_TEST_MYSQL_ROOT_PASSWORD=testroot PIMS_TEST_MYSQL_PORT=33307 go test ./internal/schema ./internal/sim
+PIMS_TEST_MYSQL_ROOT_PASSWORD=testroot PIMS_TEST_MYSQL_PORT=33307 go test ./internal/schema ./internal/sim ./internal/console
 
 cd frontend && npx tsc --noEmit                      # type-check the UI
 ```

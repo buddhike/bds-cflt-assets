@@ -160,6 +160,7 @@ The server is the control plane. It also hosts the two long-running behaviours.
   7. Enable Tableflow.
   8. Start the Tableflow metrics monitor.
 - **Simulator** writes the clinic's events to MySQL. See [Simulation](#simulation).
+- **Console** lets the operator write patients and appointments by hand. See [Console](#console).
 - **Monitor** polls Tableflow's freshness metrics. See [Observability](#observability).
 - **Secrets** are handled narrowly:
   - Confluent Cloud credentials reach the server only through the task's
@@ -293,6 +294,103 @@ on from the data that is there.
 
 If the database keeps failing, for example because MySQL was stopped, the
 simulator stops after 20 consecutive errors instead of spinning.
+
+## Console
+
+The console writes to the clinic's database by hand. Each change goes to the
+tables the simulator writes to, so it reaches Debezium and Tableflow the same
+way. The operator can then find it with the SQL window.
+
+Scope: registering and editing patients, and booking, changing and cancelling
+appointments. Out of scope: visits, deleting anything, and limiting how fast a
+signed-in operator can write.
+
+All patient data is made up. The console says so, and the fake phone numbers
+are from 555-0100 to 555-0199, which are reserved for fiction. Everything saved
+is copied to Kafka and Tableflow, and the console cannot delete it.
+
+### Flows
+
+Open the console with **Console** in the rail. It works once setup has
+installed the schema. The MRN box in each flow offers the MRN last registered or
+looked up.
+
+| Tab | Steps |
+|---|---|
+| New patient | Click **New patient**. The form opens and fills itself in with made-up details, typed field by field in about 3 s. Change anything, then click **Create patient**. The patient id and MRN show. |
+| Edit patient | Find the patient by MRN. Change the details. **Save changes** is enabled once a field differs. |
+| New appointment | Find the patient by MRN. Click **New appointment**. The form fills itself in with a provider and a slot the rules allow. Click **Book appointment**. The appointment id shows. |
+| Update appointment | Find the patient by MRN. Select one of their appointments, latest first, at most 50. Edit it, or click **Cancel appointment** and confirm. |
+
+People who ask their system for less motion get the filled-in form at once.
+
+### Rules
+
+The server checks each rule before it writes. The schema's unique keys are only
+the backstop.
+
+| Rule | Detail |
+|---|---|
+| MRN | `MC` and nine digits: the next after the highest console MRN, found through the key on `mrn`. The simulator's are `M` and nine digits, so the two never collide. The MRN never changes. |
+| Patient fields | First name, last name, date of birth (1900 to today) and sex (`F`, `M`, `X`) are required. The other fields are optional and stored as `NULL` when blank. Lengths are the columns'. Text is valid UTF-8 with no control characters. Email looks like `name@example.com`. |
+| One appointment per patient per day | Checked first. `uq_appointments_patient_day` is the backstop. |
+| No double-booked provider | No overlap with a scheduled, checked-in or completed appointment. A cancelled or no-show appointment frees the time but keeps its exact start through `uq_appointments_provider_slot`, so that start is refused with a message that says why. |
+| Clinic hours | Weekdays 08:00 to 17:00 UTC, in 15-minute slots, ending by 17:00. Length is 15, 30, 45 or 60 minutes. The provider comes from the roster, and the department follows from it. |
+| Booking window | Not in the past and at most 2 years ahead. Checked when the time changes, so an old appointment can still have its reason edited or be cancelled. |
+| What can change | Only a `SCHEDULED` appointment. After check-in the appointment follows the visit, which the simulator owns. The one status change is cancelling. A cancellation writes the status and nothing else. |
+
+Appointment times travel as `YYYY-MM-DDTHH:MM` on the clinic clock (UTC).
+
+### API
+
+Every route needs the access cookie. `POST` and `PUT` also need the `X-PIMS`
+header. A body is one JSON object, and a `PUT` replaces the whole record, so an
+unknown field is refused, not skipped.
+
+| Route | Does |
+|---|---|
+| `GET /api/console/fake/patient` | Makes up a patient. Saves nothing. |
+| `POST /api/console/patients` | Registers a patient. Answers 201 with the id and MRN. |
+| `GET /api/console/patients/{mrn}` | Finds a patient. |
+| `PUT /api/console/patients/{mrn}` | Replaces the patient's details. |
+| `GET /api/console/patients/{mrn}/appointments` | Lists their appointments, latest first. |
+| `GET /api/console/patients/{mrn}/fake-appointment` | Makes up a booking that passes the rules. Saves nothing. |
+| `POST /api/console/patients/{mrn}/appointments` | Books an appointment. Answers 201. |
+| `PUT /api/console/appointments/{id}` | Changes an appointment, or cancels it with `"status": "CANCELLED"`. |
+
+The providers the console books with are in `GET /api/state`, as `providers`.
+
+| Status | Meaning |
+|---|---|
+| 400 | The request breaks a rule on its own, has a field the console does not know, has a field of the wrong type, or has more than one JSON value. The body says which. |
+| 413 | The body is over 1 MiB. |
+| 404 | No patient or appointment has that MRN or id. |
+| 409 | The records stop it, or setup has not installed the schema. |
+| 503 | The demo is shutting down, or the database is busy: a timeout, a lock wait or a deadlock. Try again. |
+| 500 | The database failed. The body says only to see the activity log. |
+
+### With the simulator
+
+The two write to the same rows. This is what each does about it.
+
+| Case | Behaviour |
+|---|---|
+| Check-in while the console edits | The console reads the row with `FOR UPDATE`. A check-in in between waits, and the console then sees the new status and refuses. |
+| Provider changed under a running simulator | The simulator's check-in also guards on provider and department. A stale copy gets a conflict and is dropped. |
+| Time changed under a running simulator | Not seen. The simulator may still check the patient in, or mark them a no-show, at the old time. |
+| Appointments the console books | A running simulator does not load them. They stay scheduled until it restarts. |
+| Overlap | The console serialises its own bookings, and a waiting request gives up when its own deadline ends. The simulator does not take that lock, so the two could overlap with different starts. |
+| Patient details | The last write wins. Neither checks `updated_at`. |
+
+### Activity log
+
+The console logs what happened, not who it happened to.
+
+- Lines: `Registered a patient`, `Updated a patient`, `Booked an appointment`, `Updated an appointment`.
+- Attributes: MRN and ids only. Never names, phone numbers, addresses or reasons.
+- A database failure logs at `ERROR` with the failed step, the MySQL error number and a fixed name for it. The driver's message is dropped, since it can quote what was typed.
+- A timeout, lock wait or deadlock logs at `WARN`. A request the client abandoned logs nothing.
+- A person's mistake, such as a refused field or a double booking, logs nothing. The UI counts warnings and errors.
 
 ## Observability
 
