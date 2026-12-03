@@ -46,6 +46,18 @@
 .drawer .log-pane { height: 100%; }
 .drawer .log-pane .log { flex: 1; height: auto; min-height: 0; }
 
+/* Console: the forms in the drawer. */
+.console-tabs { flex: none; border-bottom: 1px solid var(--border); }
+.console-tabs .tab { padding: .55rem .7rem; }
+.form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .6rem .8rem; min-width: 0; margin: 0; padding: 0; border: 0; }
+.form-grid .wide { grid-column: 1 / -1; }
+/* A select cannot be read-only, nor can a date picker be kept from opening, so these take no clicks while the form fills itself in. */
+.form-grid.locked :is(select, input[type=date]) { pointer-events: none; }
+@media (max-width: 30rem) { .form-grid { grid-template-columns: 1fr; } }
+.mrn-search { display: flex; align-items: flex-end; gap: .6rem; }
+.mrn-search .field { flex: 1; min-width: 0; }
+.patient-line { margin: 0; overflow-wrap: anywhere; }
+
 /* Drag handles. The line only shows on hover, focus and drag. */
 .resizer { position: absolute; z-index: 5; touch-action: none; }
 .resizer::after { content: ""; position: absolute; background: var(--accent); opacity: 0; transition: opacity .12s; }

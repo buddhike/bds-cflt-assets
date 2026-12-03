@@ -2,10 +2,11 @@ import {ReactNode} from 'react';
 import {LatencyResult, LogEntry} from '../api';
 import {useResize} from '../useResize';
 import {ActivityLog} from './ActivityLog';
+import {ConsolePanel} from './console/ConsolePanel';
 import {DataFlow} from './DataFlow';
 import {LatencyChart} from './LatencyChart';
 
-export type SideSection = 'metrics' | 'logs' | 'flow';
+export type SideSection = 'metrics' | 'logs' | 'flow' | 'console';
 
 const icon = (paths: ReactNode) => (
   <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -18,6 +19,7 @@ const SECTIONS: {id: SideSection; label: string; icon: ReactNode; width: number}
   {id: 'logs', label: 'Logs', width: 560, icon: icon(<><path d="M8 6h12M8 12h12M8 18h12"/><path d="M4 6h.01M4 12h.01M4 18h.01"/></>)},
   // The diagram is drawn for about 760px; narrower and it scrolls sideways.
   {id: 'flow', label: 'Data flow', width: 800, icon: icon(<><rect x="3" y="4" width="6" height="6" rx="1.5"/><rect x="15" y="14" width="6" height="6" rx="1.5"/><path d="M9 7h3a3 3 0 0 1 3 3v4"/></>)},
+  {id: 'console', label: 'Console', width: 560, icon: icon(<><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 10l3 2-3 2"/><path d="M13 15h4"/></>)},
 ];
 
 const DRAWER_ID = 'side-drawer';
@@ -29,12 +31,14 @@ interface Props {
   logs: LogEntry[];
   latency: LatencyResult;
   simRunning: boolean;
+  /** The clinic's database exists, so the console can work. */
+  consoleReady: boolean;
   errorCount: number;
   warnCount: number;
 }
 
 /** SidePanel is a rail of section buttons and the drawer they draw out from the left edge. */
-export function SidePanel({section, onSelect, logs, latency, simRunning, errorCount, warnCount}: Props) {
+export function SidePanel({section, onSelect, logs, latency, simRunning, consoleReady, errorCount, warnCount}: Props) {
   return (
     <>
       <nav className="rail" aria-label="Panels">
@@ -64,6 +68,7 @@ export function SidePanel({section, onSelect, logs, latency, simRunning, errorCo
           {section === 'metrics' && <LatencyChart latency={latency}/>}
           {section === 'logs' && <ActivityLog logs={logs}/>}
           {section === 'flow' && <DataFlow active={simRunning}/>}
+          {section === 'console' && <ConsolePanel ready={consoleReady}/>}
         </Drawer>
       )}
     </>
