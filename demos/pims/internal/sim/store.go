@@ -102,7 +102,13 @@ func (s *MySQLStore) CheckIn(ctx context.Context, v Visit) (int64, error) {
 			return err
 		}
 		if v.AppointmentID != nil {
-			res, err := tx.ExecContext(ctx, `UPDATE appointments SET status = ? WHERE id = ? AND status = ?`, StatusCheckedIn, *v.AppointmentID, StatusScheduled)
+			// The visit is built from the simulator's copy of the appointment. If someone
+			// else has since given it to another provider, the copy is stale: refuse, so
+			// the visit and its appointment never name different providers. The
+			// conflict makes the simulator drop its copy.
+			res, err := tx.ExecContext(ctx, `
+				UPDATE appointments SET status = ? WHERE id = ? AND status = ? AND provider = ? AND department = ?`,
+				StatusCheckedIn, *v.AppointmentID, StatusScheduled, v.Provider, v.Department)
 			if err != nil {
 				return err
 			}
