@@ -6,7 +6,7 @@ import {DataFlow} from './DataFlow';
 import {LatencyChart} from './LatencyChart';
 
 /** A page fills the main area; exactly one shows at a time. */
-export type PageId = 'console' | 'duckdb';
+export type PageId = 'console' | 'duckdb' | 'simulate';
 
 /** A drawer opens beside the page, and can stay open while the page changes. */
 export type SideSection = 'metrics' | 'logs' | 'flow';
@@ -20,6 +20,7 @@ const icon = (paths: ReactNode) => (
 const PAGES: {id: PageId; label: string; icon: ReactNode}[] = [
   {id: 'console', label: 'Console', icon: icon(<><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 10l3 2-3 2"/><path d="M13 15h4"/></>)},
   {id: 'duckdb', label: 'DuckDB', icon: icon(<><ellipse cx="12" cy="6" rx="7" ry="3"/><path d="M5 6v6c0 1.7 3.1 3 7 3s7-1.3 7-3V6"/><path d="M5 12v6c0 1.7 3.1 3 7 3s7-1.3 7-3v-6"/></>)},
+  {id: 'simulate', label: 'Simulate', icon: icon(<><circle cx="12" cy="12" r="9"/><path d="M10 8.5l5 3.5-5 3.5z"/></>)},
 ];
 
 const SECTIONS: {id: SideSection; label: string; icon: ReactNode; width: number}[] = [
@@ -65,6 +66,7 @@ export function SidePanel({page, onPage, section, onSelect, logs, latency, simRu
             >
               {p.icon}
               <span>{p.label}</span>
+              {p.id === 'simulate' && simRunning && <span className="dot ok rail-dot" role="img" aria-label="running"/>}
             </button>
           );
         })}

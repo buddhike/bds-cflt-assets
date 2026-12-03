@@ -1,5 +1,6 @@
 import {useEffect, useState} from 'react';
 import {api, AppState, errorText, SimStats} from '../api';
+import {Notice} from './Notice';
 
 const KIND_LABELS: Record<string, string> = {
   register_patient: 'Registrations',
@@ -24,16 +25,34 @@ function round(rate: number) {
   return rate < 10 ? Math.round(rate * 10) / 10 : Math.round(rate);
 }
 
+interface Props {
+  sim: SimStats;
+  limits: AppState['limits'];
+  /** The clinic's database exists, so the simulator can write to it. */
+  ready: boolean;
+  /** Setup is running the simulator to seed the topics, and will stop it. */
+  seeding: boolean;
+}
+
+function Kpi({label, value, sub, text}: {label: string; value: string; sub: string; text?: boolean}) {
+  return (
+    <div className="kpi">
+      <span className="kpi-label">{label}</span>
+      <span className={text ? 'kpi-value kpi-text' : 'kpi-value'}>{value}</span>
+      <span className="kpi-sub">{sub}</span>
+    </div>
+  );
+}
+
 /**
- * SimulationBar sits just below the header. It always has the rate and the
- * start and stop control; once the simulator has run it also shows the
- * condensed counts, with the per-kind breakdown one click away.
+ * SimulatePanel starts and stops the simulator and sets its rate. The simulator
+ * is off until the operator starts it; once it has run, the panel also shows
+ * its counts, which outlive a stop.
  */
-export function SimulationBar({sim, limits, ready}: {sim: SimStats; limits: AppState['limits']; ready: boolean}) {
+export function SimulatePanel({sim, limits, ready, seeding}: Props) {
   const [rate, setRate] = useState(sim.rate || limits.defaultRate);
   const [error, setError] = useState('');
   const [editing, setEditing] = useState(false);
-  const [breakdown, setBreakdown] = useState(false);
 
   // Follow the backend's rate unless the operator is dragging the slider.
   useEffect(() => {
@@ -63,11 +82,24 @@ export function SimulationBar({sim, limits, ready}: {sim: SimStats; limits: AppS
   const showStats = sim.running || sim.events > 0;
 
   return (
-    <section className="simbar" aria-label="Simulation">
-      <div className="simbar-row">
-        <h2>Simulation</h2>
+    <section className="pane simulate" aria-labelledby="sim-title">
+      <div className="panel-head">
+        <h2 id="sim-title">Simulator</h2>
         <span className={`pill ${sim.running ? 'ok' : ''}`}>{sim.running ? 'Running' : 'Stopped'}</span>
+      </div>
 
+      <p className="muted small">
+        Plays a busy outpatient clinic: patients register, book, cancel, turn up, miss appointments, walk in and are
+        discharged. It is off until you start it. Its events go to MySQL and on to Tableflow, beside what you save in the console.
+      </p>
+
+      {seeding && (
+        <Notice title="Setup is seeding the topics.">
+          It runs the simulator until every topic has a first record, then stops it. A run you start yourself keeps going.
+        </Notice>
+      )}
+
+      <div className="row sim-controls">
         <div className="rate">
           <label htmlFor="rate">Events per second</label>
           <input
@@ -96,39 +128,40 @@ export function SimulationBar({sim, limits, ready}: {sim: SimStats; limits: AppS
             aria-label="Events per second"
           />
         </div>
-
         {sim.running
-          ? <button className="sm" onClick={() => call(api.stopSimulation)}>Stop</button>
-          : <button className="primary sm" disabled={!ready} onClick={() => call(() => api.startSimulation(rate))}>Start</button>}
-
+          ? <button onClick={() => call(api.stopSimulation)}>Stop</button>
+          : <button className="primary" disabled={!ready} onClick={() => call(() => api.startSimulation(rate))}>Start</button>}
         {!ready && <span className="small faint">Available once setup has installed the schema.</span>}
-
-        {showStats && (
-          <>
-            <dl className="simbar-stats">
-              <div><dt>Clinic clock (UTC)</dt><dd>{simulated}</dd></div>
-              <div><dt>Events</dt><dd>{sim.events.toLocaleString()}</dd></div>
-              <div><dt>Patients</dt><dd>{sim.patients.toLocaleString()}</dd></div>
-              <div><dt>Upcoming</dt><dd>{sim.scheduled.toLocaleString()}</dd></div>
-              <div><dt>In clinic</dt><dd>{sim.inClinic.toLocaleString()}</dd></div>
-              <div><dt>Conflicts / errors</dt><dd>{sim.conflicts} / {sim.errors}</dd></div>
-            </dl>
-            <button className="link" aria-expanded={breakdown} aria-controls="sim-breakdown" onClick={() => setBreakdown(!breakdown)}>
-              {breakdown ? 'Hide breakdown' : 'Breakdown'}
-            </button>
-          </>
-        )}
       </div>
 
-      {showStats && breakdown && (
-        <dl id="sim-breakdown" className="simbar-kinds">
-          {Object.entries(KIND_LABELS).map(([k, label]) => (
-            <div key={k}><dt>{label}</dt><dd>{(sim.byKind?.[k] ?? 0).toLocaleString()}</dd></div>
-          ))}
-        </dl>
-      )}
       {error && <p className="small text-danger" role="alert">{error}</p>}
       {sim.lastError && <p className="small text-danger">Last error: {sim.lastError}</p>}
+
+      {showStats ? (
+        <>
+          <div className="kpis">
+            <Kpi label="Clinic clock (UTC)" value={simulated} sub="simulated time" text/>
+            <Kpi label="Events" value={sim.events.toLocaleString()} sub="since the last start"/>
+            <Kpi label="Patients" value={sim.patients.toLocaleString()} sub="known to the simulator"/>
+            <Kpi label="Upcoming" value={sim.scheduled.toLocaleString()} sub="scheduled appointments"/>
+            <Kpi label="In clinic" value={sim.inClinic.toLocaleString()} sub="open visits"/>
+            <Kpi label="Conflicts / errors" value={`${sim.conflicts} / ${sim.errors}`} sub="collisions / failed writes"/>
+          </div>
+          <h3 className="small-head">Events by kind</h3>
+          <div className="table-box">
+            <table className="data">
+              <thead><tr><th>Kind</th><th className="r">Events</th></tr></thead>
+              <tbody>
+                {Object.entries(KIND_LABELS).map(([k, label]) => (
+                  <tr key={k}><td>{label}</td><td className="r">{(sim.byKind?.[k] ?? 0).toLocaleString()}</td></tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </>
+      ) : (
+        <p className="small faint">Nothing simulated yet. Start the simulator and its counts appear here.</p>
+      )}
     </section>
   );
 }

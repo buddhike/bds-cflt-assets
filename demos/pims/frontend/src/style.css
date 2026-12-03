@@ -7,27 +7,14 @@
 
 /* The app fills the window and scrolls inside its panels, never as a page. */
 .app { height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
-.app > .topbar, .app > .simbar, .app > .banner, .app > .status { flex: none; }
+.app > .topbar, .app > .banner, .app > .status { flex: none; }
 .app > .topbar { position: static; }
 .banner { margin: 8px 16px 0; }
 
 /* The credentials gate, before there is anything to show. */
 .gate .lead { margin: 0; }
 
-/* Simulation bar: always the controls, plus the counts once the simulator has run. */
-.simbar { padding: 8px 16px; background: var(--surface); border-bottom: 1px solid var(--border); }
-.simbar-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
-.simbar h2 { margin: 0; font-size: var(--fs-h3); }
-.simbar p { margin: 6px 0 0; }
-.simbar-stats { display: flex; flex-wrap: wrap; gap: 4px 22px; margin: 0; }
-@media (min-width: 1360px) { .simbar-stats { padding-left: 16px; border-left: 1px solid var(--border); } }
-.simbar-stats div { display: flex; flex-direction: column; }
-.simbar-stats dt, .simbar-kinds dt { font-size: var(--fs-label); text-transform: uppercase; letter-spacing: .08em; color: var(--text-3); }
-.simbar-stats dd { margin: 0; font-size: var(--fs-h3); font-weight: 600; font-variant-numeric: tabular-nums; }
-.simbar-kinds { display: flex; flex-wrap: wrap; gap: 4px 22px; margin: 8px 0 0; padding-top: 8px; border-top: 1px dashed var(--border); }
-.simbar-kinds div { display: flex; gap: 6px; font-size: var(--fs-small); }
-.simbar-kinds dt { text-transform: none; letter-spacing: 0; font-size: inherit; color: var(--text-2); }
-.simbar-kinds dd { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; }
+/* The simulator's rate control. */
 .rate { display: flex; align-items: center; gap: 10px; color: var(--text-2); }
 .rate input[type=range] { width: 160px; }
 .rate-number { width: 76px; text-align: right; }
@@ -38,6 +25,7 @@
 .rail { flex: none; }
 .rail .badge-count { position: absolute; top: 2px; right: 5px; margin: 0; }
 .rail-sep { flex: none; height: 1px; margin: .25rem .3rem; background: var(--border); }
+.rail .rail-dot { position: absolute; top: 6px; right: 9px; }
 
 /* Pages: the main area shows one. The rest stay mounted, hidden. */
 .main-page { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
@@ -67,6 +55,7 @@
 tr.is-selected td { background: color-mix(in srgb, var(--accent) 8%, transparent); }
 .small-head { margin: .2rem 0 0; font-size: var(--fs-body); }
 .row .spacer-start { margin-left: auto; }
+.kpi-label { font-size: var(--fs-label); text-transform: uppercase; letter-spacing: .08em; color: var(--text-3); }
 /* A KPI that holds a name or a time, not a number, is set smaller so it fits. */
 .kpi-text { font-size: var(--fs-body); font-weight: 600; }
 

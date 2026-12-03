@@ -1,9 +1,9 @@
 import {useCallback, useEffect, useState} from 'react';
 import {api, AppState, errorText, LatencyResult, LogEntry, Step} from './api';
-import {SimulationBar} from './components/SimulationBar';
 import {ConsolePanel} from './components/console/ConsolePanel';
 import {Page} from './components/Page';
 import {QueryPanel} from './components/QueryPanel';
+import {SimulatePanel} from './components/SimulatePanel';
 import {PageId, SidePanel, SideSection} from './components/SidePanel';
 import {StatusBar} from './components/StatusBar';
 import {Logo} from './components/Logo';
@@ -60,6 +60,9 @@ export default function App() {
   const schemaReady = state.steps.find((s) => s.id === 'schema')?.status === 'done' || state.sim.running || state.sim.events > 0;
   // Queries run in the DuckDB container, which setup starts.
   const queryReady = state.steps.find((s) => s.id === 'services')?.status === 'done';
+  // Setup runs the simulator only until every topic has a first record, and stops it itself.
+  const stepStatus = (id: string) => state.steps.find((s) => s.id === id)?.status;
+  const seeding = state.sim.running && stepStatus('simulate') === 'done' && (stepStatus('schemas') === 'pending' || stepStatus('schemas') === 'running');
   const setupFailed = state.steps.some((s) => s.status === 'failed');
   const errorCount = logs.filter((l) => l.level.toUpperCase() === 'ERROR').length;
   const warnCount = logs.filter((l) => l.level.toUpperCase() === 'WARN').length;
@@ -81,8 +84,6 @@ export default function App() {
         </div>
       </header>
 
-      <SimulationBar sim={state.sim} limits={state.limits} ready={schemaReady}/>
-
       {(actionError || state.lastError) && <div className="banner"><Notice tone="danger" alert>{actionError || state.lastError}</Notice></div>}
 
       <div className="workspace">
@@ -98,15 +99,14 @@ export default function App() {
           warnCount={warnCount}
         />
         <main className="main">
-          <Page id="console" current={page}>
-            <div className="main-page-scroll">
-              <div className="card main-page-card">
-                <ConsolePanel ready={schemaReady} providers={state.providers ?? []}/>
-              </div>
-            </div>
+          <Page id="console" current={page} card>
+            <ConsolePanel ready={schemaReady} providers={state.providers ?? []}/>
           </Page>
           <Page id="duckdb" current={page}>
             <QueryPanel info={state.query ?? {}} ready={queryReady}/>
+          </Page>
+          <Page id="simulate" current={page} card>
+            <SimulatePanel sim={state.sim} limits={state.limits} ready={schemaReady} seeding={seeding}/>
           </Page>
         </main>
       </div>
