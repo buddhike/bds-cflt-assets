@@ -1,6 +1,7 @@
 package sim
 
 import (
+	"fmt"
 	"sync"
 	"time"
 )
@@ -62,6 +63,9 @@ func (f *Faker) Patient(now time.Time) Patient {
 	defer f.mu.Unlock()
 	p := f.g.patient(now, 0)
 	p.MRN = ""
+	// A random number could be a real person's. Numbers 555-0100 to 555-0199 are reserved
+	// for fiction.
+	p.Phone = fmt.Sprintf("%d555%04d", 200+f.g.rng.IntN(800), 100+f.g.rng.IntN(100))
 	return p
 }
 

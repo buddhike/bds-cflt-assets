@@ -105,6 +105,18 @@ func TestFakerPatientHasNoMRNAndSensibleFields(t *testing.T) {
 	}
 }
 
+func TestFakerPhonesAreInTheFictionalRange(t *testing.T) {
+	f := NewFaker(9)
+	now := time.Date(2030, 1, 4, 12, 0, 0, 0, time.UTC)
+	for range 300 {
+		p := f.Patient(now).Phone
+		// 555-0100 to 555-0199 are reserved for fiction, behind any area code.
+		if len(p) != 10 || p[0] < '2' || p[3:7] != "5550" || p[7] != '1' {
+			t.Fatalf("phone %q is outside 555-0100 to 555-0199", p)
+		}
+	}
+}
+
 func TestFakerReasonMatchesDepartment(t *testing.T) {
 	f := NewFaker(3)
 	for _, p := range Providers() {
