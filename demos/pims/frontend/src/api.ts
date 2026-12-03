@@ -75,6 +75,61 @@ export interface QueryResult {
   elapsedMs: number;
 }
 
+/** What a person fills in to register or edit a patient. Every field is text, as a form holds it. */
+export interface PatientInput {
+  firstName: string;
+  lastName: string;
+  /** A date like 1980-01-31. */
+  dateOfBirth: string;
+  /** F, M or X. */
+  sex: string;
+  phone: string;
+  email: string;
+  address: string;
+  city: string;
+  state: string;
+  postcode: string;
+}
+
+/** A registered patient. `id` is the database's, `mrn` the clinic's medical record number. */
+export interface Patient extends PatientInput {
+  id: number;
+  mrn: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** A clinician who takes appointments; the department follows from the provider. */
+export interface Provider {
+  name: string;
+  department: string;
+}
+
+export type AppointmentStatus = 'SCHEDULED' | 'CHECKED_IN' | 'COMPLETED' | 'CANCELLED' | 'NO_SHOW';
+
+/** What a person fills in to book or edit an appointment. */
+export interface AppointmentInput {
+  provider: string;
+  /** A clinic time (UTC) like 2030-01-31T09:15, on a 15-minute slot. */
+  scheduledAt: string;
+  durationMinutes: number;
+  reason: string;
+  /** Read when updating: SCHEDULED keeps the appointment, CANCELLED cancels it. */
+  status?: 'SCHEDULED' | 'CANCELLED';
+}
+
+export interface Appointment {
+  id: number;
+  patientId: number;
+  provider: string;
+  department: string;
+  scheduledAt: string;
+  durationMinutes: number;
+  reason: string;
+  status: AppointmentStatus;
+  updatedAt: string;
+}
+
 export interface AppState {
   awsRegion: string;
   /** Launchpad runs the demo's life, so setup starts by itself and nothing here tears it down. */
@@ -86,6 +141,8 @@ export interface AppState {
   latency: LatencyResult;
   limits: {minRate: number; maxRate: number; defaultRate: number};
   query: QueryInfo;
+  /** Who the console can book appointments with. */
+  providers: Provider[];
 }
 
 async function http<T>(method: string, path: string, body?: unknown): Promise<T> {
@@ -114,6 +171,23 @@ export const api = {
   setRate: async (rate: number) => { await http('POST', '/api/simulation/rate', {rate}); },
   stopSimulation: async () => { await http('POST', '/api/simulation/stop'); },
   runQuery: (sql: string) => http<QueryResult>('POST', '/api/query', {sql}),
+};
+
+const patientPath = (mrn: string) => `/api/console/patients/${encodeURIComponent(mrn.trim())}`;
+
+/**
+ * The console's calls: patients and appointments in the clinic's database. The
+ * fake* calls make up what the forms are filled with; nothing is saved by them.
+ */
+export const clinic = {
+  fakePatient: () => http<PatientInput>('GET', '/api/console/fake/patient'),
+  createPatient: (p: PatientInput) => http<Patient>('POST', '/api/console/patients', p),
+  findPatient: (mrn: string) => http<Patient>('GET', patientPath(mrn)),
+  updatePatient: (mrn: string, p: PatientInput) => http<Patient>('PUT', patientPath(mrn), p),
+  appointments: (mrn: string) => http<Appointment[]>('GET', `${patientPath(mrn)}/appointments`),
+  fakeAppointment: (mrn: string) => http<AppointmentInput>('GET', `${patientPath(mrn)}/fake-appointment`),
+  bookAppointment: (mrn: string, a: AppointmentInput) => http<Appointment>('POST', `${patientPath(mrn)}/appointments`, a),
+  updateAppointment: (id: number, a: AppointmentInput) => http<Appointment>('PUT', `/api/console/appointments/${id}`, a),
 };
 
 // One event stream serves every listener. The browser reconnects by itself, and
