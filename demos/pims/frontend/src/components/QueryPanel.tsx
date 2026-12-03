@@ -98,7 +98,7 @@ export function QueryPanel({info, ready}: {info: QueryInfo; ready: boolean}) {
   return (
     <section className="query" aria-labelledby="query-title">
       <header className="query-head">
-        <h2 id="query-title">SQL</h2>
+        <h2 id="query-title">DuckDB</h2>
         <span className="small faint query-note">
           {ready ? 'Runs in the DuckDB container, in a fresh session each time.' : 'Set up the demo to run queries.'}
         </span>

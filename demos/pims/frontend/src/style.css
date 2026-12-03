@@ -32,11 +32,18 @@
 .rate input[type=range] { width: 160px; }
 .rate-number { width: 76px; text-align: right; }
 
-/* Workspace: the rail and drawer on the left, the SQL window in the rest. */
+/* Workspace: the rail and drawer on the left, the page in the rest. */
 .workspace { flex: 1; min-height: 0; display: flex; }
 .main { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; padding: 12px 16px; }
 .rail { flex: none; }
 .rail .badge-count { position: absolute; top: 2px; right: 5px; margin: 0; }
+.rail-sep { flex: none; height: 1px; margin: .25rem .3rem; background: var(--border); }
+
+/* Pages: the main area shows one. The rest stay mounted, hidden. */
+.main-page { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.main-page[hidden] { display: none; }
+.main-page-scroll { flex: 1; min-height: 0; overflow: auto; }
+.main-page-card { max-width: 56rem; margin: 0 auto; }
 
 .drawer { position: relative; flex: none; max-width: 75vw; min-height: 0; background: var(--surface); border-right: 1px solid var(--border); }
 .drawer-body { height: 100%; overflow: auto; padding: 12px; }

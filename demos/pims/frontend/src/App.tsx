@@ -1,8 +1,10 @@
 import {useCallback, useEffect, useState} from 'react';
 import {api, AppState, errorText, LatencyResult, LogEntry, Step} from './api';
 import {SimulationBar} from './components/SimulationBar';
+import {ConsolePanel} from './components/console/ConsolePanel';
+import {Page} from './components/Page';
 import {QueryPanel} from './components/QueryPanel';
-import {SidePanel, SideSection} from './components/SidePanel';
+import {PageId, SidePanel, SideSection} from './components/SidePanel';
 import {StatusBar} from './components/StatusBar';
 import {Logo} from './components/Logo';
 import {Notice} from './components/Notice';
@@ -16,6 +18,8 @@ export default function App() {
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [latency, setLatency] = useState<LatencyResult>(NO_LATENCY);
   const [actionError, setActionError] = useState('');
+  // The console is where the operator lands.
+  const [page, setPage] = useState<PageId>('console');
   const [side, setSide] = useState<SideSection | null>(null);
 
   const refresh = useCallback(async () => {
@@ -83,18 +87,27 @@ export default function App() {
 
       <div className="workspace">
         <SidePanel
+          page={page}
+          onPage={setPage}
           section={side}
           onSelect={setSide}
           logs={logs}
           latency={latency}
           simRunning={state.sim.running}
-          consoleReady={schemaReady}
-          providers={state.providers ?? []}
           errorCount={errorCount}
           warnCount={warnCount}
         />
         <main className="main">
-          <QueryPanel info={state.query ?? {}} ready={queryReady}/>
+          <Page id="console" current={page}>
+            <div className="main-page-scroll">
+              <div className="card main-page-card">
+                <ConsolePanel ready={schemaReady} providers={state.providers ?? []}/>
+              </div>
+            </div>
+          </Page>
+          <Page id="duckdb" current={page}>
+            <QueryPanel info={state.query ?? {}} ready={queryReady}/>
+          </Page>
         </main>
       </div>
 
