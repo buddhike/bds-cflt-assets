@@ -44,6 +44,8 @@ type State struct {
 	Latency   latency.Result       `json:"latency"`
 	Limits    map[string]float64   `json:"limits"`
 	Query     pipeline.QueryInfo   `json:"query"`
+	// Providers are who the console can book appointments with.
+	Providers []sim.Provider `json:"providers"`
 }
 
 // Service is the server's backend: the pipeline plus what the UI shows of it.
@@ -253,6 +255,7 @@ func (s *Service) State() State {
 	st.Sim = s.pipe.SimStats()
 	st.Limits = map[string]float64{"minRate": sim.MinRate, "maxRate": sim.MaxRate, "defaultRate": pipeline.DefaultRate}
 	st.Query = s.pipe.QueryInfo()
+	st.Providers = sim.Providers()
 	return st
 }
 

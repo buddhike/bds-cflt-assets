@@ -44,6 +44,7 @@ func (s *Service) Handler(assets fs.FS) http.Handler {
 	mux.HandleFunc("POST /api/simulation/rate", s.handleRate(s.SetRate))
 	mux.HandleFunc("POST /api/simulation/stop", s.handleStop)
 	mux.HandleFunc("POST /api/query", s.handleQuery)
+	s.registerConsole(mux)
 	// An unknown API path is an error, not the app's page: a mistyped endpoint should not
 	// fail as a JSON parse error in the browser.
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, _ *http.Request) {
