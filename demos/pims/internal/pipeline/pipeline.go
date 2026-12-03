@@ -16,6 +16,7 @@ import (
 
 	"pims/internal/compose"
 	"pims/internal/config"
+	"pims/internal/console"
 	"pims/internal/latency"
 	"pims/internal/query"
 	"pims/internal/sim"
@@ -90,13 +91,24 @@ type StepState struct {
 	FinishedAt time.Time `json:"finishedAt,omitzero"`
 }
 
+// Database is what PrepareDB hands back: what reads and writes the clinic's
+// records over one connection pool, and the way to close that pool.
+type Database struct {
+	// Store is the simulator's.
+	Store sim.Store
+	// Console serves the UI's console. Without one the console is not ready.
+	Console console.Service
+	// Closer releases the connection pool.
+	Closer io.Closer
+}
+
 // Deps are the operations the pipeline sequences. server.NewDeps wires the real
 // implementations; tests substitute fakes.
 type Deps struct {
 	CheckDocker func(ctx context.Context) error
 	Provision   func(ctx context.Context, c config.Credentials, o terraform.ApplyOptions) (terraform.Outputs, error)
 	StartLocal  func(ctx context.Context, out terraform.Outputs) (compose.MySQLSecrets, error)
-	PrepareDB   func(ctx context.Context, s compose.MySQLSecrets) (sim.Store, io.Closer, error)
+	PrepareDB   func(ctx context.Context, s compose.MySQLSecrets) (Database, error)
 	StartCDC    func(ctx context.Context, out terraform.Outputs, s compose.MySQLSecrets) error
 	WaitSchemas func(ctx context.Context, out terraform.Outputs) error
 	// DisableTableflow turns Tableflow off on the topics before their owner deletes
@@ -131,6 +143,7 @@ type Pipeline struct {
 	steps       map[StepID]StepState
 	sim         *sim.Simulator
 	dbCloser    io.Closer
+	console     console.Service
 	stopMonitor context.CancelFunc
 	monitorDone chan struct{}
 	outputs     *terraform.Outputs
@@ -263,11 +276,11 @@ func (p *Pipeline) Setup(ctx context.Context, creds config.Credentials) error {
 			return "", nil
 		}},
 		{StepSchema, func() (string, error) {
-			store, closer, err := p.deps.PrepareDB(ctx, secrets)
+			db, err := p.deps.PrepareDB(ctx, secrets)
 			if err != nil {
 				return "", err
 			}
-			if err := p.attachStore(store, closer); err != nil {
+			if err := p.attachStore(db); err != nil {
 				return "", err
 			}
 			return "patients, appointments, visits", nil
@@ -312,24 +325,25 @@ func (p *Pipeline) Setup(ctx context.Context, creds config.Credentials) error {
 	return nil
 }
 
-func (p *Pipeline) attachStore(store sim.Store, closer io.Closer) error {
+func (p *Pipeline) attachStore(db Database) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
-		_ = closer.Close()
+		_ = db.Closer.Close()
 		return ErrClosed
 	}
 	if p.sim != nil {
-		// Re-running setup: keep the existing simulator and connection.
-		_ = closer.Close()
+		// Re-running setup: keep the existing simulator, console and connection.
+		_ = db.Closer.Close()
 		return nil
 	}
 	seed := p.deps.Seed
 	if seed == 0 {
 		seed = uint64(time.Now().UnixNano())
 	}
-	p.sim = sim.New(store, p.log, seed)
-	p.dbCloser = closer
+	p.sim = sim.New(db.Store, p.log, seed)
+	p.dbCloser = db.Closer
+	p.console = db.Console
 	return nil
 }
 
@@ -382,6 +396,20 @@ func (p *Pipeline) simulator() (*sim.Simulator, error) {
 		return nil, ErrNotReady
 	}
 	return p.sim, nil
+}
+
+// Console returns the console's backend. It is ready once setup has installed
+// the schema.
+func (p *Pipeline) Console() (console.Service, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return nil, ErrClosed
+	}
+	if p.console == nil {
+		return nil, ErrNotReady
+	}
+	return p.console, nil
 }
 
 // StartSimulation starts generating events at rate events per second. The

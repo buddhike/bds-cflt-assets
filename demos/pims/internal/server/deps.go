@@ -21,6 +21,7 @@ import (
 	"pims/internal/compose"
 	"pims/internal/config"
 	"pims/internal/connector"
+	"pims/internal/console"
 	"pims/internal/duckdbagent"
 	"pims/internal/latency"
 	"pims/internal/pipeline"
@@ -102,7 +103,7 @@ func NewDeps(cfg Config, log *slog.Logger) (pipeline.Deps, error) {
 				Generation:       gen,
 			}, nil
 		},
-		PrepareDB: func(ctx context.Context, s compose.MySQLSecrets) (sim.Store, io.Closer, error) {
+		PrepareDB: func(ctx context.Context, s compose.MySQLSecrets) (pipeline.Database, error) {
 			return prepareDB(ctx, cfg, s, log)
 		},
 		StartCDC: func(ctx context.Context, out terraform.Outputs, s compose.MySQLSecrets) error {
@@ -301,20 +302,24 @@ func taskGeneration(ctx context.Context, env func(string) string) (string, error
 	return id[:12], nil
 }
 
-// prepareDB installs the schema as root, then returns a store that connects as
+// prepareDB installs the schema as root, then returns stores that connect as
 // the least-privileged application user.
-func prepareDB(ctx context.Context, cfg Config, s compose.MySQLSecrets, log *slog.Logger) (sim.Store, io.Closer, error) {
+func prepareDB(ctx context.Context, cfg Config, s compose.MySQLSecrets, log *slog.Logger) (pipeline.Database, error) {
 	root, err := schema.Open(ctx, schema.Conn{Host: cfg.MySQLHost, Port: cfg.MySQLPort, User: "root", Password: s.RootPassword}, log)
 	if err != nil {
-		return nil, nil, err
+		return pipeline.Database{}, err
 	}
 	defer root.Close()
 	if err := schema.Install(ctx, root, s.DebeziumPassword, log); err != nil {
-		return nil, nil, err
+		return pipeline.Database{}, err
 	}
 	app, err := schema.Open(ctx, schema.Conn{Host: cfg.MySQLHost, Port: cfg.MySQLPort, User: "pims", Password: s.AppPassword}, log)
 	if err != nil {
-		return nil, nil, fmt.Errorf("connect as application user: %w", err)
+		return pipeline.Database{}, fmt.Errorf("connect as application user: %w", err)
 	}
-	return sim.NewMySQLStore(app), app, nil
+	return pipeline.Database{
+		Store:   sim.NewMySQLStore(app),
+		Console: console.NewMySQL(app, sim.NewFaker(uint64(time.Now().UnixNano()))),
+		Closer:  app,
+	}, nil
 }

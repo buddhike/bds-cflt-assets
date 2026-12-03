@@ -60,8 +60,8 @@ func fakeDeps(block chan struct{}) pipeline.Deps {
 			}
 			return compose.MySQLSecrets{Generation: "abc123abc123"}, nil
 		},
-		PrepareDB: func(context.Context, compose.MySQLSecrets) (sim.Store, io.Closer, error) {
-			return nopStore{}, closer{}, nil
+		PrepareDB: func(context.Context, compose.MySQLSecrets) (pipeline.Database, error) {
+			return pipeline.Database{Store: nopStore{}, Closer: closer{}}, nil
 		},
 		StartCDC:    func(context.Context, terraform.Outputs, compose.MySQLSecrets) error { return nil },
 		WaitSchemas: func(context.Context, terraform.Outputs) error { return nil },
@@ -88,10 +88,12 @@ type rig struct {
 	tok string
 }
 
-func newRig(t *testing.T, block chan struct{}) *rig {
+func newRig(t *testing.T, block chan struct{}) *rig { return newRigWith(t, fakeDeps(block)) }
+
+func newRigWith(t *testing.T, deps pipeline.Deps) *rig {
 	t.Helper()
 	cfg := testConfig(t)
-	svc, err := New(cfg, slog.NewTextHandler(io.Discard, nil), func(*slog.Logger) (pipeline.Deps, error) { return fakeDeps(block), nil })
+	svc, err := New(cfg, slog.NewTextHandler(io.Discard, nil), func(*slog.Logger) (pipeline.Deps, error) { return deps, nil })
 	if err != nil {
 		t.Fatal(err)
 	}

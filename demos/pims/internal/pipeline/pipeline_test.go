@@ -13,6 +13,7 @@ import (
 
 	"pims/internal/compose"
 	"pims/internal/config"
+	"pims/internal/console"
 	"pims/internal/latency"
 	"pims/internal/query"
 	"pims/internal/sim"
@@ -80,9 +81,9 @@ func fakeDeps(r *recorder) Deps {
 			r.add("up")
 			return compose.MySQLSecrets{Generation: "g1"}, nil
 		},
-		PrepareDB: func(context.Context, compose.MySQLSecrets) (sim.Store, io.Closer, error) {
+		PrepareDB: func(context.Context, compose.MySQLSecrets) (Database, error) {
 			r.add("schema")
-			return nopStore{}, closerFunc(func() error { r.add("db-close"); return nil }), nil
+			return Database{Store: nopStore{}, Closer: closerFunc(func() error { r.add("db-close"); return nil })}, nil
 		},
 		StartCDC:    func(context.Context, terraform.Outputs, compose.MySQLSecrets) error { r.add("cdc"); return nil },
 		WaitSchemas: func(context.Context, terraform.Outputs) error { r.add("schemas"); return nil },
@@ -421,5 +422,80 @@ func TestDisableTableflowIsNothingWithoutADep(t *testing.T) {
 	p := New(Deps{}, slog.New(slog.NewTextHandler(io.Discard, nil)), nil, nil)
 	if err := p.DisableTableflow(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// fakeConsole stands in for the console's backend: only which one it is matters here.
+type fakeConsole struct{ console.Service }
+
+func TestConsoleNeedsTheSchema(t *testing.T) {
+	p := New(fakeDeps(&recorder{}), slog.New(slog.DiscardHandler), nil, nil)
+	if _, err := p.Console(); !errors.Is(err, ErrNotReady) {
+		t.Fatalf("Console() = %v, want ErrNotReady", err)
+	}
+}
+
+func TestConsoleIsReadyOnceTheSchemaIsInstalled(t *testing.T) {
+	deps := fakeDeps(&recorder{})
+	want := &fakeConsole{}
+	deps.PrepareDB = func(context.Context, compose.MySQLSecrets) (Database, error) {
+		return Database{Store: nopStore{}, Console: want, Closer: closerFunc(func() error { return nil })}, nil
+	}
+	// Setup stops after the schema step, and the console still works: the records
+	// can be edited whether or not Debezium is up.
+	deps.StartCDC = func(context.Context, terraform.Outputs, compose.MySQLSecrets) error {
+		return errors.New("connect is down")
+	}
+	p := New(deps, slog.New(slog.DiscardHandler), nil, nil)
+	defer p.Close()
+
+	if err := p.Setup(context.Background(), creds); err == nil {
+		t.Fatal("Setup() = nil, want the connector step to fail")
+	}
+	got, err := p.Console()
+	if err != nil || got != console.Service(want) {
+		t.Fatalf("Console() = %v, %v; want the one PrepareDB returned", got, err)
+	}
+}
+
+func TestSetupAgainKeepsTheFirstConsoleAndConnection(t *testing.T) {
+	var (
+		mu     sync.Mutex
+		made   []*fakeConsole
+		closed []int
+	)
+	deps := fakeDeps(&recorder{})
+	deps.PrepareDB = func(context.Context, compose.MySQLSecrets) (Database, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		i := len(made)
+		c := &fakeConsole{}
+		made = append(made, c)
+		return Database{Store: nopStore{}, Console: c, Closer: closerFunc(func() error {
+			mu.Lock()
+			defer mu.Unlock()
+			closed = append(closed, i)
+			return nil
+		})}, nil
+	}
+	p := New(deps, slog.New(slog.DiscardHandler), nil, nil)
+
+	for range 2 {
+		if err := p.Setup(context.Background(), creds); err != nil {
+			t.Fatalf("Setup() = %v", err)
+		}
+	}
+	if got, err := p.Console(); err != nil || got != console.Service(made[0]) {
+		t.Fatalf("Console() = %v, %v; want the first one", got, err)
+	}
+	mu.Lock()
+	if !slices.Equal(closed, []int{1}) {
+		t.Errorf("closed pools = %v, want only the second", closed)
+	}
+	mu.Unlock()
+
+	p.Close()
+	if _, err := p.Console(); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Console() after Close = %v, want ErrClosed", err)
 	}
 }
