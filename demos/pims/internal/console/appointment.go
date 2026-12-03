@@ -82,9 +82,13 @@ func (in AppointmentInput) clean() (booking, error) {
 	b.provider, b.department, b.reason = in.Provider, dept, in.Reason
 	p.text("reason", in.Reason, 255, false)
 
-	b.duration = time.Duration(in.DurationMinutes) * time.Minute
-	durationOK := b.duration >= sim.SlotLength && b.duration <= maxDuration && b.duration%sim.SlotLength == 0
-	if !durationOK {
+	// The minutes are range-checked before they become a Duration, which a huge
+	// number would overflow into a valid length.
+	durationOK := in.DurationMinutes >= int(sim.SlotLength/time.Minute) && in.DurationMinutes <= int(maxDuration/time.Minute) &&
+		in.DurationMinutes%int(sim.SlotLength/time.Minute) == 0
+	if durationOK {
+		b.duration = time.Duration(in.DurationMinutes) * time.Minute
+	} else {
 		p.add("duration must be 15, 30, 45 or 60 minutes")
 	}
 
@@ -147,7 +151,7 @@ func statusText(status string) string { return strings.ToLower(strings.ReplaceAl
 // start stays held by the schema's unique key on provider and start, so the
 // check refuses that start too.
 //
-// Writers that go through bookMu cannot race each other past this check. The
+// Writers that go through bookGate cannot race each other past this check. The
 // simulator does not take it, and it books from its own copy of the day, so a
 // console booking and a simulated one with different starts could still overlap.
 // Equal starts and the patient's day are stopped by the schema's unique keys.
@@ -284,8 +288,10 @@ func (m *MySQL) CreateAppointment(ctx context.Context, mrn string, in Appointmen
 // insertAppointment checks the rules and writes, with no other booking
 // in between.
 func (m *MySQL) insertAppointment(ctx context.Context, patientID int64, b booking) (int64, error) {
-	m.bookMu.Lock()
-	defer m.bookMu.Unlock()
+	if err := m.bookGate.acquire(ctx); err != nil {
+		return 0, err
+	}
+	defer m.bookGate.release()
 	if err := checkSlot(ctx, m.db, patientID, b, existing{}); err != nil {
 		return 0, err
 	}
@@ -330,8 +336,10 @@ func (m *MySQL) UpdateAppointment(ctx context.Context, id int64, in AppointmentI
 }
 
 func (m *MySQL) changeAppointment(ctx context.Context, id int64, b booking, cancel bool) error {
-	m.bookMu.Lock()
-	defer m.bookMu.Unlock()
+	if err := m.bookGate.acquire(ctx); err != nil {
+		return err
+	}
+	defer m.bookGate.release()
 	tx, err := m.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin transaction: %w", err)

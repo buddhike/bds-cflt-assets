@@ -80,6 +80,24 @@ func afterWrite(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 }
 
+// gate is a lock that a waiting caller can give up on: a mutex would hold a
+// request past its deadline while the holder waits on a stalled database.
+type gate chan struct{}
+
+func newGate() gate { return make(gate, 1) }
+
+// acquire takes the gate, or returns ctx's error if ctx ends first.
+func (g gate) acquire(ctx context.Context) error {
+	select {
+	case g <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (g gate) release() { <-g }
+
 var mrnPattern = regexp.MustCompile(`^[A-Z0-9]{1,16}$`)
 
 // NormalizeMRN returns mrn as the database holds it: trimmed and in capitals.

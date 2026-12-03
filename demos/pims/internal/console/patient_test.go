@@ -1,7 +1,9 @@
 package console
 
 import (
+	"context"
 	"errors"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -120,3 +122,45 @@ func TestProblemMatchesOnlyItsOwnKind(t *testing.T) {
 		t.Errorf("message = %q", err)
 	}
 }
+
+func TestGateLetsAWaiterGiveUp(t *testing.T) {
+	g := newGate()
+	if err := g.acquire(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := g.acquire(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("acquire while held: err = %v, want the deadline", err)
+	}
+	g.release()
+	if err := g.acquire(context.Background()); err != nil {
+		t.Fatalf("acquire after release: %v", err)
+	}
+}
+
+// A registration queued behind a stalled one gives up with its own deadline,
+// instead of holding its request until the holder is done. No database is
+// touched: the gate comes first.
+func TestCreatePatientWaitsOnlyAsLongAsItsContext(t *testing.T) {
+	m := NewMySQL(nil, sim.NewFaker(1))
+	if err := m.mrnGate.acquire(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := m.CreatePatient(ctx, validPatient()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want the deadline", err)
+	}
+}
+
+func TestFakePatientPhonesAreFictional(t *testing.T) {
+	m := NewMySQL(nil, sim.NewFaker(3))
+	for range 300 {
+		if p := m.FakePatient().Phone; !fictionalPhone.MatchString(p) {
+			t.Fatalf("phone %q is outside the 555-01xx range reserved for fiction", p)
+		}
+	}
+}
+
+var fictionalPhone = regexp.MustCompile(`^[2-9][0-9]{2}5550[1][0-9]{2}$`)

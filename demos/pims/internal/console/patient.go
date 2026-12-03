@@ -6,8 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net/mail"
+	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
@@ -90,19 +90,19 @@ type MySQL struct {
 	faker *sim.Faker
 	now   func() time.Time
 
-	// mrnMu serialises the allocation of MRNs, so two registrations do not draw
+	// mrnGate serialises the allocation of MRNs, so two registrations do not draw
 	// the same number. Only this process allocates the console's MRNs.
-	mrnMu sync.Mutex
-	// bookMu serialises booking: the checks of the clinic's rules and the write that
+	mrnGate gate
+	// bookGate serialises booking: the checks of the clinic's rules and the write that
 	// follows them, so two bookings cannot each pass the check and overlap.
-	bookMu sync.Mutex
+	bookGate gate
 	// nextMRN returns the MRN a new patient is offered; readNextMRN, except in tests.
 	nextMRN func(ctx context.Context) (string, error)
 }
 
 // NewMySQL returns a MySQL over db. faker makes up the data for the forms.
 func NewMySQL(db *sql.DB, faker *sim.Faker) *MySQL {
-	m := &MySQL{db: db, faker: faker, now: func() time.Time { return time.Now().UTC() }}
+	m := &MySQL{db: db, faker: faker, now: func() time.Time { return time.Now().UTC() }, mrnGate: newGate(), bookGate: newGate()}
 	m.nextMRN = m.readNextMRN
 	return m
 }
@@ -137,8 +137,10 @@ func (m *MySQL) CreatePatient(ctx context.Context, in PatientInput) (Patient, er
 	if err != nil {
 		return Patient{}, err
 	}
-	m.mrnMu.Lock()
-	defer m.mrnMu.Unlock()
+	if err := m.mrnGate.acquire(ctx); err != nil {
+		return Patient{}, err
+	}
+	defer m.mrnGate.release()
 	// A duplicate means another writer took the number first; draw the next.
 	for range 3 {
 		mrn, err := m.nextMRN(ctx)
@@ -168,15 +170,24 @@ func (m *MySQL) CreatePatient(ctx context.Context, in PatientInput) (Patient, er
 }
 
 // readNextMRN returns the MRN after the highest one the console has allocated.
+// The numbers are all nine digits, so the highest sorts last, and the unique key
+// on mrn serves the prefix without reading the simulator's rows.
 func (m *MySQL) readNextMRN(ctx context.Context) (string, error) {
-	var last int64
+	var last string
 	err := m.db.QueryRowContext(ctx,
-		`SELECT COALESCE(MAX(CAST(SUBSTRING(mrn, ?) AS UNSIGNED)), 0) FROM patients WHERE mrn REGEXP ?`,
-		len(mrnPrefix)+1, "^"+mrnPrefix+"[0-9]+$").Scan(&last)
+		`SELECT mrn FROM patients WHERE mrn LIKE ? AND mrn REGEXP ? ORDER BY mrn DESC LIMIT 1`,
+		mrnPrefix+"%", "^"+mrnPrefix+"[0-9]{9}$").Scan(&last)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Sprintf("%s%09d", mrnPrefix, 1), nil
+	}
 	if err != nil {
 		return "", fmt.Errorf("read the last MRN: %w", err)
 	}
-	return fmt.Sprintf("%s%09d", mrnPrefix, last+1), nil
+	n, err := strconv.ParseInt(last[len(mrnPrefix):], 10, 64)
+	if err != nil {
+		return "", fmt.Errorf("read the last MRN: %w", err)
+	}
+	return fmt.Sprintf("%s%09d", mrnPrefix, n+1), nil
 }
 
 // FindPatient returns the patient with the given MRN.

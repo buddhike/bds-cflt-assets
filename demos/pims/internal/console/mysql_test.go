@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"pims/internal/schema"
 	"pims/internal/sim"
@@ -284,5 +285,51 @@ func TestUpdatePatientRefusals(t *testing.T) {
 	got, err := f.m.FindPatient(ctx, orig.MRN)
 	if err != nil || got.FirstName != "Ada" {
 		t.Errorf("a refused edit changed the record: %+v, %v", got, err)
+	}
+}
+
+// The next MRN comes from the highest console number, found through the key on
+// mrn. Rows that only look like console MRNs do not count.
+func TestNextMRNFollowsTheHighestConsoleNumber(t *testing.T) {
+	f := newFixture(t)
+	insert := func(mrn string) {
+		t.Helper()
+		res, err := f.db.Exec(`INSERT INTO patients (mrn, first_name, last_name, date_of_birth, sex) VALUES (?, 'Plant', 'Patient', '1980-01-01', 'F')`, mrn)
+		if err != nil {
+			t.Fatalf("plant %s: %v", mrn, err)
+		}
+		id, _ := res.LastInsertId()
+		f.patients = append(f.patients, id)
+	}
+	insert("MC500000007")
+	insert("MCABC")        // not digits
+	insert("MC1")          // too short
+	insert("MC9999999999") // too long: ten digits
+	p := f.createPatient(validPatient())
+	if p.MRN != "MC500000008" {
+		t.Errorf("MRN = %s, want the one after MC500000007", p.MRN)
+	}
+}
+
+// The booking gate also lets a waiter give up. It is held here the way a booking
+// stalled on the database holds it.
+func TestBookingWaitsOnlyAsLongAsItsContext(t *testing.T) {
+	f := newFixture(t)
+	p := f.createPatient(validPatient())
+	a := f.book(p, at(0, "09:00"))
+	if err := f.m.bookGate.acquire(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer f.m.bookGate.release()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if _, err := f.m.CreateAppointment(ctx, p.MRN, at(1, "10:00")); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("CreateAppointment: err = %v, want the deadline", err)
+	}
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel2()
+	if _, err := f.m.UpdateAppointment(ctx2, a.ID, AppointmentInput{Status: "CANCELLED"}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("UpdateAppointment: err = %v, want the deadline", err)
 	}
 }

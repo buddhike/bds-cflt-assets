@@ -78,6 +78,9 @@ func TestAppointmentCleanRejects(t *testing.T) {
 		{"zero minutes", func(a *AppointmentInput) { a.DurationMinutes = 0 }, "duration must be"},
 		{"off the slot length", func(a *AppointmentInput) { a.DurationMinutes = 20 }, "duration must be"},
 		{"too long", func(a *AppointmentInput) { a.DurationMinutes = 75 }, "duration must be"},
+		// 2^53 + 15 minutes, in nanoseconds, wraps an int64 to exactly 15 minutes.
+		{"so many minutes that the length overflows", func(a *AppointmentInput) { a.DurationMinutes = 1<<53 + 15 }, "duration must be"},
+		{"negative", func(a *AppointmentInput) { a.DurationMinutes = -15 }, "duration must be"},
 		{"long reason", func(a *AppointmentInput) { a.Reason = strings.Repeat("r", 256) }, "reason is longer than 255"},
 		{"booked as cancelled", func(a *AppointmentInput) { a.Status = "CANCELLED" }, "booked as scheduled"},
 		{"status the console cannot set", func(a *AppointmentInput) { a.Status = "COMPLETED" }, "status can only be set"},
