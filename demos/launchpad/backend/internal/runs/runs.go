@@ -136,7 +136,23 @@ type State struct {
 	// instances existed have neither.
 	Label     string `dynamodbav:"label,omitempty"`
 	CreatedAt int64  `dynamodbav:"createdAt,omitempty"`
+	// AccessLinks is "signed" when the demo checks the signed links Launchpad makes. Items from before
+	// expiring links, and instances of a demo that does not opt in, have none, and are legacy: their url
+	// carries the access token.
+	AccessLinks string `dynamodbav:"accessLinks,omitempty"`
+	// ControlCipher is the demo's launchpad_control output, KMS ciphertext. It is never shown. An instance
+	// launched before the control hook has none, and gets one when it is next updated.
+	ControlCipher []byte `dynamodbav:"controlCipher,omitempty"`
 }
+
+// SignedLinks is whether the instance's link is a signed one, which Launchpad makes each time it is opened.
+func (s *State) SignedLinks() bool { return s.AccessLinks == AccessSigned }
+
+// Controllable is whether a command may be sent to the demo now: it is up, and no run is in flight.
+func (s *State) Controllable() bool { return s.Status == Running || s.Status == UpdateFailed }
+
+// AccessSigned is the value of State.AccessLinks for a demo that checks signed links.
+const AccessSigned = "signed"
 
 // Instance is the id of the instance this item holds, which its sort key says.
 func (s *State) Instance() string {
@@ -179,6 +195,10 @@ type Public struct {
 	UpdatedAt  int64  `json:"updatedAt"`
 	Ref        string `json:"ref"`
 	Version    string `json:"-"`
+	// HasControl is whether a control hook is stored. The hook itself never leaves the state.
+	HasControl bool `json:"-"`
+	// SignedLinks is whether the instance checks signed links. If not, its URL carries the access token.
+	SignedLinks bool `json:"-"`
 }
 
 // Public is the view of a state that the API shows.
@@ -190,6 +210,7 @@ func (s *State) Public() *Public {
 		Instance: s.Instance(), Label: s.Label, CreatedAt: s.CreatedAt,
 		Status: s.Status, URL: s.URL, Error: s.Error, LogTail: s.LogTail,
 		LaunchedBy: s.LaunchedBy, UpdatedAt: s.UpdatedAt, Ref: s.Ref, Version: s.Version,
+		HasControl: len(s.ControlCipher) > 0, SignedLinks: s.SignedLinks(),
 	}
 }
 
@@ -512,8 +533,10 @@ func RequestTeardown(ctx context.Context, svc *services.Services, t Target, user
 	if state == nil {
 		return nil, apperr.NotFound("The demo is not deployed")
 	}
-	if user.Role != users.Admin && user.Email != state.LaunchedBy {
-		return nil, apperr.Forbidden("Only the person who launched a demo, or an admin, can tear it down")
+	// Only the admin launches, so only the admin tears down. The API checks this first, and it is checked here
+	// too, so that no other caller can reach a teardown by being the person named in launchedBy.
+	if user.Role != users.Admin {
+		return nil, apperr.Forbidden("Only an admin can tear a demo down")
 	}
 
 	// Destroying must stay possible when the launcher's key is gone, so the requester's will do.
@@ -581,8 +604,8 @@ func RequestUpdate(ctx context.Context, svc *services.Services, t Target, user *
 	if state == nil {
 		return nil, apperr.NotFound("The demo is not deployed")
 	}
-	if user.Role != users.Admin && user.Email != state.LaunchedBy {
-		return nil, apperr.Forbidden("Only the person who launched a demo, or an admin, can update it")
+	if user.Role != users.Admin {
+		return nil, apperr.Forbidden("Only an admin can update a demo")
 	}
 	if state.Status != Running && state.Status != UpdateFailed {
 		return nil, apperr.Conflict("not_updatable", fmt.Sprintf("The demo is %s and cannot be updated now", state.Status))
@@ -684,18 +707,49 @@ type Outcome struct {
 	// Restore puts the state back at this code. It is for an update that failed before it applied
 	// anything, so that the demo, and a teardown of it, are still at what was applied.
 	Restore *Applied
+	// Applied is set when an apply succeeded. It is written in the same update as the url, so the two always
+	// agree. A failed run leaves it nil and so changes neither the access links nor the control hook.
+	Applied *ApplyResult
+}
+
+// ApplyResult is what a successful apply says about how the demo is reached and controlled.
+type ApplyResult struct {
+	// SignedLinks is whether the demo was given the public key, so it checks signed links. If not, the
+	// attribute is removed and the instance is legacy.
+	SignedLinks bool
+	// ControlCipher is the encrypted launchpad_control output. Nil removes a stored one: the demo no longer
+	// has a usable hook, and an old ciphertext must not be sent to.
+	ControlCipher []byte
+	// KeepControl leaves the stored hook as it is, whatever ControlCipher says. It is for an output that could
+	// not be read, which says nothing about whether the demo still has a hook, so one that works is not deleted.
+	KeepControl bool
 }
 
 // Finish ends a run with a status. False means this run is no longer the current one.
 func Finish(ctx context.Context, svc *services.Services, t Target, runID, status string, outcome Outcome) (bool, error) {
 	set := map[string]any{"status": status, "url": outcome.URL, "error": outcome.Error, "updatedAt": svc.Now()}
+	var remove []string
 	if outcome.Tail != nil {
 		set["logTail"] = *outcome.Tail
 	}
 	if r := outcome.Restore; r != nil {
 		set["ref"], set["version"], set["path"], set["needsConfluent"] = r.Ref, r.Version, r.Path, r.NeedsConfluent
 	}
-	_, err := svc.DB.Update(ctx, t.pk(), t.sk(), db.Update{Set: set}, db.Equal("runId", runID))
+	if a := outcome.Applied; a != nil {
+		if a.SignedLinks {
+			set["accessLinks"] = AccessSigned
+		} else {
+			remove = append(remove, "accessLinks")
+		}
+		switch {
+		case a.KeepControl:
+		case len(a.ControlCipher) > 0:
+			set["controlCipher"] = a.ControlCipher
+		default:
+			remove = append(remove, "controlCipher")
+		}
+	}
+	_, err := svc.DB.Update(ctx, t.pk(), t.sk(), db.Update{Set: set, Remove: remove}, db.Equal("runId", runID))
 	return applied(err)
 }
 

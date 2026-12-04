@@ -1,8 +1,10 @@
 // Package users is the user store.
 //
-// Sign-in is a code sent to one phone number, so there is one person who can sign
-// in: the owner, whose address is the SuperUserEmail setting. The address is what
-// names their saved credentials and the demos they launch.
+// There are two roles. The admin is the owner, whose address is the SuperUserEmail setting. They
+// sign in with a code sent to one phone number, and their address names their saved credentials and
+// the demos they launch. A user is anyone else the admin approved, on an allowed domain, who signs in
+// with a code sent to their address. A profile's role is for display: the role of a request is worked
+// out from the session's address on every request (see auth.SessionUser).
 package users
 
 import (
@@ -13,7 +15,12 @@ import (
 	"launchpad/internal/services"
 )
 
-const Admin = "admin"
+// The roles.
+const (
+	Admin = "admin"
+	// Member is the role of an approved person who is not the admin. Its value is "user".
+	Member = "user"
+)
 
 // User is a profile. Only the fields tagged for JSON reach the browser.
 type User struct {
@@ -44,6 +51,30 @@ func EnsureOwner(ctx context.Context, svc *services.Services) (*User, error) {
 		}
 		if existing == nil {
 			return nil, errors.New("the owner's profile vanished while it was being created")
+		}
+		// Whoever SuperUserEmail names is the admin, whatever an older profile of theirs says.
+		existing.Role = Admin
+		return existing, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	svc.Metrics.Count("UserRegistered")
+	return user, nil
+}
+
+// EnsureMember returns the profile of an approved person, creating it with the role user on their first
+// sign-in. The address must already be normalised and approved: this only stores the profile.
+func EnsureMember(ctx context.Context, svc *services.Services, email string) (*User, error) {
+	user := &User{PK: PK(email), SK: "PROFILE", Email: email, Role: Member, CreatedAt: svc.Now()}
+	err := db.PutAs(ctx, svc.DB, user, db.Absent("pk"))
+	if errors.Is(err, db.ErrConditionFailed) {
+		existing, err := Get(ctx, svc, email)
+		if err != nil {
+			return nil, err
+		}
+		if existing == nil {
+			return nil, errors.New("a profile vanished while it was being created")
 		}
 		return existing, nil
 	}

@@ -175,3 +175,22 @@ func TestAResumedTeardownDoesNotAskAgain(t *testing.T) {
 		t.Fatalf("result %q, %d requests", got, d.count())
 	}
 }
+
+func TestAShutdownHookThatRedirectsIsNotFollowedAndTheTokenGoesNowhereElse(t *testing.T) {
+	f := newFixture(t)
+	other := f.controlledDemo(t, answer(200, `{"ok":true}`))
+	otherURL := other.URL + "/elsewhere"
+	first := f.controlledDemo(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", otherURL)
+		w.WriteHeader(307)
+	})
+	if got := f.tearDown(t, first.URL+"/shutdown"); got != "failed" {
+		t.Fatalf("result %q: a redirect is an answer that is not a success", got)
+	}
+	if n := len(other.requests()); n != 0 {
+		t.Fatalf("the redirect was followed: %d requests carried the token to another address", n)
+	}
+	if f.called("terraform destroy") != 0 {
+		t.Error("Terraform destroyed a demo that had not shut down")
+	}
+}

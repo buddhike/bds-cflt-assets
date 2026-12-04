@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -18,25 +19,43 @@ import (
 
 var ctx = context.Background()
 
-var ann = &users.User{Email: "ann@confluent.io", Role: "user"}
+var ann = &users.User{Email: "ann@example.test", Role: users.Admin} // the one who launches, so the admin
 
 const fakeTerraform = `#!/bin/bash
 FAKE_LOG=@LOG@; FAKE_LOCK=@LOCK@; FAKE_MODE=@MODE@
 echo "terraform $@" >> "$FAKE_LOG"
 case "$1" in
   init) if [ "$FAKE_MODE" = initfail ]; then echo "Error: Unsupported argument"; exit 1; fi; exit 0 ;;
-  output) case "$3" in launchpad_shutdown) printf '%s' '@HOOK@' ;; *) printf '%s' '@URL@' ;; esac; exit 0 ;;
+  output)
+    case "$3" in
+      launchpad_shutdown) printf '%s' '@HOOK@' ;;
+      launchpad_control)
+        # The first @CTLFAIL@ reads fail, as terraform does when the backend has a bad moment.
+        n=$(cat "$FAKE_LOG.ctl" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$FAKE_LOG.ctl"
+        if [ "$n" -le "@CTLFAIL@" ]; then echo "Error: could not read the state"; exit 1; fi
+        printf '%s' '@CONTROL@' ;;
+      *) printf '%s' '@URL@' ;;
+    esac
+    exit 0 ;;
   force-unlock) rm -f "$FAKE_LOCK"; exit 0 ;;
   apply|destroy)
     if [ -f "$FAKE_LOCK" ]; then
       echo "Error: Error acquiring the state lock"; echo "Lock Info:"; echo "  ID:        6f1c1c1e-1111-2222-3333-444455556666"; exit 1
     fi
     case "$FAKE_MODE" in
-      ok) echo "Apply complete. key=$TF_VAR_confluent_cloud_api_key secret=$TF_VAR_confluent_cloud_api_secret"; exit 0 ;;
+      ok) echo "Apply complete. key=$TF_VAR_confluent_cloud_api_key secret=$TF_VAR_confluent_cloud_api_secret pub=$TF_VAR_launchpad_access_public_key @LEAK@"; exit 0 ;;
       fail) echo "Error: boom"; exit 1 ;;
       slow) trap 'echo Interrupt received; exit 1' INT; while true; do sleep 0.1; done ;;
     esac ;;
 esac
+`
+
+// controlOutputOnly is the control output, for a demo that also opts in to signed links.
+const controlOutputOnly = `
+output "launchpad_control" {
+  sensitive = true
+  value     = "x"
+}
 `
 
 type fixture struct {
@@ -44,6 +63,11 @@ type fixture struct {
 	runner *runner.Runner
 	tmp    string
 	hook   string // what the fake Terraform prints for the launchpad_shutdown output
+	// control is what it prints for the launchpad_control output, and leak is a line it adds to what an apply
+	// prints, as a demo does that did not mark an output sensitive.
+	control, leak string
+	// controlFails is how many reads of the launchpad_control output fail before one works.
+	controlFails int
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -52,17 +76,25 @@ func newFixture(t *testing.T) *fixture {
 	tmp := t.TempDir()
 	f := &fixture{Env: env, tmp: tmp}
 	f.runner = runner.New(env.Services, filepath.Join(tmp, "work"))
+	f.runner.OutputBackoff = time.Millisecond
 	if err := os.MkdirAll(filepath.Join(tmp, "work", "bin"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	f.install("ok", "http://demo.example")
 
-	env.GitHub.AddRepo(map[string]string{"demos/pims/tf/main.tf": testenv.CloudTF, "demos/plain/tf/main.tf": testenv.GoodTF})
+	demos := map[string]string{
+		"pims": testenv.CloudTF, "plain": testenv.GoodTF, "signed": testenv.SignedTF,
+		"ctl": testenv.ControlTF, "leaky": testenv.LeakyControlTF, "both": testenv.SignedTF + "\n" + controlOutputOnly,
+	}
+	repo := map[string]string{}
+	var members []testenv.Member
 	top := "r-" + testenv.SHA + "/"
-	env.GitHub.Tarball([]testenv.Member{
-		{Name: top + "demos/pims/tf/main.tf", Data: testenv.CloudTF},
-		{Name: top + "demos/plain/tf/main.tf", Data: testenv.GoodTF},
-	})
+	for id, tf := range demos {
+		repo["demos/"+id+"/tf/main.tf"] = tf
+		members = append(members, testenv.Member{Name: top + "demos/" + id + "/tf/main.tf", Data: tf})
+	}
+	env.GitHub.AddRepo(repo)
+	env.GitHub.Tarball(members)
 	if _, err := catalog.Refresh(ctx, env.Services); err != nil {
 		t.Fatal(err)
 	}
@@ -73,7 +105,7 @@ func newFixture(t *testing.T) *fixture {
 // environment from it, so the settings are baked into the script.
 func (f *fixture) install(mode, url string) {
 	script := strings.NewReplacer(
-		"@LOG@", filepath.Join(f.tmp, "calls.log"), "@LOCK@", filepath.Join(f.tmp, "lock"), "@MODE@", mode, "@URL@", url, "@HOOK@", f.hook,
+		"@LOG@", filepath.Join(f.tmp, "calls.log"), "@LOCK@", filepath.Join(f.tmp, "lock"), "@MODE@", mode, "@URL@", url, "@HOOK@", f.hook, "@CONTROL@", f.control, "@LEAK@", f.leak, "@CTLFAIL@", strconv.Itoa(f.controlFails),
 	).Replace(fakeTerraform)
 	if err := os.WriteFile(filepath.Join(f.tmp, "work", "bin", "terraform"), []byte(script), 0o755); err != nil {
 		panic(err)
@@ -108,7 +140,7 @@ func (f *fixture) state(demo string) *runs.State {
 
 func (f *fixture) launch(t *testing.T, demo string) runner.Event {
 	t.Helper()
-	const email = "ann@confluent.io"
+	const email = "ann@example.test"
 	if demo == "pims" {
 		if _, err := credentials.Save(ctx, f.Services, email, "KEY12345", "hunter2hunter2"); err != nil {
 			t.Fatal(err)
@@ -352,7 +384,7 @@ func TestAStaleLockFromACutOffSliceIsCleared(t *testing.T) {
 func TestMissingCredentialsFailTheRunClearly(t *testing.T) {
 	f := newFixture(t)
 	ev := f.launch(t, "pims")
-	if err := credentials.Delete(ctx, f.Services, "ann@confluent.io"); err != nil {
+	if err := credentials.Delete(ctx, f.Services, "ann@example.test"); err != nil {
 		t.Fatal(err)
 	}
 	if got := f.run(t, ev, 900*time.Second); got != "failed" {

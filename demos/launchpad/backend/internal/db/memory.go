@@ -81,6 +81,9 @@ func (m *Memory) Update(_ context.Context, pk, sk string, u Update, cond Cond) (
 		}
 		next[name] = av
 	}
+	for _, name := range u.Remove {
+		delete(next, name)
+	}
 	m.items[[2]string{pk, sk}] = next
 	return maps.Clone(next), nil
 }

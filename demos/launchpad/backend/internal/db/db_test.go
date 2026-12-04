@@ -427,3 +427,62 @@ func TestDynamoQueryFollowsPages(t *testing.T) {
 		t.Errorf("no prefix in %q", *api.query[0].KeyConditionExpression)
 	}
 }
+
+func TestUpdateRemovesAttributesAndIgnoresOnesThatAreNotThere(t *testing.T) {
+	eachBackend(t, func(t *testing.T, d DB) {
+		if err := PutAs(ctx, d, run{PK: "A", SK: "B", Status: "running", Blob: []byte{1, 2, 3}, Error: "x"}, nil); err != nil {
+			t.Fatal(err)
+		}
+		got, err := UpdateAs[run](ctx, d, "A", "B", Update{Set: map[string]any{"status": "updating"}, Remove: []string{"blob", "neverThere"}}, Equal("status", "running"))
+		if err != nil || got.Blob != nil || got.Status != "updating" || got.Error != "x" {
+			t.Fatalf("got %+v, %v", got, err)
+		}
+		stored, _ := d.Get(ctx, "A", "B")
+		if _, there := stored["blob"]; there {
+			t.Fatalf("the attribute is still stored: %v", stored)
+		}
+		if _, err := d.Update(ctx, "A", "B", Update{Remove: []string{"blob"}}, Equal("status", "running")); !errors.Is(err, ErrConditionFailed) {
+			t.Fatalf("a remove must obey its condition: got %v", err)
+		}
+	})
+}
+
+func TestTheFixedWindowCounterOfTheApprovalTextsCannotBeBeatenByParallelAdds(t *testing.T) {
+	// The shape LIMIT#approval-sms uses: an Add under Less, on an item that holds hourStart and count.
+	eachBackend(t, func(t *testing.T, d DB) {
+		if err := PutAs(ctx, d, row{PK: "LIMIT#x", SK: "LIMIT", N: 0}, nil); err != nil {
+			t.Fatal(err)
+		}
+		const workers, budget = 12, 3
+		results := make(chan error, workers)
+		for range workers {
+			go func() {
+				_, err := d.Update(ctx, "LIMIT#x", "LIMIT", Update{Add: map[string]int64{"n": 1}}, And(Equal("sk", "LIMIT"), Less("n", budget)))
+				results <- err
+			}()
+		}
+		taken := 0
+		for range workers {
+			if err := <-results; err == nil {
+				taken++
+			} else if !errors.Is(err, ErrConditionFailed) {
+				t.Fatal(err)
+			}
+		}
+		if taken != budget {
+			t.Fatalf("%d slots taken, want %d", taken, budget)
+		}
+	})
+}
+
+func TestDynamoTranslatesARemove(t *testing.T) {
+	api := &fakeAPI{}
+	d := NewDynamo(api, "launchpad")
+	if _, err := d.Update(ctx, "A", "B", Update{Set: map[string]any{"status": "running"}, Remove: []string{"controlCipher", "accessLinks"}}, Equal("runId", "r1")); err != nil {
+		t.Fatal(err)
+	}
+	got := *api.update.UpdateExpression
+	if !strings.Contains(got, "SET ") || !strings.Contains(got, "REMOVE ") || strings.Contains(got, "controlCipher") {
+		t.Errorf("update expression %q", got)
+	}
+}

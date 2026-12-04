@@ -25,3 +25,18 @@ export function tone(status: DemoStatus): Tone {
 export function statusText(status: DemoStatus): string {
   return LABEL[status] + (BUSY.includes(status) ? '…' : '');
 }
+
+const FAILED: DemoStatus[] = ['launch_failed', 'update_failed', 'teardown_failed'];
+
+/**
+ * The one status that stands for a demo with several instances: a failure first, then work in progress,
+ * then running. Null when the demo has no instance.
+ */
+export function headline(states: {status: DemoStatus}[]): DemoStatus | null {
+  return (
+    states.find((s) => FAILED.includes(s.status)) ??
+    states.find((s) => BUSY.includes(s.status)) ??
+    states[0] ??
+    null
+  )?.status ?? null;
+}

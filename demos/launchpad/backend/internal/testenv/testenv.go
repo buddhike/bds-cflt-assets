@@ -33,16 +33,21 @@ import (
 
 	"launchpad/internal/config"
 	"launchpad/internal/db"
+	"launchpad/internal/mail"
 	"launchpad/internal/metrics"
 	"launchpad/internal/services"
 )
 
 const (
 	OwnerPhone = "+61400000001"
-	OwnerEmail = "boss@confluent.io"
+	OwnerEmail = "boss@example.test"
 	SecretID   = "arn:aws:secretsmanager:us-east-1:123456789012:secret:launchpad-sign-in"
-	KeyID      = "key-1"
-	StartTime  = 1_700_000_000
+	// SMTPSecretID is the secret of the Gmail sender. The test mail sender does not read it.
+	SMTPSecretID = "arn:aws:secretsmanager:us-east-1:123456789012:secret:launchpad-smtp"
+	// AllowedDomain is the one domain whose people may ask for access in a test.
+	AllowedDomain = "example.test"
+	KeyID         = "key-1"
+	StartTime     = 1_700_000_000
 )
 
 // Env is a Services and the fakes behind it.
@@ -53,6 +58,8 @@ type Env struct {
 	Table   db.DB
 	SNS     *SNS
 	KMS     *KMS
+	Signer  *Signer
+	Mail    *Mail
 	Secrets *Secrets
 	Lambda  *Lambda
 	GitHub  *GitHub
@@ -70,6 +77,8 @@ func New(t testing.TB) *Env {
 		Table:   NewTable(t),
 		SNS:     &SNS{},
 		KMS:     &KMS{Key: KeyID},
+		Signer:  NewSigner(t),
+		Mail:    &Mail{},
 		Secrets: &Secrets{values: map[string]string{SecretID: OwnerPhone}},
 		Lambda:  &Lambda{},
 		GitHub:  NewGitHub(),
@@ -80,9 +89,13 @@ func New(t testing.TB) *Env {
 			TableName: "launchpad", KMSKeyID: KeyID, StateBucket: "state-bucket", Region: "us-east-1",
 			SuperUserEmail: OwnerEmail, DemosRepo: "owner/repo", DemosPath: "demos", DemosRef: "main",
 			RunnerFunction: "launchpad-runner", SignInSecret: SecretID, SessionHours: 12,
+			AllowedEmailDomains: []string{AllowedDomain}, SMTPSecret: SMTPSecretID,
+			SMTPHost: config.DefaultSMTPHost, SMTPPort: config.DefaultSMTPPort, AccessSigningKeyID: SigningKeyID,
 		},
 		DB:      e.Table,
 		KMS:     e.KMS,
+		Signer:  e.Signer,
+		Mail:    e.Mail,
 		SNS:     e.SNS,
 		Secrets: e.Secrets,
 		Lambda:  e.Lambda,
@@ -294,7 +307,36 @@ type Invocation struct {
 type Lambda struct {
 	mu    sync.Mutex
 	calls []Invocation
+	sync  []Invocation
 	Err   error // returned by every Invoke when set
+	// SyncErr is returned by every InvokeSync when set. It is how a test makes the runner not answer.
+	SyncErr error
+	// Sync answers InvokeSync. A test sets it to the code that stands in for the runner. Nil answers with an error.
+	Sync func(ctx context.Context, function string, payload []byte) ([]byte, error)
+}
+
+// InvokeSync records the call and passes it to Sync.
+func (l *Lambda) InvokeSync(ctx context.Context, function string, payload []byte) ([]byte, error) {
+	l.mu.Lock()
+	var decoded map[string]any
+	_ = json.Unmarshal(payload, &decoded)
+	l.sync = append(l.sync, Invocation{Function: function, Type: "RequestResponse", Payload: decoded})
+	handler, err := l.Sync, l.SyncErr
+	l.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if handler == nil {
+		return nil, errors.New("no function answers in this test")
+	}
+	return handler(ctx, function, payload)
+}
+
+// SyncCalls is every synchronous invocation so far.
+func (l *Lambda) SyncCalls() []Invocation {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]Invocation(nil), l.sync...)
 }
 
 func (l *Lambda) Invoke(_ context.Context, in *lambda.InvokeInput, _ ...func(*lambda.Options)) (*lambda.InvokeOutput, error) {
@@ -327,6 +369,53 @@ func (l *Lambda) Clear() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.calls = nil
+}
+
+// --- Mail ------------------------------------------------------------------
+
+var mailCodePattern = regexp.MustCompile(`sign-in code is (\d{6})\.`)
+
+// Mail records the emails that were sent.
+type Mail struct {
+	mu   sync.Mutex
+	sent []mail.Message
+	Err  error // returned by every Send when set
+}
+
+func (m *Mail) Send(_ context.Context, msg mail.Message) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.Err != nil {
+		return m.Err
+	}
+	m.sent = append(m.sent, msg)
+	return nil
+}
+
+// Sent is every email sent so far.
+func (m *Mail) Sent() []mail.Message {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]mail.Message(nil), m.sent...)
+}
+
+// Clear forgets the emails so far.
+func (m *Mail) Clear() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sent = nil
+}
+
+// LastCode is the six digit code in the latest email, or "".
+func (m *Mail) LastCode() string {
+	sent := m.Sent()
+	if len(sent) == 0 {
+		return ""
+	}
+	if match := mailCodePattern.FindStringSubmatch(sent[len(sent)-1].Body); match != nil {
+		return match[1]
+	}
+	return ""
 }
 
 func strPtr(s string) *string { return &s }

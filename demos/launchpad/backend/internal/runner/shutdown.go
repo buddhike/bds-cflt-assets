@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"launchpad/internal/credentials"
+	"launchpad/internal/services"
 	"launchpad/internal/terraform"
 )
 
@@ -49,6 +50,24 @@ func parseHook(raw string) (hook, error) {
 	return h, nil
 }
 
+func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+// hookClient is the client that calls a demo's hook, for the shutdown hook and the control hook. The token
+// travels with the request, so it follows no redirect, which could take it to another host, and a request
+// has a time limit. A client a test supplies keeps its transport and gets the same two rules.
+func (r *Runner) hookClient(timeout time.Duration) services.HTTP {
+	switch c := r.HTTP.(type) {
+	case nil:
+		return &http.Client{Timeout: timeout, CheckRedirect: noRedirect}
+	case *http.Client:
+		own := *c
+		own.Timeout, own.CheckRedirect = timeout, noRedirect
+		return &own
+	default:
+		return c
+	}
+}
+
 // shutDownDemo asks a demo that wants it to shut itself down, before Terraform destroys
 // it. It does nothing for a demo with no launchpad_shutdown output, and for one that
 // was never applied.
@@ -75,13 +94,7 @@ func (a *slice) shutDownDemo(ctx context.Context, tf *terraform.Terraform, creds
 	log.Hide(h.Token)
 	log.Add("Launchpad: asking the demo to shut down")
 
-	client := a.HTTP
-	if client == nil {
-		client = &http.Client{
-			Timeout:       shutdownTimeout,
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		}
-	}
+	client := a.hookClient(shutdownTimeout)
 	var last string
 	for attempt := 1; attempt <= shutdownAttempts; attempt++ {
 		status, reply, err := postShutdown(ctx, client, h)

@@ -61,9 +61,13 @@ func ToEvent(resp Response) events.APIGatewayV2HTTPResponse {
 		resp.Status = 500
 		body = []byte(`{"error":{"code":"internal","message":"Something went wrong"}}`)
 	}
+	headers := map[string]string{"content-type": "application/json", "cache-control": "no-store"}
+	for name, value := range resp.Headers {
+		headers[strings.ToLower(name)] = value
+	}
 	return events.APIGatewayV2HTTPResponse{
 		StatusCode: resp.Status,
-		Headers:    map[string]string{"content-type": "application/json", "cache-control": "no-store"},
+		Headers:    headers,
 		Body:       string(body),
 		Cookies:    resp.Cookies,
 	}

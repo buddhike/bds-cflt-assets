@@ -153,6 +153,21 @@ func (t *LogTail) Hide(secret string) {
 	t.mu.Unlock()
 }
 
+// Redact is Hide, and also removes secret from the lines that are already in the tail. It is for a secret that
+// is only known once Terraform has run, such as a token that a demo that did not mark its output sensitive
+// has already printed.
+func (t *LogTail) Redact(secret string) {
+	if len(secret) < 4 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.secrets = append(t.secrets, secret)
+	for i, line := range t.lines {
+		t.lines[i] = strings.ReplaceAll(line, secret, "***")
+	}
+}
+
 // Add appends one line.
 func (t *LogTail) Add(line string) {
 	t.mu.Lock()

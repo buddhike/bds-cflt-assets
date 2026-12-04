@@ -193,6 +193,9 @@ func updateBuilder(u Update) expression.UpdateBuilder {
 	for _, name := range sortedKeys(u.Add) {
 		b = b.Set(expression.Name(name), expression.Name(name).Plus(expression.Value(u.Add[name])))
 	}
+	for _, name := range u.Remove {
+		b = b.Remove(expression.Name(name))
+	}
 	return b
 }
 

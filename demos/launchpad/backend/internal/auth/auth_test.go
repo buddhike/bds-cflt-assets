@@ -346,7 +346,7 @@ func TestSessionExpiryAndLogout(t *testing.T) {
 func TestANewOwnerAddressEndsTheOldSessions(t *testing.T) {
 	env := testenv.New(t)
 	token := signIn(t, env).Token
-	env.Settings.SuperUserEmail = "other@confluent.io"
+	env.Settings.SuperUserEmail = "other@example.test"
 	_, err := auth.SessionUser(ctx, env.Services, token)
 	wantAPIError(t, err, 401, "unauthorized")
 }

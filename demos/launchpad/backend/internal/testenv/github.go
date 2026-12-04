@@ -34,6 +34,29 @@ variable "confluent_cloud_api_secret" {
   sensitive = true
 }
 `
+	// SignedTF opts in to expiring links: it declares launchpad_access_public_key with a default, and the
+	// variables its audience is made of.
+	SignedTF = GoodTF + `
+variable "launchpad_demo_id" { type = string }
+variable "launchpad_instance_id" { type = string }
+variable "launchpad_access_public_key" {
+  type    = string
+  default = ""
+}
+`
+	// ControlTF declares the control hook, correctly: a sensitive output.
+	ControlTF = GoodTF + `
+output "launchpad_control" {
+  sensitive = true
+  value     = jsonencode({ url = "https://demo.example/control", token = "t" })
+}
+`
+	// LeakyControlTF declares the control hook and does not mark it sensitive, which is a warning.
+	LeakyControlTF = GoodTF + `
+output "launchpad_control" {
+  value = jsonencode({ url = "https://demo.example/control", token = "t" })
+}
+`
 )
 
 // GitHub is a fake GitHub, and any other host, as an http.RoundTripper: a table of URL to response body.

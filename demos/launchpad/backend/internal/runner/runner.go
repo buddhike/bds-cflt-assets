@@ -10,12 +10,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	neturl "net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
 
+	"launchpad/internal/accesslink"
+	"launchpad/internal/control"
 	"launchpad/internal/credentials"
 	"launchpad/internal/demoif"
 	"launchpad/internal/runs"
@@ -46,13 +49,17 @@ var lockID = regexp.MustCompile(`(?m)^\s*ID:\s+([0-9a-fA-F-]{36})\s*$`)
 // passThrough is the environment that Terraform and its providers may see. Nothing else of the Lambda's is passed on.
 var passThrough = []string{"PATH", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_REGION", "AWS_DEFAULT_REGION"}
 
-// Event is the payload the runner is invoked with.
+// Event is the payload the runner is invoked with. It is a slice of a run, or, if Control is set, a command
+// for a running demo.
 type Event struct {
 	DemoID string `json:"demoId"`
 	// Instance is empty in an event sent before instances existed, which is for the default.
 	Instance string `json:"instance"`
 	RunID    string `json:"runId"`
 	Resumes  int    `json:"resumes"`
+	// Control is a command to send to the running demo. An event with none, such as every event sent before
+	// the control hook, is a slice of a run.
+	Control *control.Command `json:"control,omitempty"`
 }
 
 // Target is the instance the event is for.
@@ -70,10 +77,17 @@ type Runner struct {
 	MinUseful time.Duration
 	// Grace is how long Terraform gets to stop after an interrupt.
 	Grace time.Duration
-	// HTTP sends the shutdown request to a demo. Nil means a client that gives each request 65 seconds and follows no redirect.
+	// HTTP sends the shutdown and control requests to a demo. Nil means a plain client. Whatever it is, a request
+	// follows no redirect and has the time limit of its hook (see hookClient).
 	HTTP services.HTTP
 	// ShutdownBackoff is the wait between tries of the shutdown request.
 	ShutdownBackoff time.Duration
+	// ControlTimeout is how long a control request may take. Zero means 10 seconds.
+	ControlTimeout time.Duration
+	// OutputBackoff is the wait between tries to read the demo's control output, when Terraform could not.
+	OutputBackoff time.Duration
+
+	keys accesslink.KeyCache // the public key of the access signing key, read from KMS once per process
 	// LookupEnv reads the Lambda's environment. It is os.LookupEnv unless a test replaces it.
 	LookupEnv func(string) (string, bool)
 }
@@ -90,7 +104,25 @@ func New(svc *services.Services, work string) *Runner {
 		LookupEnv:  os.LookupEnv,
 
 		ShutdownBackoff: 5 * time.Second,
+		OutputBackoff:   2 * time.Second,
 	}
+}
+
+// Response is what the runner Lambda answers. Result says how a slice of a run went, and Control is
+// the reply to a command.
+type Response struct {
+	Result  string         `json:"result"`
+	Control *control.Reply `json:"control,omitempty"`
+}
+
+// Handle does what an event asks: a command for a running demo, or a slice of a run.
+func (r *Runner) Handle(ctx context.Context, ev Event, remaining func() time.Duration) (Response, error) {
+	if ev.Control != nil {
+		reply, err := r.Control(ctx, ev)
+		return Response{Result: "control", Control: &reply}, err
+	}
+	result, err := r.Run(ctx, ev, remaining)
+	return Response{Result: result}, err
 }
 
 // failure is an error whose text is shown to the person as it is.
@@ -284,8 +316,23 @@ func (a *slice) do(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if problems := demoif.Check(files).Problems; len(problems) > 0 {
-		return "", failure("The demo does not follow the Launchpad interface: " + strings.Join(problems, "; "))
+	// The check runs for a destroy as well as for an apply. Its warnings are not problems: they go to the log and
+	// never stop a run.
+	check := demoif.Check(files)
+	if len(check.Problems) > 0 {
+		return "", failure("The demo does not follow the Launchpad interface: " + strings.Join(check.Problems, "; "))
+	}
+	for _, warning := range check.Warnings {
+		log.Add("Launchpad: warning: " + warning)
+	}
+	// A demo that asks for it gets the public key that verifies the links, for an apply and an update. A destroy
+	// does not need it, and does not read the key.
+	accessKey := ""
+	if check.SignedLinks && !a.destroy {
+		var err error
+		if accessKey, err = a.accessKey(ctx); err != nil {
+			return "", err
+		}
 	}
 	tfDir := filepath.Join(demoDir, "tf")
 	if err := os.WriteFile(filepath.Join(tfDir, "zz_launchpad_backend.tf"), []byte("terraform {\n  backend \"s3\" {}\n}\n"), 0o644); err != nil {
@@ -299,6 +346,9 @@ func (a *slice) do(ctx context.Context) (string, error) {
 	env, err := a.BuildEnv(target, state.Ref, creds)
 	if err != nil {
 		return "", err
+	}
+	if accessKey != "" {
+		env["TF_VAR_launchpad_access_public_key"] = accessKey
 	}
 	onTick := func() {
 		if _, err := runs.UpdateLog(ctx, svc, target, ev.RunID, log.Text()); err != nil {
@@ -359,6 +409,7 @@ func (a *slice) do(ctx context.Context) (string, error) {
 	}
 
 	url := ""
+	var applied *runs.ApplyResult
 	if !a.destroy {
 		if url, err = readURL(ctx, tf, creds); err != nil {
 			return "", err
@@ -367,8 +418,16 @@ func (a *slice) do(ctx context.Context) (string, error) {
 			// A demo that prints no address after an update still has the one it had.
 			url = state.URL
 		}
-		if url != "" {
-			log.Add(url)
+		// The address is not logged: for an instance that is not signed it holds the access token. Once it is
+		// known, the token is hidden from the log, which Terraform's own output may already hold.
+		if token := accessTokenOf(url); token != "" {
+			log.Redact(token)
+		}
+		applied = &runs.ApplyResult{SignedLinks: accessKey != ""}
+		if check.Control {
+			if applied.ControlCipher, applied.KeepControl, err = a.storeControl(ctx, tf, creds, target); err != nil {
+				return "", err
+			}
 		}
 	}
 	svc.Metrics.Emit("TerraformSeconds", time.Since(a.started).Seconds(), "Seconds", "action", a.verb)
@@ -379,11 +438,36 @@ func (a *slice) do(ctx context.Context) (string, error) {
 		return Destroyed, nil
 	}
 	text := log.Text()
-	if _, err := runs.Finish(ctx, svc, target, ev.RunID, runs.Running, runs.Outcome{URL: url, Tail: &text}); err != nil {
+	if _, err := runs.Finish(ctx, svc, target, ev.RunID, runs.Running, runs.Outcome{URL: url, Tail: &text, Applied: applied}); err != nil {
 		return "", err
 	}
 	svc.Metrics.Count(a.doneMetric, "demo", ev.DemoID)
 	return Running, nil
+}
+
+// accessKey is the public key of the access signing key, for a demo that checks signed links. Without a signing
+// key in the settings the demo is given no key, and keeps legacy links, which the log says.
+func (a *slice) accessKey(ctx context.Context) (string, error) {
+	svc := a.Svc
+	if svc.Settings.AccessSigningKeyID == "" || svc.Signer == nil {
+		a.tail.Add("Launchpad: the demo can check signed links, but no access signing key is set up, so it gets links that do not expire")
+		return "", nil
+	}
+	key, err := a.keys.Get(ctx, svc.Signer, svc.Settings.AccessSigningKeyID)
+	if err != nil {
+		svc.Log.Error("Could not read the access signing key", "error", err)
+		return "", failure("Could not read the public key that signs demo links. Retry")
+	}
+	return key, nil
+}
+
+// accessTokenOf is the access token in a legacy address, or "".
+func accessTokenOf(rawURL string) string {
+	u, err := neturl.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	return u.Query().Get("access")
 }
 
 // readURL reads the demo's launchpad_url output. An output that cannot be read, or is empty, is an empty address.
@@ -395,6 +479,13 @@ func readURL(ctx context.Context, tf *terraform.Terraform, creds *credentials.Cr
 // because the demo has none or nothing was applied, is empty. If logFailure is set, what
 // Terraform said about that goes to the run's log.
 func readOutput(ctx context.Context, tf *terraform.Terraform, creds *credentials.Credentials, name string, logFailure bool) (string, error) {
+	value, _, err := readOutputChecked(ctx, tf, creds, name, logFailure)
+	return value, err
+}
+
+// readOutputChecked is readOutput that also says whether Terraform read the output at all. An output that was
+// not read (a command that exits with an error) is not the same as one whose value is empty.
+func readOutputChecked(ctx context.Context, tf *terraform.Terraform, creds *credentials.Credentials, name string, logFailure bool) (value string, read bool, err error) {
 	// The command gets a log of its own, so what it prints is the answer and nothing before it.
 	only := *tf
 	if creds != nil {
@@ -404,7 +495,7 @@ func readOutput(ctx context.Context, tf *terraform.Terraform, creds *credentials
 	}
 	out, err := only.Run(ctx, time.Time{}, "output", "-raw", name)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if out.Code != 0 {
 		if logFailure {
@@ -412,10 +503,10 @@ func readOutput(ctx context.Context, tf *terraform.Terraform, creds *credentials
 				tf.Log.Add(line)
 			}
 		}
-		return "", nil
+		return "", false, nil
 	}
 	lines := strings.Split(strings.TrimSpace(out.Output), "\n")
-	return strings.TrimSpace(lines[len(lines)-1]), nil
+	return strings.TrimSpace(lines[len(lines)-1]), true, nil
 }
 
 func (a *slice) resume(ctx context.Context, why string) (string, error) {

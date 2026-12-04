@@ -23,7 +23,7 @@ func (f *fixture) stateOf(t runs.Target) *runs.State {
 // launchInstance launches a new instance of a demo and returns the event the runner would get.
 func (f *fixture) launchInstance(t *testing.T, demo string) runner.Event {
 	t.Helper()
-	const email = "ann@confluent.io"
+	const email = "ann@example.test"
 	if demo == "pims" {
 		if _, err := credentials.Save(ctx, f.Services, email, "KEY12345", "hunter2hunter2"); err != nil {
 			t.Fatal(err)

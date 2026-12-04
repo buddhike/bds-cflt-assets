@@ -3,6 +3,7 @@ package runs_test
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -18,9 +19,9 @@ import (
 var ctx = context.Background()
 
 var (
-	ann  = &users.User{Email: "ann@confluent.io", Role: "user"}
-	bob  = &users.User{Email: "bob@confluent.io", Role: "user"}
-	boss = &users.User{Email: "boss@confluent.io", Role: users.Admin}
+	ann  = &users.User{Email: "ann@example.test", Role: users.Admin} // the one who launches, so the admin
+	bob  = &users.User{Email: "bob@example.test", Role: "user"}
+	boss = &users.User{Email: "boss@example.test", Role: users.Admin}
 )
 
 func fixture(t *testing.T) *testenv.Env {
@@ -148,10 +149,16 @@ func TestARunnerThatCannotStartLeavesAFailedLaunch(t *testing.T) {
 	}
 }
 
-func TestTeardownByTheLauncherAndByAnAdminButNotByOthers(t *testing.T) {
+func TestOnlyAnAdminCanTearDownAndBeingNamedAsTheLauncherIsNotEnough(t *testing.T) {
 	env := fixture(t)
 	launched(t, env, "plain", ann.Email)
 	_, err := runs.RequestTeardown(ctx, env.Services, runs.DefaultOf("plain"), bob)
+	wantAPIError(t, err, 403, "")
+	// An item that names a member as its launcher, as a bug or an old record might, gives that member nothing.
+	if _, err := env.Table.Update(ctx, "DEMO#plain", "STATE", db.Update{Set: map[string]any{"launchedBy": bob.Email}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	_, err = runs.RequestTeardown(ctx, env.Services, runs.DefaultOf("plain"), bob)
 	wantAPIError(t, err, 403, "")
 	out, err := runs.RequestTeardown(ctx, env.Services, runs.DefaultOf("plain"), boss)
 	if err != nil || out.Status != "tearing_down" {
@@ -336,7 +343,7 @@ func TestUpdateConditions(t *testing.T) {
 	wantAPIError(t, err, 409, "not_updatable")
 }
 
-func TestUpdateByTheLauncherAndByAnAdminButNotByOthers(t *testing.T) {
+func TestOnlyAnAdminCanUpdateAndBeingNamedAsTheLauncherIsNotEnough(t *testing.T) {
 	env := fixture(t)
 	launched(t, env, "plain", ann.Email)
 	push(env, pushed)
@@ -413,7 +420,7 @@ func TestUpdateLeavesTheDemoAloneWhenTheRepositoryCannotBeRead(t *testing.T) {
 	env.Lambda.Clear()
 	_, err := runs.RequestUpdate(ctx, env.Services, runs.DefaultOf("plain"), ann)
 	wantAPIError(t, err, 502, "github_not_found") // what GitHub said, not a vaguer word of ours
-	if after := raw(t, env, "plain"); *after != *before || len(env.Lambda.Calls()) != 0 {
+	if after := raw(t, env, "plain"); !reflect.DeepEqual(after, before) || len(env.Lambda.Calls()) != 0 {
 		t.Fatalf("state %+v", after)
 	}
 }

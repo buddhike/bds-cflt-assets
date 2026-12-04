@@ -1,7 +1,7 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
   Launchpad: launches demos into this AWS account with Terraform. Serverless
-  only: Lambda, DynamoDB, SNS, Secrets Manager, S3, CloudFront and API Gateway.
+  only: Lambda, DynamoDB, SNS, Secrets Manager, KMS, S3, CloudFront and API Gateway.
 
 # Deploy with scripts/deploy.sh, which builds the code and the React app,
 # uploads them and runs `aws cloudformation deploy`.
@@ -10,7 +10,20 @@ Parameters:
   SuperUserEmail:
     Type: String
     Default: bdesilva@confluent.io
-    Description: The one person who can sign in. Their address names their saved credentials and the demos they launch. The code goes to the phone number in the sign-in secret.
+    Description: The admin, the one person who can launch, update and tear down demos. Their address names their saved credentials and the demos they launch. Their code goes to the phone number in the sign-in secret.
+  AllowedEmailDomains:
+    Type: String
+    # No default, so no domain is written in the repository. The value may be empty, which lets nobody but
+    # the admin sign in. scripts/deploy.sh keeps the stack's value on a later deploy that names none.
+    # The pattern is what the function accepts, so a value that passes here does not stop the function from
+    # starting: a domain has at least two labels of letters, digits and hyphens, none longer than 63
+    # characters, and none starting or ending with a hyphen. backend/internal/config tests it against the
+    # function's own parser.
+    AllowedPattern: '^(\s*[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+\s*(,\s*[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+\s*)*)?$'
+    ConstraintDescription: A comma separated list of domains, such as example.test, or empty.
+    Description: >-
+      The email domains whose people may ask for access, comma separated. Each must match exactly, so
+      example.test does not allow mail.example.test. There is no default. Empty means nobody but the admin can sign in.
   DemosRepo:
     Type: String
     Default: buddhike/bds-cflt-assets
@@ -50,7 +63,7 @@ Resources:
   Key:
     Type: AWS::KMS::Key
     Properties:
-      Description: Encrypts the Confluent Cloud credentials users save in Launchpad
+      Description: Encrypts the Confluent Cloud credentials the admin saves in Launchpad, and the control hooks of running demos
       EnableKeyRotation: true
       Tags:
         - { Key: "launchpad:managed", Value: "true" }
@@ -60,6 +73,53 @@ Resources:
     Properties:
       AliasName: !Sub alias/${AWS::StackName}-credentials
       TargetKeyId: !Ref Key
+
+  # Signs the links that open demos, so a link stops working 24 hours after it is made. The API role may
+  # sign with it and nothing else, and the runner may read its public key, which it gives to each demo
+  # that checks signed links. The key policy lets IAM grant only those uses: nothing can decrypt with it.
+  # There is no rotation. The public key is part of each running demo's configuration, so replacing this key
+  # (a new KeySpec or KeyUsage replaces it) makes every signed demo refuse links until it is updated.
+  AccessSigningKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: Signs the expiring links that open demos in Launchpad
+      KeySpec: ECC_NIST_P256
+      KeyUsage: SIGN_VERIFY
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AdministerTheKey
+            Effect: Allow
+            Principal: { AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root" }
+            Action:
+              - kms:Create*
+              - kms:Describe*
+              - kms:Enable*
+              - kms:List*
+              - kms:Put*
+              - kms:Update*
+              - kms:Revoke*
+              - kms:Disable*
+              - kms:Get*
+              - kms:Delete*
+              - kms:Tag*
+              - kms:Untag*
+              - kms:ScheduleKeyDeletion
+              - kms:CancelKeyDeletion
+            Resource: "*"
+          - Sid: AllowIamToGrantSigning
+            Effect: Allow
+            Principal: { AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root" }
+            Action: [kms:Sign, kms:Verify]
+            Resource: "*"
+      Tags:
+        - { Key: "launchpad:managed", Value: "true" }
+
+  AccessSigningKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub alias/${AWS::StackName}-access-links
+      TargetKeyId: !Ref AccessSigningKey
 
   Table:
     Type: AWS::DynamoDB::Table
@@ -121,16 +181,35 @@ Resources:
 
   # The phone number sign-in codes are texted to. It is the only destination the
   # code ever uses: nothing in a request can change it. The value below is a
-  # placeholder. Replace it after the deploy:
-  #   aws secretsmanager put-secret-value --secret-id <SignInSecretArn> --secret-string +61400000000
+  # placeholder. Replace it after the deploy, from a file so the number is not on a
+  # command line (scripts/deploy.sh prints the commands):
+  #   aws secretsmanager put-secret-value --secret-id <SignInSecretArn> --secret-string file://number.txt
   # Later deploys leave the value alone, because CloudFormation writes it only
-  # when this property changes. It has no fixed name, so deleting the stack
-  # never collides with a secret that is waiting out its recovery window.
+  # when this property changes. NEVER edit the placeholder below: a changed literal
+  # makes CloudFormation write it over the real value. It has no fixed name, so
+  # deleting the stack never collides with a secret that is waiting out its recovery window.
   SignInSecret:
     Type: AWS::SecretsManager::Secret
     Properties:
       Description: The phone number, in E.164 form such as +61400000000, that Launchpad texts sign-in codes to.
       SecretString: REPLACE_WITH_A_PHONE_NUMBER
+      Tags:
+        - { Key: "launchpad:managed", Value: "true" }
+
+  # The Gmail account Launchpad sends its emails from: the sign-in code of an approved person, and the note that
+  # tells them they were approved. The value is JSON with a username and a password. The password is a Google app
+  # password, which Google shows with spaces and Launchpad strips them. The value below is a placeholder. Replace
+  # it after the deploy, from a file so the password is not on a command line (scripts/deploy.sh prints the commands):
+  #   aws secretsmanager put-secret-value --secret-id <SmtpSecretArn> --secret-string file://smtp.json
+  # The API reads it on each send, so a change needs no deploy. Later deploys leave the value alone, because
+  # CloudFormation writes it only when this property changes. THE PLACEHOLDER BELOW MUST NEVER BE EDITED: if its
+  # literal changes, CloudFormation writes the new literal over the real app password on the next deploy. It has
+  # no fixed name, as SignInSecret has none.
+  SmtpSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: The Gmail address and app password Launchpad sends sign-in codes from, as JSON with a username and a password.
+      SecretString: '{"username":"REPLACE_WITH_GMAIL_ADDRESS","password":"REPLACE_WITH_APP_PASSWORD"}'
       Tags:
         - { Key: "launchpad:managed", Value: "true" }
 
@@ -171,9 +250,14 @@ Resources:
               - Effect: Allow
                 Action: kms:Encrypt
                 Resource: !GetAtt Key.Arn
+              # The API makes the links that open demos. It may sign and do nothing else with this key.
+              - Effect: Allow
+                Action: kms:Sign
+                Resource: !GetAtt AccessSigningKey.Arn
+              # The admin's number, and the Gmail sender.
               - Effect: Allow
                 Action: secretsmanager:GetSecretValue
-                Resource: !Ref SignInSecret
+                Resource: [!Ref SignInSecret, !Ref SmtpSecret]
               # Publishing to a phone number cannot be limited to one number in IAM.
               # The code sends only to the number in the secret, and this denies the
               # other thing sns:Publish does, which is publishing to a topic.
@@ -206,9 +290,14 @@ Resources:
               - Effect: Allow
                 Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:Query]
                 Resource: [!GetAtt Table.Arn, !Sub "${Table.Arn}/index/gsi1"]
+              # The runner decrypts the credentials and the control hooks. It also encrypts a hook, after an apply.
               - Effect: Allow
-                Action: kms:Decrypt
+                Action: [kms:Decrypt, kms:Encrypt]
                 Resource: !GetAtt Key.Arn
+              # The public key that a demo checks signed links with.
+              - Effect: Allow
+                Action: kms:GetPublicKey
+                Resource: !GetAtt AccessSigningKey.Arn
               - Effect: Allow
                 Action: lambda:InvokeFunction
                 Resource: !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-runner
@@ -218,6 +307,16 @@ Resources:
               - Effect: Allow
                 Action: s3:ListBucket
                 Resource: !GetAtt StateBucket.Arn
+              # The runner may carry AdministratorAccess through DemoDeployPolicyArn, and Terraform runs the code of
+              # a demo with this role. An explicit deny overrides any allow, so a demo's Terraform cannot read the
+              # admin's number or the Gmail password, and cannot sign a link. The runner keeps what it needs:
+              # kms:GetPublicKey on the signing key, and kms:Encrypt and kms:Decrypt on the credentials key.
+              - Effect: Deny
+                Action: secretsmanager:GetSecretValue
+                Resource: [!Ref SignInSecret, !Ref SmtpSecret]
+              - Effect: Deny
+                Action: [kms:Sign, kms:Verify]
+                Resource: !GetAtt AccessSigningKey.Arn
       Tags:
         - { Key: "launchpad:managed", Value: "true" }
 
@@ -239,6 +338,9 @@ Resources:
           KMS_KEY_ID: !Ref Key
           SUPER_USER_EMAIL: !Ref SuperUserEmail
           SIGN_IN_SECRET: !Ref SignInSecret
+          ALLOWED_EMAIL_DOMAINS: !Ref AllowedEmailDomains
+          SMTP_SECRET: !Ref SmtpSecret
+          ACCESS_SIGNING_KEY_ID: !Ref AccessSigningKey
           DEMOS_REPO: !Ref DemosRepo
           DEMOS_PATH: !Ref DemosPath
           DEMOS_REF: !Ref DemosRef
@@ -268,6 +370,7 @@ Resources:
           KMS_KEY_ID: !Ref Key
           STATE_BUCKET: !Ref StateBucket
           SUPER_USER_EMAIL: !Ref SuperUserEmail
+          ACCESS_SIGNING_KEY_ID: !Ref AccessSigningKey
           DEMOS_REPO: !Ref DemosRepo
           DEMOS_PATH: !Ref DemosPath
           DEMOS_REF: !Ref DemosRef
@@ -308,7 +411,7 @@ Resources:
       RouteKey: $default
       Target: !Sub integrations/${ApiIntegration}
 
-  # Asking for a code sends an email, so it has its own, lower, limit.
+  # Asking for a code sends a text message, so it has its own, lower, limit.
   SignInRoute:
     Type: AWS::ApiGatewayV2::Route
     Properties:
@@ -316,11 +419,19 @@ Resources:
       RouteKey: POST /api/auth/start
       Target: !Sub integrations/${ApiIntegration}
 
+  # The email step can send an email, or text the admin, so it has the same limit.
+  EmailSignInRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /api/auth/email/start
+      Target: !Sub integrations/${ApiIntegration}
+
   ApiStage:
     Type: AWS::ApiGatewayV2::Stage
     # RouteSettings names a route by its key, and the route must exist by then.
     # Nothing in the stage refers to the routes, so say it explicitly.
-    DependsOn: [DefaultRoute, SignInRoute]
+    DependsOn: [DefaultRoute, SignInRoute, EmailSignInRoute]
     Properties:
       ApiId: !Ref HttpApi
       StageName: $default
@@ -330,6 +441,9 @@ Resources:
         ThrottlingRateLimit: 25
       RouteSettings:
         "POST /api/auth/start":
+          ThrottlingBurstLimit: 5
+          ThrottlingRateLimit: 1
+        "POST /api/auth/email/start":
           ThrottlingBurstLimit: 5
           ThrottlingRateLimit: 1
       Tags: { "launchpad:managed": "true" }
@@ -539,6 +653,15 @@ Resources:
             {"type":"metric","x":12,"y":26,"width":12,"height":6,"properties":{"title":"CloudFront","region":"us-east-1","period":300,"view":"timeSeries","metrics":[
               ["AWS/CloudFront","Requests","DistributionId","${Distribution}","Region","Global",{"stat":"Sum"}],
               ["AWS/CloudFront","5xxErrorRate","DistributionId","${Distribution}","Region","Global",{"stat":"Average","yAxis":"right"}]
+            ]}},
+            {"type":"metric","x":0,"y":32,"width":12,"height":6,"properties":{"title":"Access requests","region":"${AWS::Region}","stat":"Sum","period":300,"view":"timeSeries","metrics":[
+              ["Launchpad","ApprovalRequested"],["Launchpad","ApprovalSmsSent"],["Launchpad","ApprovalSmsSuppressed"],
+              ["Launchpad","AccessApproved"],["Launchpad","AccessDenied"]
+            ]}},
+            {"type":"metric","x":12,"y":32,"width":12,"height":6,"properties":{"title":"Email, opened demos and control commands","region":"${AWS::Region}","stat":"Sum","period":300,"view":"timeSeries","metrics":[
+              ["Launchpad","EmailCodeSent"],["Launchpad","EmailSuppressed"],
+              [{"expression":"SEARCH('{Launchpad,reason} MetricName=\"EmailNotSent\"', 'Sum', 300)","label":"email not sent","id":"m1"}],
+              ["Launchpad","DemoOpened"],["Launchpad","ControlSent"],["Launchpad","ControlFailed"]
             ]}}
           ]
         }
@@ -550,8 +673,11 @@ Outputs:
   DashboardUrl:
     Value: !Sub https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${AWS::StackName}
   SignInSecretArn:
-    Description: Holds the phone number sign-in codes are texted to. Put your number in it after the first deploy.
+    Description: Holds the phone number sign-in codes are texted to. Put your number in it after the first deploy, from a file (scripts/deploy.sh prints how).
     Value: !Ref SignInSecret
+  SmtpSecretArn:
+    Description: Holds the Gmail address and app password that emails are sent from. Put them in it after the first deploy, from a file (scripts/deploy.sh prints how).
+    Value: !Ref SmtpSecret
   StateBucketName:
     Description: Holds the Terraform state of every demo. It is kept when the stack is deleted.
     Value: !Ref StateBucket

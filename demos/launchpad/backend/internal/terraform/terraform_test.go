@@ -246,3 +246,21 @@ func execOutput(name string, args ...string) (string, error) {
 	out, err := exec.Command(name, args...).CombinedOutput()
 	return string(out), err
 }
+
+func TestRedactHidesASecretInLinesThatAreAlreadyThereAndInLaterOnes(t *testing.T) {
+	tail := NewLogTail()
+	tail.Add("outputs: control = tok-0123456789 at the end")
+	tail.Add("another line")
+	tail.Redact("tok-0123456789")
+	tail.Add("later: tok-0123456789 again")
+	text := tail.Text()
+	if strings.Contains(text, "tok-0123456789") || strings.Count(text, "***") != 2 || !strings.Contains(text, "another line") {
+		t.Fatalf("log %q", text)
+	}
+	// A secret under four characters is not hidden, as Hide does, since it would mangle the log.
+	tail.Add("abc stays")
+	tail.Redact("abc")
+	if !strings.Contains(tail.Text(), "abc stays") {
+		t.Fatalf("log %q", tail.Text())
+	}
+}

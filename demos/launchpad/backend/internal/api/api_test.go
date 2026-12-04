@@ -144,7 +144,7 @@ func TestThePageCanSignInWithTheNumberAndTheCode(t *testing.T) {
 
 func TestARequestThatIsNotANumberIsA400(t *testing.T) {
 	a := newApp(t)
-	for _, body := range []map[string]any{{}, {"phone": ""}, {"phone": "hello"}, {"email": "ann@confluent.io"}, {"phone": 61400000001}} {
+	for _, body := range []map[string]any{{}, {"phone": ""}, {"phone": "hello"}, {"email": "ann@example.test"}, {"phone": 61400000001}} {
 		r := a.call("POST", "/auth/start", body, "")
 		if r.Status != 400 || errorCode(r) != "invalid_number" {
 			t.Errorf("%v: %d %v", body, r.Status, r.body)
@@ -155,13 +155,16 @@ func TestARequestThatIsNotANumberIsA400(t *testing.T) {
 	}
 }
 
-func TestTheAdminRoutesAreGone(t *testing.T) {
+func TestTheOldUserRoutesAreStillGoneAndTheRequestRoutesAreTheAdminsOnly(t *testing.T) {
 	a := newApp(t)
 	token := a.token()
-	for _, c := range [][2]string{{"GET", "/admin/requests"}, {"GET", "/admin/users"}, {"POST", "/admin/users/ann@confluent.io/approve"}} {
-		if got := a.call(c[0], c[1], nil, token).Status; got != 404 {
+	for _, c := range [][2]string{{"GET", "/admin/users"}, {"POST", "/admin/users/ann@example.test/approve"}, {"POST", "/admin/requests"}} {
+		if got := a.call(c[0], c[1], nil, token).Status; got != 404 && got != 405 {
 			t.Errorf("%s %s answered %d", c[0], c[1], got)
 		}
+	}
+	if r := a.call("GET", "/admin/requests", nil, token); r.Status != 200 {
+		t.Errorf("the admin's list of requests answered %d", r.Status)
 	}
 }
 
@@ -451,3 +454,14 @@ func TestAnUpdateIsOfferedForANewCommitAndAppliedOnRequest(t *testing.T) {
 		t.Fatalf("an update without the CSRF header answered %d", r.Status)
 	}
 }
+
+func eventFor(method, path, token string) events.APIGatewayV2HTTPRequest {
+	return events.APIGatewayV2HTTPRequest{
+		RawPath:        path,
+		Cookies:        []string{api.Cookie + "=" + token},
+		Headers:        map[string]string{"X-Launchpad": "1"},
+		RequestContext: events.APIGatewayV2HTTPRequestContext{HTTP: events.APIGatewayV2HTTPRequestContextHTTPDescription{Method: method}},
+	}
+}
+
+func dbSet(name string, value any) db.Update { return db.Update{Set: map[string]any{name: value}} }

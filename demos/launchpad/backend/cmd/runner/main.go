@@ -1,5 +1,6 @@
 // Command runner is the Lambda function that runs Terraform. The API and the
-// runner itself invoke it asynchronously.
+// runner itself invoke it asynchronously. The API also invokes it synchronously, to
+// send a command to a running demo.
 package main
 
 import (
@@ -14,10 +15,6 @@ import (
 	"launchpad/internal/services"
 )
 
-type response struct {
-	Result string `json:"result"`
-}
-
 func main() {
 	svc, err := services.FromEnv(context.Background())
 	if err != nil {
@@ -29,14 +26,13 @@ func main() {
 		work = "/tmp/launchpad"
 	}
 	r := runner.New(svc, work)
-	lambda.Start(func(ctx context.Context, ev runner.Event) (response, error) {
+	lambda.Start(func(ctx context.Context, ev runner.Event) (runner.Response, error) {
 		remaining := func() time.Duration {
 			if deadline, ok := ctx.Deadline(); ok {
 				return time.Until(deadline)
 			}
 			return 0
 		}
-		result, err := r.Run(ctx, ev, remaining)
-		return response{Result: result}, err
+		return r.Handle(ctx, ev, remaining)
 	})
 }

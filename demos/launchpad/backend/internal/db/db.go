@@ -38,8 +38,9 @@ type DB interface {
 
 // Update lists the changes of an Update call.
 type Update struct {
-	Set map[string]any   // attribute = value
-	Add map[string]int64 // attribute = attribute + n. The attribute must exist.
+	Set    map[string]any   // attribute = value
+	Add    map[string]int64 // attribute = attribute + n. The attribute must exist.
+	Remove []string         // attributes to delete. Removing one that is not there is not an error.
 }
 
 // Cond is a condition on the item a write is about to change. A missing item

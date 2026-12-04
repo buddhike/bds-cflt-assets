@@ -17,7 +17,7 @@ import (
 
 var ctx = context.Background()
 
-const ann = "ann@confluent.io"
+const ann = "ann@example.test"
 
 func TestRoundTrip(t *testing.T) {
 	env := testenv.New(t)
@@ -60,11 +60,11 @@ func TestTheBlobIsBoundToItsOwner(t *testing.T) {
 	for k, v := range blob {
 		copied[k] = v
 	}
-	copied["pk"] = db.Key("USER#bob@confluent.io", "")["pk"]
+	copied["pk"] = db.Key("USER#bob@example.test", "")["pk"]
 	if err := env.Table.Put(ctx, copied, nil); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := credentials.Load(ctx, env.Services, "bob@confluent.io"); err == nil {
+	if got, err := credentials.Load(ctx, env.Services, "bob@example.test"); err == nil {
 		t.Fatalf("another user's blob decrypted: %+v", got)
 	}
 }

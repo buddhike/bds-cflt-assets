@@ -7,6 +7,7 @@ package sms
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sns"
 	snstypes "github.com/aws/aws-sdk-go-v2/service/sns/types"
 
+	"launchpad/internal/address"
 	"launchpad/internal/apperr"
 	"launchpad/internal/services"
 )
@@ -82,6 +84,30 @@ func SignInNumber(ctx context.Context, svc *services.Services) (string, error) {
 // SendCode texts the code to number.
 func SendCode(ctx context.Context, svc *services.Services, number, otp string, minutes int) error {
 	message := fmt.Sprintf("Launchpad sign-in code: %s. It works for %d minutes. If you did not ask for it, ignore this message.", otp, minutes)
+	return publish(ctx, svc, number, message, "Could not send the sign-in text message", "The sign-in code could not be sent. Try again shortly")
+}
+
+// SendApprovalNotice tells the admin that requester asked for access.
+//
+// It goes to the number in the sign-in secret and nowhere else: the destination is read here, so no caller
+// can point it at another number. The text names the requester's address, and has no link. Because the
+// address is the one thing in the text that a stranger wrote, it must be a plain address that passed
+// address.Normalise, and anything else is refused, whatever the caller checked.
+func SendApprovalNotice(ctx context.Context, svc *services.Services, requester string) error {
+	if !address.Plain(requester) {
+		return errors.New("the requester is not a plain, normalised email address, so it is not put in a text message")
+	}
+	number, err := SignInNumber(ctx, svc)
+	if err != nil {
+		return err
+	}
+	message := fmt.Sprintf("Launchpad: %s asked for access. Open Launchpad to approve or deny the request.", requester)
+	return publish(ctx, svc, number, message, "Could not send the approval text message", "The approval notice could not be sent")
+}
+
+// publish sends one transactional text to number. The reason it gives the caller says nothing about
+// the account, and the log gets the error with the number taken out.
+func publish(ctx context.Context, svc *services.Services, number, message, logLine, failure string) error {
 	_, err := svc.SNS.Publish(ctx, &sns.PublishInput{
 		PhoneNumber: aws.String(number),
 		Message:     aws.String(message),
@@ -92,8 +118,8 @@ func SendCode(ctx context.Context, svc *services.Services, number, otp string, m
 	if err != nil {
 		// Do not tell the caller why: the reason can include account details.
 		// The log gets it, without the number, which SNS may quote back.
-		svc.Log.Error("Could not send the sign-in text message", "error", strings.ReplaceAll(err.Error(), number, "[number]"))
-		return apperr.New(502, "sms_failed", "The sign-in code could not be sent. Try again shortly")
+		svc.Log.Error(logLine, "error", strings.ReplaceAll(err.Error(), number, "[number]"))
+		return apperr.New(502, "sms_failed", failure)
 	}
 	return nil
 }
