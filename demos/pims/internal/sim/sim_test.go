@@ -435,6 +435,10 @@ func TestStopDuringLoadCancelsStart(t *testing.T) {
 	if s.Stats().Running {
 		t.Fatal("simulation running after Stop during load")
 	}
+	// A load that a stop cancelled is not a database failure, so it is not the page's "last error".
+	if got := s.Stats().LastError; got != "" {
+		t.Errorf("LastError = %q after a stop cancelled the load", got)
+	}
 }
 
 func TestRestartResetsCounters(t *testing.T) {

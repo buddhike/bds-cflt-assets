@@ -7,7 +7,9 @@ import (
 	"io"
 	"log/slog"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,6 +19,7 @@ import (
 	"pims/internal/latency"
 	"pims/internal/query"
 	"pims/internal/sim"
+	"pims/internal/simstate"
 	"pims/internal/terraform"
 )
 
@@ -126,19 +129,122 @@ func TestSetupRunsStepsInOrder(t *testing.T) {
 	if p.SimStats().Running {
 		t.Fatal("the simulator must be off once setup is done")
 	}
+	if got := stepDetail(p, StepSeed); got != "1 patient, 1 appointment, 1 visit" {
+		t.Errorf("seed step detail = %q", got)
+	}
 	latencyResults.Wait() // the monitor polls immediately
 }
 
-// seedingRig is a pipeline whose WaitSchemas runs wait, with the pipeline
-// and the simulator's state while it waits in hand.
-func seedingRig(t *testing.T, wait func(p *Pipeline) error) *Pipeline {
+// tableStore is a store that counts the rows written and reports what it holds from Load, as
+// MySQLStore's does, so a second seed can see the first.
+type tableStore struct {
+	nopStore
+	mu                     sync.Mutex
+	patients, appts, visit int
+	// failWrites makes every write fail, as a stopped MySQL does.
+	failWrites atomic.Bool
+	// failLoad makes Load fail, so a start cannot begin.
+	failLoad atomic.Bool
+	// hangLoad makes Load wait until its context ends, as a database that is slow to answer does.
+	// loaded is told when a Load has begun.
+	hangLoad atomic.Bool
+	loaded   chan struct{}
+}
+
+func (t *tableStore) Load(ctx context.Context, _ time.Time) (sim.Snapshot, error) {
+	if t.hangLoad.Load() {
+		if t.loaded != nil {
+			t.loaded <- struct{}{}
+		}
+		<-ctx.Done()
+		return sim.Snapshot{}, ctx.Err()
+	}
+	if t.failLoad.Load() {
+		return sim.Snapshot{}, errors.New("mysql is gone")
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var snap sim.Snapshot
+	for i := range t.patients {
+		snap.Patients = append(snap.Patients, int64(i+1))
+	}
+	if t.appts > 0 {
+		snap.Booked = []sim.Appointment{{ID: 1}}
+		snap.Scheduled = []sim.Appointment{{ID: 1}}
+	}
+	if t.visit > 0 {
+		snap.Latest = time.Now()
+	}
+	return snap, nil
+}
+
+func (t *tableStore) InsertPatient(context.Context, sim.Patient) (int64, error) {
+	if t.failWrites.Load() {
+		return 0, errors.New("mysql is gone")
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.patients++
+	return int64(t.patients), nil
+}
+
+func (t *tableStore) InsertAppointment(context.Context, sim.Appointment) (int64, error) {
+	if t.failWrites.Load() {
+		return 0, errors.New("mysql is gone")
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.appts++
+	return int64(t.appts), nil
+}
+
+func (t *tableStore) CheckIn(context.Context, sim.Visit) (int64, error) {
+	if t.failWrites.Load() {
+		return 0, errors.New("mysql is gone")
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.visit++
+	return int64(t.visit), nil
+}
+
+func (t *tableStore) rows() [3]int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return [3]int{t.patients, t.appts, t.visit}
+}
+
+// spyState is a simulation state store that counts what is asked of it.
+type spyState struct {
+	*simstate.Memory
+	claims, releases atomic.Int32
+}
+
+func (s *spyState) Claim(ctx context.Context) (bool, error) {
+	s.claims.Add(1)
+	return s.Memory.Claim(ctx)
+}
+
+func (s *spyState) Release(ctx context.Context) error {
+	s.releases.Add(1)
+	return s.Memory.Release(ctx)
+}
+
+// simRig is a pipeline over a tableStore and a spyState, with setup already done.
+func simRig(t *testing.T) (*Pipeline, *tableStore, *spyState) {
 	t.Helper()
+	store, state := &tableStore{}, &spyState{Memory: simstate.NewMemory()}
 	deps := fakeDeps(&recorder{})
-	var p *Pipeline
-	deps.WaitSchemas = func(context.Context, terraform.Outputs) error { return wait(p) }
-	p = New(deps, slog.New(slog.DiscardHandler), nil, nil)
+	deps.PrepareDB = func(context.Context, compose.MySQLSecrets) (Database, error) {
+		return Database{Store: store, Closer: closerFunc(func() error { return nil })}, nil
+	}
+	deps.SimState = state
+	p := New(deps, slog.New(slog.DiscardHandler), nil, nil)
 	t.Cleanup(p.Close)
-	return p
+	if err := p.Setup(context.Background(), creds); err != nil {
+		t.Fatal(err)
+	}
+	return p, store, state
 }
 
 func stepDetail(p *Pipeline, id StepID) string {
@@ -150,92 +256,282 @@ func stepDetail(p *Pipeline, id StepID) string {
 	return ""
 }
 
-func TestSetupRunsTheSimulatorOnlyToSeedTheTopics(t *testing.T) {
+func TestSetupSeedsOneRecordPerTableAndStartsNoSimulation(t *testing.T) {
 	var runningWhileWaiting bool
-	p := seedingRig(t, func(p *Pipeline) error {
+	var p *Pipeline
+	store, state := &tableStore{}, &spyState{Memory: simstate.NewMemory()}
+	deps := fakeDeps(&recorder{})
+	deps.PrepareDB = func(context.Context, compose.MySQLSecrets) (Database, error) {
+		return Database{Store: store, Closer: closerFunc(func() error { return nil })}, nil
+	}
+	deps.SimState = state
+	deps.WaitSchemas = func(context.Context, terraform.Outputs) error {
 		runningWhileWaiting = p.SimStats().Running
+		if got := store.rows(); got != [3]int{1, 1, 1} {
+			t.Errorf("rows when the schemas are awaited = %v: every topic needs its first record by then", got)
+		}
 		return nil
-	})
+	}
+	p = New(deps, slog.New(slog.DiscardHandler), nil, nil)
+	t.Cleanup(p.Close)
 	if err := p.Setup(context.Background(), creds); err != nil {
 		t.Fatalf("Setup() = %v", err)
 	}
-	if !runningWhileWaiting {
-		t.Error("the simulator must run while setup waits: Debezium registers a topic's schema with its first record")
+	if runningWhileWaiting || p.SimStats().Running {
+		t.Error("setup started the simulator: nothing may start by itself")
 	}
-	if p.SimStats().Running {
-		t.Error("the simulator must be off once the topics have their schemas")
+	if state.claims.Load() != 0 || state.releases.Load() != 0 {
+		t.Errorf("setup touched the simulation state: %d claims, %d releases", state.claims.Load(), state.releases.Load())
 	}
-	if got := stepDetail(p, StepSchemas); got != "Simulator stopped" {
-		t.Errorf("schemas step detail = %q, want it to say the simulator stopped", got)
+	if running, _ := state.Running(context.Background()); running {
+		t.Error("setup left the simulation recorded as running")
+	}
+	if got := p.SimStats(); got.Events != 0 || got.Rate != DefaultRate {
+		t.Errorf("the seed changed the simulator's counters, or the rate the page opens at is not the default: %+v", got)
 	}
 }
 
-func TestSetupLeavesAnOperatorsSimulatorRunning(t *testing.T) {
-	p := seedingRig(t, func(*Pipeline) error { return nil })
+func TestSeedCameBeforeTheSchemasAreAwaited(t *testing.T) {
+	r := &recorder{}
+	deps := fakeDeps(r)
+	deps.WaitSchemas = func(context.Context, terraform.Outputs) error { r.add("schemas"); return nil }
+	p := New(deps, slog.New(slog.DiscardHandler), func(s StepState) {
+		if s.Status == StatusRunning {
+			r.add("step " + string(s.ID))
+		}
+	}, nil)
+	t.Cleanup(p.Close)
+	if err := p.Setup(context.Background(), creds); err != nil {
+		t.Fatal(err)
+	}
+	var seed, schemas = slices.Index(r.list(), "step seed"), slices.Index(r.list(), "step schemas")
+	if seed < 0 || schemas < 0 || seed > schemas || slices.Index(r.list(), "step simulate") >= 0 {
+		t.Fatalf("calls = %v: the seed must run, and before the wait for schemas", r.list())
+	}
+}
+
+func TestRetryingSetupAddsNoRecords(t *testing.T) {
+	p, store, _ := simRig(t)
+	if err := p.Setup(context.Background(), creds); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.rows(); got != [3]int{1, 1, 1} {
+		t.Fatalf("rows after a second setup = %v, want one record per table still", got)
+	}
+	if got := stepDetail(p, StepSeed); got != "Every table already had a record" {
+		t.Errorf("seed step detail = %q", got)
+	}
+}
+
+func TestSetupDoesNotStopASimulatorAPersonStarted(t *testing.T) {
+	p, _, _ := simRig(t)
 	ctx := context.Background()
-	if err := p.Setup(ctx, creds); err != nil {
-		t.Fatal(err)
+	if started, err := p.StartSimulation(ctx, 5); !started || err != nil {
+		t.Fatalf("StartSimulation = %v, %v", started, err)
 	}
-	if err := p.StartSimulation(ctx, 5); err != nil {
-		t.Fatal(err)
-	}
+	// The retry's seed finds the simulator running and leaves it alone.
 	if err := p.Setup(ctx, creds); err != nil {
 		t.Fatal(err)
 	}
 	if !p.SimStats().Running {
 		t.Error("setup stopped a simulator the operator had started")
 	}
-	if got := stepDetail(p, StepSchemas); got != "" {
-		t.Errorf("schemas step detail = %q, want none: setup stopped nothing", got)
+}
+
+func TestOnlyTheFirstStartRunsAndTheLoserIsToldSo(t *testing.T) {
+	p, _, state := simRig(t)
+	ctx := context.Background()
+	started, err := p.StartSimulation(ctx, 5)
+	if err != nil || !started {
+		t.Fatalf("first start = %v, %v", started, err)
+	}
+	started, err = p.StartSimulation(ctx, 150)
+	if err != nil || started {
+		t.Fatalf("second start = %v, %v: it must be ignored without an error", started, err)
+	}
+	if got := p.SimStats(); !got.Running || got.Rate != 5 {
+		t.Errorf("the loser changed the simulation: %+v, want it still running at 5", got)
+	}
+	if state.claims.Load() != 2 {
+		t.Errorf("%d claims, want one per start", state.claims.Load())
 	}
 }
 
-func TestRetryingSetupStillStopsTheSeedingSimulator(t *testing.T) {
-	attempts := 0
-	p := seedingRig(t, func(*Pipeline) error {
-		attempts++
-		if attempts == 1 {
-			return errors.New("timed out waiting for schemas")
-		}
-		return nil
-	})
+func TestAStartAfterAStopIsAFreshClaim(t *testing.T) {
+	p, _, state := simRig(t)
 	ctx := context.Background()
-	if err := p.Setup(ctx, creds); err == nil {
-		t.Fatal("Setup() = nil, want the timeout")
+	_, _ = p.StartSimulation(ctx, 5)
+	was, err := p.StopSimulation()
+	if !was || err != nil {
+		t.Fatalf("StopSimulation = %v, %v", was, err)
 	}
-	if !p.SimStats().Running {
-		t.Fatal("the simulator must keep running after a timeout: the schemas may still come")
+	if running, _ := state.Running(ctx); running {
+		t.Error("a stop did not record running=false")
 	}
-	if err := p.Setup(ctx, creds); err != nil {
-		t.Fatal(err)
+	if started, err := p.StartSimulation(ctx, 7); !started || err != nil {
+		t.Fatalf("start after stop = %v, %v", started, err)
+	}
+	if got := p.SimStats().Rate; got != 7 {
+		t.Errorf("rate = %v, want the winner's 7", got)
+	}
+}
+
+func TestAFailedEngineStartGivesTheClaimBack(t *testing.T) {
+	p, store, state := simRig(t)
+	ctx := context.Background()
+	store.failLoad.Store(true)
+	started, err := p.StartSimulation(ctx, 5)
+	if err == nil || started {
+		t.Fatalf("start with a database that will not load = %v, %v", started, err)
+	}
+	if running, _ := state.Running(ctx); running {
+		t.Fatal("the claim was kept after the engine failed to start: nobody could start the simulator again")
+	}
+	store.failLoad.Store(false)
+	if started, err := p.StartSimulation(ctx, 5); !started || err != nil {
+		t.Fatalf("start after the database came back = %v, %v", started, err)
+	}
+}
+
+func TestAStartFailsClosedWhenTheStateTableCannotBeReached(t *testing.T) {
+	p, _, state := simRig(t)
+	state.Err = errors.New("dial tcp: i/o timeout")
+	started, err := p.StartSimulation(context.Background(), 5)
+	if started || !errors.Is(err, ErrStateUnavailable) {
+		t.Fatalf("StartSimulation = %v, %v, want ErrStateUnavailable", started, err)
+	}
+	// The cause is the store's to log. It can name the role and the table, so it is not in the error.
+	if strings.Contains(err.Error(), "i/o timeout") || err.Error() != ErrStateUnavailable.Error() {
+		t.Errorf("the error is %q, want exactly the fixed sentence %q", err, ErrStateUnavailable)
 	}
 	if p.SimStats().Running {
-		t.Error("the retry left the simulator running")
+		t.Fatal("a simulation started that could not be recorded")
 	}
 }
 
-func TestOperatorStoppingWhileSetupWaitsIsNotSetupsStop(t *testing.T) {
-	p := seedingRig(t, func(p *Pipeline) error { return p.StopSimulation() })
+func TestAStopSaysWhetherAnythingRanAndCanBeRepeated(t *testing.T) {
+	p, _, _ := simRig(t)
+	if was, err := p.StopSimulation(); was || err != nil {
+		t.Fatalf("stop with nothing running = %v, %v", was, err)
+	}
+	_, _ = p.StartSimulation(context.Background(), 5)
+	if was, err := p.StopSimulation(); !was || err != nil {
+		t.Fatalf("stop = %v, %v", was, err)
+	}
+	if was, err := p.StopSimulation(); was || err != nil {
+		t.Fatalf("second stop = %v, %v: it must be a no-op", was, err)
+	}
+}
+
+func TestAStopThatCannotBeRecordedStillStopsTheEngine(t *testing.T) {
+	p, _, state := simRig(t)
+	_, _ = p.StartSimulation(context.Background(), 5)
+	state.Err = errors.New("boom-cause-xyz")
+	was, err := p.StopSimulation()
+	if !errors.Is(err, ErrStateNotRecorded) || !was {
+		t.Fatalf("stop = %v, %v, want ErrStateNotRecorded", was, err)
+	}
+	if strings.Contains(err.Error(), "boom-cause-xyz") {
+		t.Errorf("the error repeats the store's cause: %q", err)
+	}
+	if p.SimStats().Running {
+		t.Error("the engine kept running because the table was down: the cost must stop first")
+	}
+}
+
+func TestARecordLeftRunningByAnEarlierTaskIsReset(t *testing.T) {
+	p, _, state := simRig(t)
+	state.Set(true)
+	if err := p.ResetSimulationState(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if running, _ := state.Running(context.Background()); running {
+		t.Error("the stale record was kept")
+	}
+	state.Err = errors.New("boom-cause-xyz")
+	if err := p.ResetSimulationState(context.Background()); !errors.Is(err, ErrStateUnavailable) || strings.Contains(err.Error(), "boom-cause-xyz") {
+		t.Errorf("ResetSimulationState = %v, want the fixed ErrStateUnavailable", err)
+	}
+}
+
+func TestSetupResetsARecordAnEarlierTaskLeftRunning(t *testing.T) {
+	state := &spyState{Memory: simstate.NewMemory()}
+	state.Set(true)
+	deps := fakeDeps(&recorder{})
+	deps.SimState = state
+	p := New(deps, slog.New(slog.DiscardHandler), nil, nil)
+	t.Cleanup(p.Close)
 	if err := p.Setup(context.Background(), creds); err != nil {
 		t.Fatal(err)
 	}
-	if got := stepDetail(p, StepSchemas); got != "" {
-		t.Errorf("schemas step detail = %q, want none: the operator stopped the simulator, not setup", got)
+	if running, _ := state.Running(context.Background()); running {
+		t.Fatal("a new task kept the running record an earlier task left: it would refuse every start")
+	}
+	if started, err := p.StartSimulation(context.Background(), 5); !started || err != nil {
+		t.Fatalf("start = %v, %v", started, err)
+	}
+	// A second setup in the same task must not reset the live simulation's record.
+	if err := p.Setup(context.Background(), creds); err != nil {
+		t.Fatal(err)
+	}
+	if running, _ := state.Running(context.Background()); !running {
+		t.Error("a retried setup cleared the record of a simulation that is running")
 	}
 }
 
-func TestOperatorTakingOverWhileSetupWaitsKeepsTheSimulatorRunning(t *testing.T) {
-	p := seedingRig(t, func(p *Pipeline) error {
-		if err := p.StopSimulation(); err != nil {
-			return err
+func TestSetupGoesOnWhenTheStateTableCannotBeReached(t *testing.T) {
+	state := &spyState{Memory: simstate.NewMemory()}
+	state.Err = errors.New("no route to host")
+	deps := fakeDeps(&recorder{})
+	deps.SimState = state
+	p := New(deps, slog.New(slog.DiscardHandler), nil, nil)
+	t.Cleanup(p.Close)
+	if err := p.Setup(context.Background(), creds); err != nil {
+		t.Fatalf("Setup() = %v: the table is for simulations, and setup runs none", err)
+	}
+}
+
+func TestAStaleClaimDoesNotBlockAStartForever(t *testing.T) {
+	// The record says running, but no engine does here: a stop that could not be recorded, or
+	// an engine that ended by itself.
+	p, _, state := simRig(t)
+	state.Set(true)
+	started, err := p.StartSimulation(context.Background(), 5)
+	if err != nil || !started {
+		t.Fatalf("StartSimulation = %v, %v", started, err)
+	}
+}
+
+func TestAnEngineThatEndsByItselfCanBeStartedAgain(t *testing.T) {
+	p, store, state := simRig(t)
+	ctx := context.Background()
+	if started, err := p.StartSimulation(ctx, sim.MaxRate); !started || err != nil {
+		t.Fatalf("start = %v, %v", started, err)
+	}
+	store.failWrites.Store(true) // the simulator gives up after repeated database errors
+	deadline := time.Now().Add(20 * time.Second)
+	for p.SimStats().Running {
+		if time.Now().After(deadline) {
+			t.Fatal("the simulator never gave up")
 		}
-		return p.StartSimulation(context.Background(), 3)
-	})
-	if err := p.Setup(context.Background(), creds); err != nil {
-		t.Fatal(err)
+		time.Sleep(10 * time.Millisecond)
 	}
-	if !p.SimStats().Running {
-		t.Error("setup stopped a simulator the operator restarted")
+	if running, _ := state.Running(ctx); !running {
+		t.Fatal("the record was released by the engine's end: the test no longer shows a stale claim")
+	}
+	store.failWrites.Store(false)
+	if started, err := p.StartSimulation(ctx, 5); !started || err != nil {
+		t.Fatalf("start after the engine ended = %v, %v: the demo would need a new task", started, err)
+	}
+}
+
+func TestClosingRecordsThatTheSimulationStopped(t *testing.T) {
+	p, _, state := simRig(t)
+	ctx := context.Background()
+	_, _ = p.StartSimulation(ctx, 5)
+	p.Close()
+	if running, _ := state.Running(ctx); running {
+		t.Error("a closed pipeline left the simulation recorded as running")
 	}
 }
 
@@ -295,8 +591,11 @@ func TestSetupRejectsConcurrentRunsAndBadCredentials(t *testing.T) {
 
 func TestSimulatorNeedsSetup(t *testing.T) {
 	p := New(fakeDeps(&recorder{}), slog.New(slog.DiscardHandler), nil, nil)
-	if err := p.StartSimulation(context.Background(), 1); !errors.Is(err, ErrNotReady) {
+	if _, err := p.StartSimulation(context.Background(), 1); !errors.Is(err, ErrNotReady) {
 		t.Fatalf("StartSimulation() = %v, want ErrNotReady", err)
+	}
+	if _, err := p.StopSimulation(); !errors.Is(err, ErrNotReady) {
+		t.Fatalf("StopSimulation() = %v, want ErrNotReady", err)
 	}
 }
 
@@ -326,27 +625,6 @@ func TestCloseDuringSetupStartsNothingNew(t *testing.T) {
 	}
 	if p.SimStats().Running {
 		t.Fatal("simulator started after Close")
-	}
-}
-
-func TestSetupReusesOperatorRate(t *testing.T) {
-	p := New(fakeDeps(&recorder{}), slog.New(slog.DiscardHandler), nil, nil)
-	defer p.Close()
-	ctx := context.Background()
-	if err := p.Setup(ctx, creds); err != nil {
-		t.Fatal(err)
-	}
-	if err := p.SetRate(25); err != nil {
-		t.Fatal(err)
-	}
-	if err := p.StopSimulation(); err != nil {
-		t.Fatal(err)
-	}
-	if err := p.Setup(ctx, creds); err != nil {
-		t.Fatal(err)
-	}
-	if got := p.SimStats().Rate; got != 25 {
-		t.Fatalf("rate after re-running setup = %v, want 25", got)
 	}
 }
 
@@ -608,4 +886,196 @@ func TestSetupAgainKeepsTheFirstConsoleAndConnection(t *testing.T) {
 	if _, err := p.Console(); !errors.Is(err, ErrClosed) {
 		t.Fatalf("Console() after Close = %v, want ErrClosed", err)
 	}
+}
+
+// gatedState is a simulation state store whose Claim, or Release, waits on a gate and ignores its
+// context, as a call stuck below the SDK would.
+type gatedState struct {
+	*simstate.Memory
+	claimGate, releaseGate chan struct{}
+	claiming               chan struct{}
+}
+
+func (g *gatedState) Claim(ctx context.Context) (bool, error) {
+	if g.claimGate != nil {
+		g.claiming <- struct{}{}
+		<-g.claimGate
+	}
+	return g.Memory.Claim(ctx)
+}
+
+// Release waits for its gate, and gives up when its context ends, as the DynamoDB store's calls do.
+func (g *gatedState) Release(ctx context.Context) error {
+	if g.releaseGate != nil {
+		select {
+		case <-g.releaseGate:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return g.Memory.Release(ctx)
+}
+
+// stopWithin runs a stop and fails the test if it takes longer than d.
+func stopWithin(t *testing.T, p *Pipeline, d time.Duration) (bool, error) {
+	t.Helper()
+	type result struct {
+		was bool
+		err error
+	}
+	done := make(chan result, 1)
+	go func() { was, err := p.StopSimulation(); done <- result{was, err} }()
+	select {
+	case r := <-done:
+		return r.was, r.err
+	case <-time.After(d):
+		t.Fatalf("a stop took longer than %v: it waited behind the start in flight", d)
+		return false, nil
+	}
+}
+
+func TestAStopDoesNotWaitBehindAStartThatIsStillLoading(t *testing.T) {
+	p, store, state := simRig(t)
+	store.loaded = make(chan struct{}, 1)
+	store.hangLoad.Store(true)
+	started := make(chan error, 1)
+	go func() { _, err := p.StartSimulation(context.Background(), 5); started <- err }()
+	<-store.loaded // the engine is reading the database, which takes as long as it takes
+
+	was, err := stopWithin(t, p, 3*time.Second)
+	if !was || err != nil {
+		t.Errorf("stop = %v, %v: a start in flight is something stopped", was, err)
+	}
+	select {
+	case err := <-started:
+		if !errors.Is(err, ErrStartCancelled) {
+			t.Errorf("the start ended with %v, want ErrStartCancelled", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the start was not cancelled by the stop")
+	}
+	if p.SimStats().Running {
+		t.Error("the engine started after the stop")
+	}
+	if running, _ := state.Running(context.Background()); running {
+		t.Error("the stop left the claim held")
+	}
+	store.hangLoad.Store(false)
+	if ok, err := p.StartSimulation(context.Background(), 5); !ok || err != nil {
+		t.Errorf("a start after the cancelled one = %v, %v", ok, err)
+	}
+}
+
+func TestAStopCancelsAStartThatIsStillClaiming(t *testing.T) {
+	store, state := &tableStore{}, &gatedState{Memory: simstate.NewMemory(), claiming: make(chan struct{}, 1)}
+	deps := fakeDeps(&recorder{})
+	deps.PrepareDB = func(context.Context, compose.MySQLSecrets) (Database, error) {
+		return Database{Store: store, Closer: closerFunc(func() error { return nil })}, nil
+	}
+	deps.SimState = state // setup claims nothing, so the gate is set only for the start
+	p := New(deps, slog.New(slog.DiscardHandler), nil, nil)
+	t.Cleanup(p.Close)
+	if err := p.Setup(context.Background(), creds); err != nil {
+		t.Fatal(err)
+	}
+	state.claimGate = make(chan struct{})
+	started := make(chan error, 1)
+	go func() { _, err := p.StartSimulation(context.Background(), 5); started <- err }()
+	<-state.claiming // the claim is in flight, and stuck
+
+	// A stop must not wait for it, even though the call below ignores its context.
+	old := stopLockWait
+	stopLockWait = 50 * time.Millisecond
+	t.Cleanup(func() { stopLockWait = old })
+	if was, err := stopWithin(t, p, 3*time.Second); !was || err != nil {
+		t.Errorf("stop = %v, %v", was, err)
+	}
+	// The claim answers late, and wins. The start finds it was cancelled, gives the claim back and starts nothing.
+	close(state.claimGate)
+	select {
+	case err := <-started:
+		if !errors.Is(err, ErrStartCancelled) {
+			t.Errorf("the start ended with %v, want ErrStartCancelled", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the start never ended")
+	}
+	if p.SimStats().Running {
+		t.Error("an engine started after the stop")
+	}
+	if running, _ := state.Running(context.Background()); running {
+		t.Error("the late claim was kept: nobody could start the simulator again")
+	}
+}
+
+func TestAStopThatCannotRecordItselfStillAnswersInTime(t *testing.T) {
+	// The engine stops first and the record comes second, so a record that hangs is reported and
+	// does not hold the stop for ever: it is bounded by the release timeout.
+	store := &tableStore{}
+	state := &gatedState{Memory: simstate.NewMemory()}
+	deps := fakeDeps(&recorder{})
+	deps.PrepareDB = func(context.Context, compose.MySQLSecrets) (Database, error) {
+		return Database{Store: store, Closer: closerFunc(func() error { return nil })}, nil
+	}
+	deps.SimState = state
+	p := New(deps, slog.New(slog.DiscardHandler), nil, nil)
+	t.Cleanup(p.Close)
+	if err := p.Setup(context.Background(), creds); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = p.StartSimulation(context.Background(), 5)
+	state.releaseGate = make(chan struct{})
+	t.Cleanup(func() { close(state.releaseGate) })
+	was, err := stopWithin(t, p, 8*time.Second)
+	if !was || !errors.Is(err, ErrStateNotRecorded) {
+		t.Errorf("stop = %v, %v, want it reported as not recorded", was, err)
+	}
+	if p.SimStats().Running {
+		t.Error("the engine kept running")
+	}
+}
+
+func TestAClaimWhoseAnswerWasLostIsRecoveredByTheNextStart(t *testing.T) {
+	// The claim commits, and the reply is lost: the caller sees an error, and the table says
+	// running with no engine to match.
+	lossy := &lossyState{Memory: simstate.NewMemory(), loseNext: true}
+	deps := fakeDeps(&recorder{})
+	deps.SimState = lossy
+	p := New(deps, slog.New(slog.DiscardHandler), nil, nil)
+	t.Cleanup(p.Close)
+	if err := p.Setup(context.Background(), creds); err != nil {
+		t.Fatal(err)
+	}
+	started, err := p.StartSimulation(context.Background(), 5)
+	if started || !errors.Is(err, ErrStateUnavailable) {
+		t.Fatalf("the start with a lost reply = %v, %v, want ErrStateUnavailable", started, err)
+	}
+	if running, _ := lossy.Running(context.Background()); !running {
+		t.Fatal("the fake did not commit the claim: the test is not showing a lost reply")
+	}
+	if p.SimStats().Running {
+		t.Fatal("an engine started on a claim that was not answered")
+	}
+	// The next start finds the record running and no engine here, resets it and claims again.
+	if started, err := p.StartSimulation(context.Background(), 5); !started || err != nil {
+		t.Fatalf("the next start = %v, %v: a lost reply would block starts until the task is replaced", started, err)
+	}
+	if !p.SimStats().Running {
+		t.Error("the engine is not running after the recovered start")
+	}
+}
+
+// lossyState commits a claim and then fails, once.
+type lossyState struct {
+	*simstate.Memory
+	loseNext bool
+}
+
+func (l *lossyState) Claim(ctx context.Context) (bool, error) {
+	won, err := l.Memory.Claim(ctx)
+	if l.loseNext && won {
+		l.loseNext = false
+		return false, errors.New("read tcp: connection reset by peer")
+	}
+	return won, err
 }

@@ -67,3 +67,27 @@ func TestTeeHandlerRespectsLevel(t *testing.T) {
 		t.Fatalf("got %+v, want only the warning", got)
 	}
 }
+
+func TestProcessOnlyKeepsARecordOutOfTheUIAndInTheProcessLog(t *testing.T) {
+	var buf bytes.Buffer
+	var got []Entry
+	tee := slog.New(NewTeeHandler(slog.NewTextHandler(&buf, nil), func(e Entry) { got = append(got, e) })).With("component", "x")
+
+	ProcessOnly(tee).Error("Cause", "error", "arn:aws:iam::123:role/secret-role")
+	if len(got) != 0 {
+		t.Fatalf("the UI received %d entries from a process-only logger: %+v", len(got), got)
+	}
+	if !strings.Contains(buf.String(), "arn:aws:iam::123:role/secret-role") || !strings.Contains(buf.String(), "component=x") {
+		t.Fatalf("the process log lost the record or the logger's attributes: %q", buf.String())
+	}
+	// The original still reaches both.
+	tee.Info("Visible")
+	if len(got) != 1 || !strings.Contains(buf.String(), "Visible") {
+		t.Fatalf("the tee stopped forwarding: %d entries, %q", len(got), buf.String())
+	}
+	// A logger that is not a tee is returned as it is.
+	plain := slog.New(slog.NewTextHandler(&buf, nil))
+	if ProcessOnly(plain) != plain {
+		t.Error("a plain logger was replaced")
+	}
+}

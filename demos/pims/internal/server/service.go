@@ -54,6 +54,17 @@ type Service struct {
 	log  *slog.Logger
 	pipe *pipeline.Pipeline
 	hub  *hub
+	// private logs to the process only. The activity log shows every record to everyone who can
+	// open the demo, so what must stay with the account's owner is logged here.
+	private *slog.Logger
+	// resources is the Resources page's list. The ids it is built from do not change, so it is
+	// made once, and a link left out for a bad id is warned about once.
+	resources []Resource
+	// links verifies signed access links. Nil is the legacy mode, where the link carries the
+	// access token itself.
+	links *LinkVerifier
+	// now is the clock the access gate uses; tests set it.
+	now func() time.Time
 
 	mu        sync.Mutex
 	ctx       context.Context
@@ -73,8 +84,19 @@ type Service struct {
 // New builds the service. base receives the log records, which also go to the UI.
 // mkDeps gets the logger so that the pipeline's own records reach the UI too.
 func New(cfg Config, base slog.Handler, mkDeps func(*slog.Logger) (pipeline.Deps, error)) (*Service, error) {
-	s := &Service{cfg: cfg, hub: newHub(), logs: newRing[logging.Entry](maxLogs)}
+	s := &Service{cfg: cfg, hub: newHub(), logs: newRing[logging.Entry](maxLogs), now: time.Now}
+	if cfg.AccessPublicKey != "" {
+		// A key that is set and does not parse must stop the server: falling back to the
+		// legacy token would open a demo that was meant to take signed links only.
+		v, err := NewLinkVerifier(cfg.AccessPublicKey, cfg.LaunchpadAud)
+		if err != nil {
+			return nil, fmt.Errorf("access public key: %w", err)
+		}
+		s.links = v
+	}
 	s.log = slog.New(logging.NewTeeHandler(base, s.onLog))
+	s.private = logging.ProcessOnly(s.log)
+	s.resources = consoleLinks(cfg.Outputs, s.log)
 	deps, err := mkDeps(s.log)
 	if err != nil {
 		return nil, err
@@ -259,11 +281,13 @@ func (s *Service) State() State {
 	return st
 }
 
-// StartSimulation starts the simulator at rate events per second.
-func (s *Service) StartSimulation(rate float64) error {
+// StartSimulation starts the simulator at rate events per second, and reports whether this
+// call did. A second start while one runs is not an error: it starts nothing, changes
+// nothing, and says false.
+func (s *Service) StartSimulation(rate float64) (bool, error) {
 	ctx, err := s.context()
 	if err != nil {
-		return err
+		return false, err
 	}
 	return s.pipe.StartSimulation(ctx, rate)
 }
@@ -271,8 +295,9 @@ func (s *Service) StartSimulation(rate float64) error {
 // SetRate changes the simulator's event rate.
 func (s *Service) SetRate(rate float64) error { return s.pipe.SetRate(rate) }
 
-// StopSimulation stops the simulator.
-func (s *Service) StopSimulation() error { return s.pipe.StopSimulation() }
+// StopSimulation stops the simulator and records that it stopped, and reports whether one was
+// running. It is the one stop: the Stop button and Launchpad's control hook both come here.
+func (s *Service) StopSimulation() (bool, error) { return s.pipe.StopSimulation() }
 
 // RunQuery runs sql in the DuckDB container.
 func (s *Service) RunQuery(sql string) (query.Result, error) {

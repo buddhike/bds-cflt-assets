@@ -18,6 +18,9 @@ import (
 	"sync"
 	"time"
 
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+
 	"pims/internal/compose"
 	"pims/internal/config"
 	"pims/internal/connector"
@@ -29,6 +32,7 @@ import (
 	"pims/internal/retry"
 	"pims/internal/schema"
 	"pims/internal/sim"
+	"pims/internal/simstate"
 	"pims/internal/tableflow"
 	"pims/internal/terraform"
 )
@@ -72,8 +76,14 @@ func NewDeps(cfg Config, log *slog.Logger) (pipeline.Deps, error) {
 
 	generation := newGenerationSource(log)
 
+	state, err := newStateStore(cfg)
+	if err != nil {
+		return pipeline.Deps{}, err
+	}
+
 	return pipeline.Deps{
 		Titles:      Titles,
+		SimState:    state,
 		CheckDocker: func(context.Context) error { return nil }, // LoadConfig checked everything
 		Provision: func(ctx context.Context, _ config.Credentials, o terraform.ApplyOptions) (terraform.Outputs, error) {
 			out := cfg.Outputs
@@ -156,6 +166,17 @@ func NewDeps(cfg Config, log *slog.Logger) (pipeline.Deps, error) {
 		},
 		PollInterval: latency.DefaultInterval,
 	}, nil
+}
+
+// newStateStore opens the instance's simulation state table. The task's role is the only
+// credential, and it allows this one table. Nothing is called here: a table that cannot be
+// reached is found when a start needs it, and fails that start.
+func newStateStore(cfg Config) (simstate.Store, error) {
+	awsCfg, err := awsconfig.LoadDefaultConfig(context.Background(), awsconfig.WithRegion(cfg.AWSRegion))
+	if err != nil {
+		return nil, fmt.Errorf("load the AWS configuration: %w", err)
+	}
+	return &simstate.Dynamo{API: dynamodb.NewFromConfig(awsCfg), Table: cfg.StateTable}, nil
 }
 
 // Credentials are what Setup is called with: the Cloud API key, for the Metrics API.

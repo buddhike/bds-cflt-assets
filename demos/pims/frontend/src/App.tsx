@@ -1,14 +1,18 @@
-import {useCallback, useEffect, useState} from 'react';
+import {useCallback, useEffect, useRef, useState} from 'react';
 import {api, AppState, errorText, LatencyResult, LogEntry, Step} from './api';
-import {ConsolePanel} from './components/console/ConsolePanel';
+import {ConsoleFlow, ConsolePanel} from './components/console/ConsolePanel';
+import {Icon} from './components/Icon';
 import {Page} from './components/Page';
 import {QueryPanel} from './components/QueryPanel';
+import {ResourcesPanel} from './components/ResourcesPanel';
 import {SimulatePanel} from './components/SimulatePanel';
 import {PageId, SidePanel, SideSection} from './components/SidePanel';
 import {StatusBar} from './components/StatusBar';
 import {Logo} from './components/Logo';
 import {Notice} from './components/Notice';
 import {events} from './api';
+import {GuideHandle, startGuide} from './guide';
+import {pimsTour} from './tour';
 
 const MAX_LOGS = 500;
 const NO_LATENCY: LatencyResult = {event: null, processing: null};
@@ -21,6 +25,13 @@ export default function App() {
   // The console is where the operator lands.
   const [page, setPage] = useState<PageId>('console');
   const [side, setSide] = useState<SideSection | null>(null);
+  // The console's tab is owned here so the Narrate tour can open one the way a click does.
+  const [consoleFlow, setConsoleFlow] = useState<ConsoleFlow>('new-patient');
+  const [touring, setTouring] = useState(false);
+  const tour = useRef<GuideHandle | null>(null);
+  const narrateButton = useRef<HTMLButtonElement>(null);
+  // The tour asks whether setup is done from outside React's render, so it reads the latest answer here.
+  const setupDone = useRef(false);
 
   const refresh = useCallback(async () => {
     const s = await api.getState();
@@ -44,6 +55,26 @@ export default function App() {
     return () => offs.forEach((off) => off());
   }, [refresh]);
 
+  useEffect(() => {
+    setupDone.current = !!state && !state.busy && state.steps.length > 0 && state.steps.every((s) => s.status === 'done');
+  }, [state]);
+  // Leaving the page ends a tour that is running, without marking it seen.
+  useEffect(() => () => tour.current?.stop(), []);
+
+  // Narrate starts the tour, and ends it if one is running. It never starts by itself.
+  function narrate() {
+    if (tour.current?.active) {
+      tour.current.stop();
+      setTouring(false);
+      return;
+    }
+    setTouring(true);
+    tour.current = startGuide(
+      pimsTour({page: setPage, flow: setConsoleFlow, side: setSide, ready: () => setupDone.current}),
+      {key: 'pims.narrate', launcher: narrateButton.current, onEnd: () => setTouring(false)},
+    );
+  }
+
   async function run(fn: () => Promise<void>) {
     setActionError('');
     try {
@@ -60,9 +91,6 @@ export default function App() {
   const schemaReady = state.steps.find((s) => s.id === 'schema')?.status === 'done' || state.sim.running || state.sim.events > 0;
   // Queries run in the DuckDB container, which setup starts.
   const queryReady = state.steps.find((s) => s.id === 'services')?.status === 'done';
-  // Setup runs the simulator only until every topic has a first record, and stops it itself.
-  const stepStatus = (id: string) => state.steps.find((s) => s.id === id)?.status;
-  const seeding = state.sim.running && stepStatus('simulate') === 'done' && (stepStatus('schemas') === 'pending' || stepStatus('schemas') === 'running');
   const setupFailed = state.steps.some((s) => s.status === 'failed');
   const errorCount = logs.filter((l) => l.level.toUpperCase() === 'ERROR').length;
   const warnCount = logs.filter((l) => l.level.toUpperCase() === 'WARN').length;
@@ -79,6 +107,9 @@ export default function App() {
         </h1>
         {busy && <span className="pill busy">Setting up…</span>}
         <span className="spacer"/>
+        <button ref={narrateButton} className="guide-launch" aria-pressed={touring} onClick={narrate}>
+          <Icon name="help"/> Narrate
+        </button>
         <div className="who">
           {!busy && setupFailed && <button className="primary sm" onClick={() => run(api.setup)}>Retry setup</button>}
         </div>
@@ -100,13 +131,16 @@ export default function App() {
         />
         <main className="main">
           <Page id="console" current={page} card>
-            <ConsolePanel ready={schemaReady} providers={state.providers ?? []}/>
+            <ConsolePanel ready={schemaReady} providers={state.providers ?? []} flow={consoleFlow} onFlow={setConsoleFlow}/>
+          </Page>
+          <Page id="resources" current={page} card>
+            <ResourcesPanel/>
           </Page>
           <Page id="duckdb" current={page}>
             <QueryPanel info={state.query ?? {}} ready={queryReady} active={page === 'duckdb'}/>
           </Page>
           <Page id="simulate" current={page} card>
-            <SimulatePanel sim={state.sim} limits={state.limits} ready={schemaReady} seeding={seeding}/>
+            <SimulatePanel sim={state.sim} limits={state.limits} ready={schemaReady}/>
           </Page>
         </main>
       </div>

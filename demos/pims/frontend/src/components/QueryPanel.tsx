@@ -24,6 +24,15 @@ function useElapsed(active: boolean): number {
   return secs;
 }
 
+/**
+ * The hook that puts SQL in the editor from outside the panel, since there is no API for it: dispatch
+ * this event on `window` with `detail: {sql}`. The SQL may use the ready-made queries' `{patients}`,
+ * `{appointments}` and `{visits}` placeholders, which are filled in with this session's table
+ * names. The editor then holds it as the operator's own text (a change of table names no longer
+ * replaces it) and nothing runs until they press Run. The guided tour uses it (see ../tour.ts).
+ */
+export const SET_QUERY_EVENT = 'pims:set-query';
+
 const SCHEMA_OPEN_KEY = 'pims.schema.open';
 
 /** useSchemaOpen remembers whether the schema helper is showing; it starts open. */
@@ -86,6 +95,17 @@ export function QueryPanel({info, ready, active}: Props) {
     if (!edited) setText(sqlFor(pick));
   }, [sqlFor, pick, edited]);
 
+  useEffect(() => {
+    const onSetQuery = (e: Event) => {
+      const sql = (e as CustomEvent<{sql?: unknown}>).detail?.sql;
+      if (typeof sql !== 'string' || sql.trim() === '') return;
+      setText(renderSql(sql, (t) => qualifiedName(info, t)));
+      setEdited(true);
+    };
+    window.addEventListener(SET_QUERY_EVENT, onSetQuery);
+    return () => window.removeEventListener(SET_QUERY_EVENT, onSetQuery);
+  }, [info.catalog, info.namespace]);
+
   function choose(i: number) {
     setPick(i);
     setEdited(false);
@@ -124,7 +144,7 @@ export function QueryPanel({info, ready, active}: Props) {
           <button aria-pressed={schemaOpen} aria-controls="schema-panel" onClick={() => setSchemaOpen(!schemaOpen)}>
             Tables
           </button>
-          <button className="primary" disabled={!canRun} onClick={run} title={ready ? undefined : 'Set up the demo first'}>
+          <button className="primary" disabled={!canRun} onClick={run} title={ready ? undefined : 'Set up the demo first'} data-tour="query-run">
             {running ? `Running… ${elapsed}s` : selected.trim() ? 'Run selection' : 'Run'}
           </button>
         </div>
@@ -135,7 +155,7 @@ export function QueryPanel({info, ready, active}: Props) {
           <div className="query-pick" ref={carousel}>
             <QueryCarousel queries={SAMPLE_QUERIES} index={pick} onChange={choose} active={active}/>
           </div>
-          <div className="query-editor" style={{height: split.size}}>
+          <div className="query-editor" style={{height: split.size}} data-tour="query-editor">
             <SqlEditor
               handle={editor}
               value={text}

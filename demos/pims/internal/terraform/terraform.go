@@ -7,14 +7,16 @@ import "log/slog"
 
 // Outputs are the values PIMS needs from the provisioned resources.
 type Outputs struct {
-	AWSRegion                string   `json:"aws_region"`
-	OrganizationID           string   `json:"organization_id"`
-	EnvironmentID            string   `json:"environment_id"`
-	KafkaClusterID           string   `json:"kafka_cluster_id"`
-	KafkaBootstrap           string   `json:"kafka_bootstrap"`
-	KafkaAPIKey              string   `json:"kafka_api_key"`
-	KafkaAPISecret           string   `json:"kafka_api_secret"`
-	SchemaRegistryURL        string   `json:"schema_registry_url"`
+	AWSRegion         string `json:"aws_region"`
+	OrganizationID    string `json:"organization_id"`
+	EnvironmentID     string `json:"environment_id"`
+	KafkaClusterID    string `json:"kafka_cluster_id"`
+	KafkaBootstrap    string `json:"kafka_bootstrap"`
+	KafkaAPIKey       string `json:"kafka_api_key"`
+	KafkaAPISecret    string `json:"kafka_api_secret"`
+	SchemaRegistryURL string `json:"schema_registry_url"`
+	// SchemaRegistryClusterID is the lsrc- id of the environment's Schema Registry.
+	SchemaRegistryClusterID  string   `json:"schema_registry_cluster_id"`
 	SchemaRegistryAPIKey     string   `json:"schema_registry_api_key"`
 	SchemaRegistryAPISecret  string   `json:"schema_registry_api_secret"`
 	TableflowAPIKey          string   `json:"tableflow_api_key"`

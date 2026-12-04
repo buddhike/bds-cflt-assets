@@ -13,7 +13,7 @@ locals {
   secret_arn = aws_secretsmanager_secret.pims.arn
   # A secret's JSON key as a container secret: <arn>:<key>::
   from_secret = { for k in [
-    "ACCESS_TOKEN", "AGENT_TOKEN", "CC_API_KEY", "CC_API_SECRET",
+    "ACCESS_TOKEN", "SHUTDOWN_TOKEN", "CONTROL_TOKEN", "AGENT_TOKEN", "CC_API_KEY", "CC_API_SECRET",
     "MYSQL_ROOT_PASSWORD", "MYSQL_APP_PASSWORD", "MYSQL_DEBEZIUM_PASSWORD",
     "KAFKA_API_KEY", "KAFKA_API_SECRET", "KAFKA_JAAS", "SR_API_KEY", "SR_API_SECRET", "SR_USER_INFO",
     "TABLEFLOW_API_KEY", "TABLEFLOW_API_SECRET",
@@ -90,11 +90,20 @@ locals {
     { name = "PIMS_KAFKA_CLUSTER_ID", value = confluent_kafka_cluster.pims.id },
     { name = "PIMS_KAFKA_BOOTSTRAP", value = local.kafka_bootstrap },
     { name = "PIMS_SCHEMA_REGISTRY_URL", value = data.confluent_schema_registry_cluster.pims.rest_endpoint },
+    { name = "PIMS_SCHEMA_REGISTRY_CLUSTER_ID", value = data.confluent_schema_registry_cluster.pims.id },
     { name = "PIMS_TABLEFLOW_CATALOG_ENDPOINT", value = "https://tableflow.${var.aws_region}.aws.confluent.cloud/iceberg/catalog/organizations/${data.confluent_organization.this.id}/environments/${confluent_environment.pims.id}" },
     { name = "PIMS_TOPICS", value = join(",", sort(tolist(local.tables))) },
+    # The instance's own table, where the simulation's running state is kept.
+    { name = "PIMS_STATE_TABLE", value = aws_dynamodb_table.state.name },
+    # Signed links. Empty is the legacy mode, so an empty value must stay empty here and never
+    # be given a default: a key that is set decides what opens the demo.
+    { name = "PIMS_ACCESS_PUBLIC_KEY", value = var.launchpad_access_public_key },
+    { name = "PIMS_LAUNCHPAD_AUD", value = "${var.launchpad_demo_id}/${var.launchpad_instance_id}" },
   ]
   app_secrets = [
     { name = "PIMS_ACCESS_TOKEN", valueFrom = local.from_secret["ACCESS_TOKEN"] },
+    { name = "PIMS_SHUTDOWN_TOKEN", valueFrom = local.from_secret["SHUTDOWN_TOKEN"] },
+    { name = "PIMS_CONTROL_TOKEN", valueFrom = local.from_secret["CONTROL_TOKEN"] },
     { name = "PIMS_AGENT_TOKEN", valueFrom = local.from_secret["AGENT_TOKEN"] },
     { name = "PIMS_CC_API_KEY", valueFrom = local.from_secret["CC_API_KEY"] },
     { name = "PIMS_CC_API_SECRET", valueFrom = local.from_secret["CC_API_SECRET"] },
@@ -149,6 +158,35 @@ resource "aws_iam_role_policy" "execution_secrets" {
   policy = data.aws_iam_policy_document.execution_secrets.json
 }
 
+# The task role is the app's one AWS permission: read and update the one item in its own state
+# table, and nothing else. The server calls only GetItem and UpdateItem (internal/simstate); the
+# standard for demos allows a subset of its three actions, so PutItem is not granted. The condition
+# limits the credential to the item the server uses, whose key is local.state_item_key
+# (simstate.ItemID), so even a stolen credential can touch nothing else in the table.
+#
+# ECS gives a task's role to every container in it, DuckDB's, which runs the operator's SQL,
+# among them: see docs/specs/launchpad.md, "The task role", which says what that exposes.
+resource "aws_iam_role" "task" {
+  name               = "${local.name}-task"
+  assume_role_policy = data.aws_iam_policy_document.ecs_tasks_assume.json
+}
+
+resource "aws_iam_role_policy" "task_state" {
+  name = "simulation-state"
+  role = aws_iam_role.task.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["dynamodb:GetItem", "dynamodb:UpdateItem"]
+      Resource = aws_dynamodb_table.state.arn
+      Condition = {
+        "ForAllValues:StringEquals" = { "dynamodb:LeadingKeys" = [local.state_item_key] }
+      }
+    }]
+  })
+}
+
 resource "aws_ecs_cluster" "pims" {
   name = local.name
 }
@@ -160,6 +198,7 @@ resource "aws_ecs_task_definition" "pims" {
   cpu                      = var.task_cpu
   memory                   = var.task_memory
   execution_role_arn       = aws_iam_role.execution.arn
+  task_role_arn            = aws_iam_role.task.arn
 
   # MySQL's data and DuckDB's spill space.
   ephemeral_storage {
@@ -251,7 +290,10 @@ resource "aws_ecs_service" "pims" {
   desired_count   = 1
   launch_type     = "FARGATE"
 
-  # Never two tasks: a second MySQL and a second connector would split the demo.
+  # Never two tasks: a second MySQL and a second connector would split the demo. The same two
+  # settings are what keeps to one simulation engine: the state table's claim is one task's
+  # (internal/simstate), and a second task would see the claim but not the other's engine.
+  # Do not raise deployment_maximum_percent or the minimum.
   deployment_minimum_healthy_percent = 0
   deployment_maximum_percent         = 100
   health_check_grace_period_seconds  = 300
@@ -278,5 +320,5 @@ resource "aws_ecs_service" "pims" {
   # Terraform goes on to wait for the schemas once the load balancer sees the app.
   wait_for_steady_state = true
 
-  depends_on = [aws_lb_listener.http, aws_secretsmanager_secret_version.pims, aws_iam_role_policy.execution_secrets]
+  depends_on = [aws_lb_listener.http, aws_secretsmanager_secret_version.pims, aws_iam_role_policy.execution_secrets, aws_iam_role_policy.task_state]
 }

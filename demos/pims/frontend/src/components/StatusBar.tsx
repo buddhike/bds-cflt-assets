@@ -61,7 +61,7 @@ export function StatusBar({steps, busy, region, errorCount, warnCount, onOpenLog
         </section>
       )}
 
-      <div className="statusbar">
+      <div className="statusbar" data-tour="status">
         <button className="quiet sm status-toggle" aria-expanded={open} aria-controls="status-drawer" onClick={() => setOpen(!open)}>
           <span className={`dot ${DOT[tone]}`} aria-hidden="true"/>
           <span className="status-text" role="status">{text}</span>

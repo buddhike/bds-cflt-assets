@@ -1,5 +1,6 @@
 import {FormEvent, useState} from 'react';
 import {clinic, errorText, Patient} from '../../api';
+import {emitGuideEvent} from '../../guide';
 import {Notice} from '../Notice';
 import {Field} from './Field';
 import {sentence} from './text';
@@ -23,7 +24,9 @@ export function MrnSearch({initial, onFound, onReset}: Props) {
     setError('');
     setPending(true);
     try {
-      onFound(await clinic.findPatient(mrn));
+      const patient = await clinic.findPatient(mrn);
+      onFound(patient);
+      emitGuideEvent('patient-found', {mrn: patient.mrn}); // the guided tour waits for this
     } catch (err) {
       onReset();
       setError(errorText(err));
@@ -34,7 +37,7 @@ export function MrnSearch({initial, onFound, onReset}: Props) {
 
   return (
     <>
-      <form className="mrn-search" onSubmit={find}>
+      <form className="mrn-search" onSubmit={find} data-tour="mrn-search">
         <Field label="Medical record number (MRN)">
           {(id) => (
             <input

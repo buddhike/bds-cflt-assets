@@ -130,9 +130,35 @@ export interface Appointment {
   updatedAt: string;
 }
 
+/**
+ * A Confluent Cloud object the demo made, and a link into the console for it. This is what
+ * GET /api/resources returns (internal/server/consolelinks.go). Confluent does not document its
+ * console addresses, so `verified` is false until someone has opened the pattern against a live
+ * console; the Resources page says so beside each link that is not.
+ */
+export interface Resource {
+  /** The heading it is listed under. */
+  group: string;
+  name: string;
+  kind: 'environment' | 'kafka-cluster' | 'topic' | 'tableflow' | 'schema-registry';
+  url: string;
+  /** What the link opens. Where there is no link to the thing itself it says which nearby page opens instead. */
+  description: string;
+  verified: boolean;
+}
+
+/** What starting the simulator answers: `started` is false when it was already running, and the call changed nothing. */
+export interface StartResult {
+  started: boolean;
+  running: boolean;
+}
+
 export interface AppState {
   awsRegion: string;
-  /** Launchpad runs the demo's life, so setup starts by itself and nothing here tears it down. */
+  /**
+   * Launchpad runs the demo's life, so setup starts by itself and nothing here tears it down. Setup
+   * runs no simulation: nothing but a person starts one.
+   */
   busy: '' | 'setup';
   lastError: string;
   steps: Step[];
@@ -167,10 +193,12 @@ async function http<T>(method: string, path: string, body?: unknown): Promise<T>
 export const api = {
   getState: () => http<AppState>('GET', '/api/state'),
   setup: async () => { await http('POST', '/api/setup'); },
-  startSimulation: async (rate: number) => { await http('POST', '/api/simulation/start', {rate}); },
+  /** Starts the simulator. A start that loses to one already running is answered 200 with `started: false`. */
+  startSimulation: (rate: number) => http<StartResult>('POST', '/api/simulation/start', {rate}),
   setRate: async (rate: number) => { await http('POST', '/api/simulation/rate', {rate}); },
   stopSimulation: async () => { await http('POST', '/api/simulation/stop'); },
   runQuery: (sql: string) => http<QueryResult>('POST', '/api/query', {sql}),
+  resources: () => http<Resource[]>('GET', '/api/resources'),
 };
 
 const patientPath = (mrn: string) => `/api/console/patients/${encodeURIComponent(mrn.trim())}`;

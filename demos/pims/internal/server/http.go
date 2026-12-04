@@ -40,7 +40,8 @@ func (s *Service) Handler(assets fs.FS) http.Handler {
 	mux.HandleFunc("GET /api/state", s.handleState)
 	mux.HandleFunc("GET /api/events", s.handleEvents)
 	mux.HandleFunc("POST /api/setup", s.handleSetup)
-	mux.HandleFunc("POST /api/simulation/start", s.handleRate(s.StartSimulation))
+	mux.HandleFunc("GET /api/resources", s.handleResources)
+	mux.HandleFunc("POST /api/simulation/start", s.handleStart)
 	mux.HandleFunc("POST /api/simulation/rate", s.handleRate(s.SetRate))
 	mux.HandleFunc("POST /api/simulation/stop", s.handleStop)
 	mux.HandleFunc("POST /api/query", s.handleQuery)
@@ -56,14 +57,15 @@ func (s *Service) Handler(assets fs.FS) http.Handler {
 	root := http.NewServeMux()
 	// The load balancer's health check carries no token.
 	root.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "ok") })
-	// Launchpad calls this before it destroys the demo. It has no browser session, so it
-	// signs in with the access token as a bearer token, and needs no CSRF header.
+	// Launchpad calls these two. Neither has a browser session: each signs in with a bearer
+	// token of its own (not the access token), and needs no CSRF header.
 	root.Handle("POST /shutdown", securityHeaders(http.HandlerFunc(s.handleShutdown)))
+	root.Handle("POST /control", securityHeaders(http.HandlerFunc(s.handleControl)))
 	root.Handle("/", securityHeaders(gate))
 	return root
 }
 
-// cookieValue is what the cookie holds: not the token, so the cookie is not a copy of the link.
+// cookieValue is what the legacy cookie holds: not the token, so the cookie is not a copy of the link.
 func cookieValue(token string) string {
 	sum := sha256.Sum256([]byte("pims-session:" + token))
 	return hex.EncodeToString(sum[:])
@@ -71,41 +73,102 @@ func cookieValue(token string) string {
 
 func equal(a, b string) bool { return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1 }
 
-// gate lets a request through only if it carries the access cookie. A request with the
-// token in its address is given the cookie and sent to the same page without the token,
-// so the token does not stay in the address bar, history or a Referer header.
+// legacyCookieLife is how long the cookie of the legacy mode lasts.
+const legacyCookieLife = 7 * 24 * 3600
+
+// sessionExpiry is the context key under which the gate leaves the expiry of a signed session.
+type sessionExpiry struct{}
+
+// session reports whether the request carries a good cookie. In the signed mode the cookie
+// has an expiry, checked here on every request and returned so a stream can end at it. In
+// the legacy mode it has none.
+func (s *Service) session(r *http.Request, legacy string) (exp time.Time, ok bool) {
+	c, err := r.Cookie(CookieName)
+	if err != nil {
+		return time.Time{}, false
+	}
+	if s.links == nil {
+		return time.Time{}, equal(c.Value, legacy)
+	}
+	return checkSessionCookie(s.cfg.AccessToken, c.Value, s.now())
+}
+
+// accept checks the ?access= parameter and makes the cookie it earns. With a public key set
+// the parameter must be a signed link, and the raw access token is refused. Without one it
+// must be the access token, as it always was.
+func (s *Service) accept(r *http.Request, param, legacy string) (*http.Cookie, bool) {
+	c := &http.Cookie{
+		Name:     CookieName,
+		Path:     "/",
+		HttpOnly: true,
+		// Lax, not Strict: the first visit is a click from another site (Launchpad), and a
+		// redirect chain that began there is cross-site, so a Strict cookie would not come
+		// back on the redirected request. Everything that changes state is a non-GET and
+		// needs the CSRF header as well.
+		SameSite: http.SameSiteLaxMode,
+		// Behind CloudFront the load balancer speaks plain HTTP, so the viewer's protocol
+		// arrives in CloudFront-Forwarded-Proto. Where neither header says HTTPS (a laptop),
+		// a Secure cookie would never come back.
+		Secure: viaHTTPS(r),
+	}
+	if s.links == nil {
+		if !equal(param, s.cfg.AccessToken) {
+			return nil, false
+		}
+		c.Value, c.MaxAge = legacy, legacyCookieLife
+		return c, true
+	}
+	now := s.now()
+	exp, err := s.links.Verify(param, now)
+	if err != nil {
+		return nil, false
+	}
+	c.Value, c.MaxAge = sessionCookie(s.cfg.AccessToken, exp), int(exp.Unix()-now.Unix())
+	return c, true
+}
+
+// gate lets a request through only if it carries the access cookie. A request with a good
+// link in its address is given the cookie and sent to the same page without the link, so
+// the link does not stay in the address bar, history or a Referer header.
+//
+// In the signed mode the link is looked at first: a valid link is redirected away even if the
+// browser already has a cookie, so a live link never stays in the address bar. A link that is
+// not valid beside a valid cookie is ignored, and the cookie serves the request. In the legacy
+// mode the cookie comes first, as it always did.
 func (s *Service) gate(next http.Handler) http.Handler {
-	want := cookieValue(s.cfg.AccessToken)
+	legacy := cookieValue(s.cfg.AccessToken)
+	signIn := func(w http.ResponseWriter, r *http.Request) bool {
+		param := r.URL.Query().Get(AccessParam)
+		if param == "" || r.Method != http.MethodGet {
+			return false
+		}
+		cookie, ok := s.accept(r, param, legacy)
+		if !ok {
+			return false
+		}
+		http.SetCookie(w, cookie)
+		q := r.URL.Query()
+		q.Del(AccessParam)
+		dest := url.URL{Path: r.URL.Path, RawQuery: q.Encode()}
+		http.Redirect(w, r, dest.String(), http.StatusSeeOther)
+		return true
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if c, err := r.Cookie(CookieName); err == nil && equal(c.Value, want) {
+		if s.links != nil && signIn(w, r) {
+			return
+		}
+		if exp, ok := s.session(r, legacy); ok {
 			if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Header.Get(CSRFHeader) != "1" {
 				writeError(w, http.StatusForbidden, errors.New("missing request header"))
 				return
 			}
+			if !exp.IsZero() {
+				r = r.WithContext(context.WithValue(r.Context(), sessionExpiry{}, exp))
+			}
 			next.ServeHTTP(w, r)
 			return
 		}
-		if token := r.URL.Query().Get(AccessParam); token != "" && equal(token, s.cfg.AccessToken) && r.Method == http.MethodGet {
-			http.SetCookie(w, &http.Cookie{
-				Name:     CookieName,
-				Value:    want,
-				Path:     "/",
-				HttpOnly: true,
-				// Lax, not Strict: the first visit is a click from another site (Launchpad), and a
-				// redirect chain that began there is cross-site, so a Strict cookie would not come
-				// back on the redirected request. Everything that changes state is a non-GET and
-				// needs the CSRF header as well.
-				SameSite: http.SameSiteLaxMode,
-				// Behind CloudFront the load balancer speaks plain HTTP, so the viewer's protocol
-				// arrives in CloudFront-Forwarded-Proto. Where neither header says HTTPS (a laptop),
-				// a Secure cookie would never come back.
-				Secure: viaHTTPS(r),
-				MaxAge: 7 * 24 * 3600,
-			})
-			q := r.URL.Query()
-			q.Del(AccessParam)
-			dest := url.URL{Path: r.URL.Path, RawQuery: q.Encode()}
-			http.Redirect(w, r, dest.String(), http.StatusSeeOther)
+		if s.links == nil && signIn(w, r) {
 			return
 		}
 		if strings.HasPrefix(r.URL.Path, "/api/") {
@@ -114,7 +177,7 @@ func (s *Service) gate(next http.Handler) http.Handler {
 		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusUnauthorized)
-		_, _ = io.WriteString(w, "PIMS needs the link Launchpad shows, which carries its access token.\n")
+		_, _ = io.WriteString(w, "PIMS needs the link Launchpad shows. Open it again from Launchpad.\n")
 	})
 }
 
@@ -122,11 +185,17 @@ func (s *Service) gate(next http.Handler) http.Handler {
 // otherwise cut it off and leave Launchpad guessing.
 const shutdownTimeout = 50 * time.Second
 
-func (s *Service) handleShutdown(w http.ResponseWriter, r *http.Request) {
+// bearerIs reports whether the request carries want as its bearer token, comparing in constant time.
+func bearerIs(r *http.Request, want string) bool {
 	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if !ok || !equal(token, s.cfg.AccessToken) {
+	return ok && want != "" && equal(token, want)
+}
+
+func (s *Service) handleShutdown(w http.ResponseWriter, r *http.Request) {
+	// The shutdown token, not the access token: the access token can be in a link people share.
+	if !bearerIs(r, s.cfg.ShutdownToken) {
 		w.Header().Set("WWW-Authenticate", "Bearer")
-		writeError(w, http.StatusUnauthorized, errors.New("the access token is required"))
+		writeError(w, http.StatusUnauthorized, errors.New("the shutdown token is required"))
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), shutdownTimeout)
@@ -182,8 +251,13 @@ func statusFor(err error) int {
 	switch {
 	case errors.Is(err, pipeline.ErrNotReady), errors.Is(err, ErrNotStarted):
 		return http.StatusConflict
-	case errors.Is(err, pipeline.ErrBusy), errors.Is(err, pipeline.ErrQueryBusy), errors.Is(err, sim.ErrAlreadyRunning):
+	case errors.Is(err, pipeline.ErrBusy), errors.Is(err, pipeline.ErrQueryBusy), errors.Is(err, sim.ErrAlreadyRunning), errors.Is(err, pipeline.ErrStartCancelled):
+		// ErrAlreadyRunning is what a start meets while setup's one-shot seed holds the
+		// generator, for a moment. A second start of a running simulation never gets here: it
+		// loses the claim first and is answered 200.
 		return http.StatusConflict
+	case errors.Is(err, pipeline.ErrStateUnavailable):
+		return http.StatusServiceUnavailable
 	case errors.Is(err, query.ErrEmpty), errors.Is(err, query.ErrDotCommand), errors.Is(err, query.ErrTooLarge):
 		return http.StatusBadRequest
 	}
@@ -218,8 +292,29 @@ func (s *Service) handleRate(fn func(float64) error) http.HandlerFunc {
 	}
 }
 
+// handleStart answers 200 whether or not this call started the simulator: started says which,
+// and running is true either way, since a loser lost to a simulation that is running.
+func (s *Service) handleStart(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Rate float64 `json:"rate"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	started, err := s.StartSimulation(body.Rate)
+	if err != nil {
+		writeError(w, statusFor(err), err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"started": started, "running": true})
+}
+
+func (s *Service) handleResources(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, s.resources)
+}
+
 func (s *Service) handleStop(w http.ResponseWriter, _ *http.Request) {
-	if err := s.StopSimulation(); err != nil {
+	if _, err := s.StopSimulation(); err != nil {
 		writeError(w, statusFor(err), err)
 		return
 	}
@@ -262,10 +357,20 @@ func (s *Service) handleEvents(w http.ResponseWriter, r *http.Request) {
 	rc := http.NewResponseController(w)
 	beat := time.NewTicker(heartbeatEvery)
 	defer beat.Stop()
+	// A signed session ends at its expiry, and so does the stream it opened: a stream that
+	// outlived its link would keep sending the demo's state to someone who no longer has it.
+	var expired <-chan time.Time
+	if exp, ok := r.Context().Value(sessionExpiry{}).(time.Time); ok {
+		t := time.NewTimer(exp.Sub(s.now()))
+		defer t.Stop()
+		expired = t.C
+	}
 	for {
 		_ = rc.SetWriteDeadline(time.Now().Add(heartbeatEvery + writeTimeout)) // unsupported on some writers: then no deadline
 		select {
 		case <-r.Context().Done():
+			return
+		case <-expired:
 			return
 		case <-beat.C:
 			if _, err := io.WriteString(w, ": ping\n\n"); err != nil {

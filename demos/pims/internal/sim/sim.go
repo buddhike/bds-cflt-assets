@@ -88,6 +88,8 @@ type Simulator struct {
 	log   *slog.Logger
 	gen   *generator
 	opTO  time.Duration
+	// loadTO bounds reading the database when a run or a seed begins.
+	loadTO time.Duration
 
 	limiter *rate.Limiter
 
@@ -106,6 +108,7 @@ func New(store Store, log *slog.Logger, seed uint64) *Simulator {
 		log:     log.With("component", "simulator"),
 		gen:     newGenerator(seed),
 		opTO:    5 * time.Second,
+		loadTO:  30 * time.Second,
 		limiter: rate.NewLimiter(rate.Limit(1), 1),
 		stats:   Stats{Rate: 1, ByKind: make(map[Kind]int64)},
 	}
@@ -133,14 +136,16 @@ func (s *Simulator) Start(ctx context.Context, eventsPerSec float64) error {
 	s.mu.Unlock()
 
 	m := newModel(time.Now().UTC())
-	lctx, cancel := context.WithTimeout(runCtx, 30*time.Second)
+	lctx, cancel := context.WithTimeout(runCtx, s.loadTO)
 	snap, err := s.store.Load(lctx, m.now)
 	cancel()
 	if err != nil {
 		s.mu.Lock()
 		s.started = false
 		s.cancel = nil
-		s.stats.LastError = err.Error()
+		if runCtx.Err() == nil { // not when a Stop cancelled the load: that is no failure of the database
+			s.stats.LastError = err.Error()
+		}
 		s.mu.Unlock()
 		stop()
 		close(done)

@@ -1,8 +1,8 @@
 // Package pipeline orchestrates the PIMS demo end to end: it provisions
 // Confluent Cloud, starts the local services, installs the schema,
-// registers Debezium, enables Tableflow and starts the monitor of Tableflow's
-// freshness metrics, reporting progress step by step. It also owns the
-// simulator.
+// registers Debezium, seeds one record per table, enables Tableflow and starts the
+// monitor of Tableflow's freshness metrics, reporting progress step by step. It also
+// owns the simulator, which nothing starts but a person.
 package pipeline
 
 import (
@@ -20,6 +20,7 @@ import (
 	"pims/internal/latency"
 	"pims/internal/query"
 	"pims/internal/sim"
+	"pims/internal/simstate"
 	"pims/internal/terraform"
 )
 
@@ -36,10 +37,22 @@ var ErrQueryBusy = errors.New("a query is already running")
 // ErrClosed is returned once the pipeline is closed.
 var ErrClosed = errors.New("pipeline is shutting down")
 
-// DefaultRate is the event rate the simulator runs at during setup. Some
-// rows must exist before Debezium registers the topic schemas, and
-// Tableflow can only be enabled once they do. Setup stops the simulator again
-// once they do: after setup it is off until the operator starts it.
+// ErrStateUnavailable is returned when a start cannot record itself in the instance's
+// simulation state table. The simulator is not started: without the record two people could
+// each start one. The text is fixed on purpose: the cause is an AWS error, which names the role,
+// the account and the table, so the store logs it privately and it never reaches an answer or
+// the UI's log panel.
+var ErrStateUnavailable = errors.New("the simulator was not started: the simulation state table could not be reached")
+
+// ErrStartCancelled is returned by a start that a stop cancelled while it was claiming or while the
+// engine was still reading the database. Nothing was started, and the claim is given back.
+var ErrStartCancelled = errors.New("the start was cancelled by a stop")
+
+// ErrStateNotRecorded is returned when a stop stopped the engine but could not write that to the
+// state table. The cost has stopped. The text is fixed, for the reason above.
+var ErrStateNotRecorded = errors.New("the simulator stopped, but the stop could not be recorded in the state table")
+
+// DefaultRate is the event rate the Simulate page offers. Nothing runs until a person starts it.
 const DefaultRate = 2.0
 
 // StepID identifies a setup step.
@@ -52,7 +65,7 @@ const (
 	StepServices  StepID = "services"
 	StepSchema    StepID = "schema"
 	StepConnector StepID = "connector"
-	StepSimulate  StepID = "simulate"
+	StepSeed      StepID = "seed"
 	StepSchemas   StepID = "schemas"
 	StepTableflow StepID = "tableflow"
 	StepLatency   StepID = "latency"
@@ -68,7 +81,7 @@ var Steps = []struct {
 	{StepServices, "Start MySQL, Kafka Connect and DuckDB"},
 	{StepSchema, "Install MySQL schema"},
 	{StepConnector, "Start Debezium connector"},
-	{StepSimulate, "Run simulator to seed the topics"},
+	{StepSeed, "Write one record to each table"},
 	{StepSchemas, "Wait for topic schemas"},
 	{StepTableflow, "Enable Tableflow"},
 	{StepLatency, "Start Tableflow metrics monitor"},
@@ -122,8 +135,11 @@ type Deps struct {
 	// Tableflow catalog attached when out says Tableflow is enabled.
 	RunQuery     func(ctx context.Context, out terraform.Outputs, sql string) (query.Result, error)
 	PollInterval time.Duration
-	// Seed seeds the simulator; zero picks a time-based seed.
+	// Seed seeds the simulator's generator; zero picks a time-based seed.
 	Seed uint64
+	// SimState records whether a simulation runs, so one start wins and the rest are told.
+	// Nil keeps the record in the process, which is all a single task needs.
+	SimState simstate.Store
 	// Titles replaces the display title of a step. The defaults name steps that
 	// run Docker and Terraform; the server overrides them for the ECS task,
 	// where Launchpad and the task provide those.
@@ -151,23 +167,23 @@ type Pipeline struct {
 	// closed is set by Close so nothing new (simulator, monitor, connection)
 	// starts while resources are being released.
 	closed bool
-	// rate is the last event rate requested, reused when setup restarts
-	// the simulator.
-	rate float64
-	// seeding is true while the simulator runs only because setup started it,
-	// to give every topic its first record. Setup stops it once they have one.
-	// Any other start of the simulator, and any stop, ends the claim.
-	seeding bool
-	// simMu orders starting the simulator with the claim on it, and checking
-	// the claim with stopping it, so an operator's restart is never mistaken
-	// for setup's run. It is taken before mu, never after.
+	// simMu orders a start (the claim, then the engine, then undoing the claim if the
+	// engine fails) with a stop (the engine, then the record), so the record and the
+	// engine never disagree for longer than one call. It is taken before mu, never after.
+	// A stop does not wait for it for long: see StopSimulation.
 	simMu sync.Mutex
+	// starting abandons the claim of the start in flight, if there is one. A stop calls it,
+	// and the engine's own Stop cancels a load. Guarded by mu.
+	starting context.CancelFunc
 }
 
 // New returns a Pipeline. onStep and onLatency are called from background
 // goroutines and must not block.
 func New(deps Deps, log *slog.Logger, onStep func(StepState), onLatency func(latency.Result)) *Pipeline {
-	p := &Pipeline{deps: deps, log: log.With("component", "pipeline"), onStep: onStep, onLatency: onLatency, rate: DefaultRate}
+	if deps.SimState == nil {
+		deps.SimState = simstate.NewMemory()
+	}
+	p := &Pipeline{deps: deps, log: log.With("component", "pipeline"), onStep: onStep, onLatency: onLatency}
 	p.resetSteps()
 	return p
 }
@@ -289,33 +305,30 @@ func (p *Pipeline) Setup(ctx context.Context, creds config.Credentials) error {
 			if err != nil {
 				return "", err
 			}
+			// A simulation can only be started once the store is attached, so this is
+			// the moment, once per task, that nothing can have claimed the record yet.
+			p.mu.Lock()
+			first := p.sim == nil
+			p.mu.Unlock()
+			if first {
+				if err := p.ResetSimulationState(ctx); err != nil {
+					// Not fatal: a start that finds a stale record resets it itself, and one
+					// that cannot reach the table fails with the reason.
+					p.log.Warn("Could not reset the simulation state", "error", err)
+				}
+			}
 			if err := p.attachStore(db); err != nil {
 				return "", err
 			}
 			return "patients, appointments, visits", nil
 		}},
 		{StepConnector, func() (string, error) { return "", p.deps.StartCDC(ctx, out, secrets) }},
-		{StepSimulate, func() (string, error) {
-			// Debezium registers a topic's schema with its first record, so
-			// data must flow before Tableflow can be enabled.
-			p.mu.Lock()
-			rate := p.rate
-			p.mu.Unlock()
-			err := p.startSimulation(ctx, rate, true)
-			if errors.Is(err, sim.ErrAlreadyRunning) {
-				return "Already running", nil
-			}
-			return fmt.Sprintf("%g events/sec until every topic has data", rate), err
+		{StepSeed, func() (string, error) {
+			// Debezium registers a topic's schema with its first record, so each table
+			// gets one before Tableflow is enabled. This is not a simulation.
+			return p.seed(ctx)
 		}},
-		{StepSchemas, func() (string, error) {
-			if err := p.deps.WaitSchemas(ctx, out); err != nil {
-				return "", err
-			}
-			if p.stopSeeding() {
-				return "Simulator stopped", nil
-			}
-			return "", nil
-		}},
+		{StepSchemas, func() (string, error) { return "", p.deps.WaitSchemas(ctx, out) }},
 		{StepTableflow, func() (string, error) {
 			o, err := p.deps.Provision(ctx, creds, terraform.ApplyOptions{EnableTableflow: true})
 			if err == nil {
@@ -359,6 +372,9 @@ func (p *Pipeline) attachStore(db Database) error {
 		seed = uint64(time.Now().UnixNano())
 	}
 	p.sim = sim.New(db.Store, p.log, seed)
+	// Setup starts nothing, so the rate the Simulate page opens at is the default, not the
+	// simulator's own zero value. A start sets its own.
+	p.sim.SetRate(DefaultRate)
 	p.dbCloser = db.Closer
 	p.console = db.Console
 	return nil
@@ -429,55 +445,137 @@ func (p *Pipeline) Console() (console.Service, error) {
 	return p.console, nil
 }
 
-// StartSimulation starts generating events at rate events per second. The
-// simulation runs until StopSimulation or Close, independent of
-// ctx's lifetime beyond startup.
-func (p *Pipeline) StartSimulation(ctx context.Context, rate float64) error {
-	return p.startSimulation(ctx, rate, false)
+// seed writes the one record each table needs before Tableflow can be enabled. It never
+// touches the simulation's state: it does not claim, and it counts nothing.
+func (p *Pipeline) seed(ctx context.Context) (string, error) {
+	s, err := p.simulator()
+	if err != nil {
+		return "", err
+	}
+	res, err := s.Seed(ctx)
+	switch {
+	case errors.Is(err, sim.ErrAlreadyRunning):
+		// A person started the simulator while setup was still going. It writes to every table.
+		return "The simulator is running and writes to the tables itself", nil
+	case err != nil:
+		return "", err
+	case res.Total() == 0:
+		return "Every table already had a record", nil
+	}
+	return fmt.Sprintf("%d patient, %d appointment, %d visit", res.Patients, res.Appointments, res.Visits), nil
 }
 
-// startSimulation starts the simulator. bySetup says setup is starting it only
-// to seed the topics, so setup stops it again; see stopSeeding.
-func (p *Pipeline) startSimulation(ctx context.Context, rate float64, bySetup bool) error {
+// StartSimulation starts generating events at rate events per second, and reports whether
+// this call did. The simulation runs until StopSimulation or Close, independent of ctx's
+// lifetime beyond startup.
+//
+// The start is claimed in the simulation state table first, and only the winner starts the
+// engine, so a second start, from another tab or another person, changes nothing: it
+// returns false and its rate is not applied. If the engine does not start, the claim is
+// given back. If the table cannot be reached the start fails (ErrStateUnavailable): the
+// instance never starts a load it could not record.
+func (p *Pipeline) StartSimulation(ctx context.Context, rate float64) (bool, error) {
 	p.simMu.Lock()
 	defer p.simMu.Unlock()
 	s, err := p.simulator()
 	if err != nil {
-		return err
+		return false, err
 	}
+	// The claim is made on a context a stop can cancel, and detached from the request's: the
+	// engine outlives the request, and a start that is waiting must not outlive a stop. (A stop
+	// cancels the engine's load itself, through the simulator.)
+	cctx, abandon := context.WithCancel(context.WithoutCancel(ctx))
 	p.mu.Lock()
-	p.rate = rate
+	p.starting = abandon
 	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		p.starting = nil
+		p.mu.Unlock()
+		abandon()
+	}()
+
+	store := p.deps.SimState
+	won, err := store.Claim(cctx)
+	if cctx.Err() == nil && err != nil {
+		return false, p.stateDown()
+	}
+	if cctx.Err() == nil && !won {
+		if s.Stats().Running {
+			return false, nil
+		}
+		// The record says a simulation runs and none does here: the engine ended by itself
+		// (after repeated database errors), a stop could not be recorded, or an earlier claim
+		// was made and its answer lost. Starts are serialised by simMu, so this is a stale
+		// record, not a start in flight.
+		p.log.Warn("The simulation state said running but no simulation is, so it was reset")
+		if err := store.Release(cctx); err != nil && cctx.Err() == nil {
+			return false, p.stateDown()
+		}
+		if won, err = store.Claim(cctx); err != nil && cctx.Err() == nil {
+			return false, p.stateDown()
+		}
+		if cctx.Err() == nil && !won {
+			return false, nil
+		}
+	}
+	// A stop that came while the claim was in flight: the claim may have gone through, whatever
+	// the call said, so give it back, and start nothing.
+	if cctx.Err() != nil {
+		p.release("Could not give the simulation claim back after a stop cancelled the start")
+		return false, ErrStartCancelled
+	}
 	// Detach from the caller's context: a request context ends when the
 	// request returns, but the simulation should keep running.
 	if err := s.Start(context.WithoutCancel(ctx), rate); err != nil {
-		return err
+		p.release("Could not give the simulation claim back after the simulator failed to start")
+		if cctx.Err() != nil {
+			return false, ErrStartCancelled // the stop cancelled the load
+		}
+		return false, err
 	}
-	p.mu.Lock()
-	p.seeding = bySetup
-	p.mu.Unlock()
-	return nil
+	return true, nil
 }
 
-// stopSeeding stops the simulator when setup started it only to seed the
-// topics, and reports whether it did. A simulator the operator started stays
-// running.
-func (p *Pipeline) stopSeeding() bool {
-	p.simMu.Lock()
-	defer p.simMu.Unlock()
-	p.mu.Lock()
-	seeding := p.seeding
-	p.seeding = false
-	p.mu.Unlock()
-	if !seeding {
-		return false
+// stateDown logs that the state table did not answer, in words that name no AWS resource, and
+// returns the error for the caller to hand on. The store has logged the cause, privately.
+func (p *Pipeline) stateDown() error {
+	p.log.Warn("The simulation state table did not answer")
+	return ErrStateUnavailable
+}
+
+// releaseTimeout bounds recording a stop on the way out, which nobody is waiting for. With the
+// engine's stop (at most an event's time limit) and stopLockWait it keeps a stop inside the 10
+// seconds Launchpad gives the control hook.
+const releaseTimeout = 2 * time.Second
+
+// stopLockWait (a variable for tests) is how long a stop waits for a start in flight to let go
+// of simMu before it goes on without it. The start has been told to stop by then, so it ends on
+// its own; the wait only keeps the two from interleaving when it ends at once.
+var stopLockWait = time.Second
+
+// release records that no simulation runs, as best it can: it is for paths that have
+// something else to report.
+func (p *Pipeline) release(failure string) {
+	ctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
+	defer cancel()
+	if err := p.deps.SimState.Release(ctx); err != nil {
+		p.log.Warn(failure) // the cause is the store's to log: it can name AWS resources
 	}
-	s, err := p.simulator()
+}
+
+// ResetSimulationState records that nothing runs. A task that has just started has no
+// simulation, so a record left running by the task before it is stale: the demo never
+// resumes a load nobody asked for.
+func (p *Pipeline) ResetSimulationState(ctx context.Context) error {
+	was, err := simstate.ResetStale(ctx, p.deps.SimState)
 	if err != nil {
-		return false
+		return p.stateDown()
 	}
-	s.Stop()
-	return true
+	if was {
+		p.log.Warn("A simulation was recorded as running by an earlier task and is now recorded as stopped")
+	}
+	return nil
 }
 
 // SetRate changes the simulator's event rate.
@@ -487,24 +585,67 @@ func (p *Pipeline) SetRate(rate float64) error {
 		return err
 	}
 	s.SetRate(rate)
-	p.mu.Lock()
-	p.rate = rate
-	p.mu.Unlock()
 	return nil
 }
 
-// StopSimulation stops the simulator if it is running.
-func (p *Pipeline) StopSimulation() error {
+// StopSimulation stops the simulator, then records that nothing runs, and reports whether a
+// simulation was running or a start was in flight. Calling it again is safe, and says false. The
+// record is written either way: it clears a claim the engine no longer holds.
+//
+// It does not wait behind a slow start. A start can hold simMu through a claim (5 seconds) and an
+// engine load (30), and Launchpad gives the control hook 10 seconds in all, so the stop first
+// abandons the start's claim and cancels the engine, which cancels a load in progress, and waits
+// for simMu only for stopLockWait. If the start has still not let go, the stop goes on without
+// the lock: the start has been told to end, finds it was cancelled when it does, and gives its
+// claim back.
+func (p *Pipeline) StopSimulation() (bool, error) {
 	s, err := p.simulator()
 	if err != nil {
-		return err
+		return false, err
 	}
-	// An operator's stop ends setup's claim, so setup does not report stopping a simulator that is already off.
 	p.mu.Lock()
-	p.seeding = false
+	abandon := p.starting
 	p.mu.Unlock()
-	s.Stop()
-	return nil
+	was := abandon != nil || s.Stats().Running // a start in flight is something stopped too
+	if abandon != nil {
+		abandon()
+	}
+	s.Stop() // cancels a load in progress, and stops a running engine
+	if p.lockSim(stopLockWait) {
+		defer p.simMu.Unlock()
+		// A start that was between its claim and the engine when the stop came has finished by
+		// now, and may have started the engine: stop it too.
+		was = was || s.Stats().Running
+		s.Stop()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
+	defer cancel()
+	if err := p.deps.SimState.Release(ctx); err != nil {
+		p.log.Warn("The simulation state table did not take the stop")
+		return was, ErrStateNotRecorded
+	}
+	return was, nil
+}
+
+// lockSim takes simMu, waiting up to wait for it, and reports whether it did.
+func (p *Pipeline) lockSim(wait time.Duration) bool {
+	if p.simMu.TryLock() {
+		return true
+	}
+	deadline := time.NewTimer(wait)
+	defer deadline.Stop()
+	tick := time.NewTicker(2 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-deadline.C:
+			return false
+		case <-tick.C:
+			if p.simMu.TryLock() {
+				return true
+			}
+		}
+	}
 }
 
 // SimStats returns the simulator's counters, or zero values before setup.
@@ -593,7 +734,11 @@ func (p *Pipeline) shutdownLocal() {
 	p.sim, p.dbCloser = nil, nil
 	p.mu.Unlock()
 	if s != nil {
+		was := s.Stats().Running
 		s.Stop()
+		if was {
+			p.release("Could not record that the simulation stopped")
+		}
 	}
 	if closer != nil {
 		if err := closer.Close(); err != nil {

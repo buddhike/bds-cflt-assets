@@ -6,7 +6,7 @@ import {DataFlow} from './DataFlow';
 import {LatencyChart} from './LatencyChart';
 
 /** A page fills the main area; exactly one shows at a time. */
-export type PageId = 'console' | 'duckdb' | 'simulate';
+export type PageId = 'console' | 'resources' | 'duckdb' | 'simulate';
 
 /** A drawer opens beside the page, and can stay open while the page changes. */
 export type SideSection = 'metrics' | 'logs' | 'flow';
@@ -17,8 +17,10 @@ const icon = (paths: ReactNode) => (
   </svg>
 );
 
+// Console and Resources come first, as in every Launchpad demo; the pages only PIMS has follow.
 const PAGES: {id: PageId; label: string; icon: ReactNode}[] = [
   {id: 'console', label: 'Console', icon: icon(<><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 10l3 2-3 2"/><path d="M13 15h4"/></>)},
+  {id: 'resources', label: 'Resources', icon: icon(<><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></>)},
   {id: 'duckdb', label: 'DuckDB', icon: icon(<><ellipse cx="12" cy="6" rx="7" ry="3"/><path d="M5 6v6c0 1.7 3.1 3 7 3s7-1.3 7-3V6"/><path d="M5 12v6c0 1.7 3.1 3 7 3s7-1.3 7-3v-6"/></>)},
   {id: 'simulate', label: 'Simulate', icon: icon(<><circle cx="12" cy="12" r="9"/><path d="M10 8.5l5 3.5-5 3.5z"/></>)},
 ];
@@ -62,6 +64,7 @@ export function SidePanel({page, onPage, section, onSelect, logs, latency, simRu
               className={active ? 'active' : undefined}
               aria-current={active ? 'page' : undefined}
               aria-controls={`page-${p.id}`}
+              data-tour={`rail-${p.id}`}
               onClick={() => onPage(p.id)}
             >
               {p.icon}
@@ -79,6 +82,7 @@ export function SidePanel({page, onPage, section, onSelect, logs, latency, simRu
               aria-current={active}
               aria-expanded={active}
               aria-controls={DRAWER_ID}
+              data-tour={`rail-${s.id}`}
               onClick={() => onSelect(active ? null : s.id)}
             >
               {s.icon}
@@ -113,7 +117,7 @@ function Drawer({section, children}: {section: SideSection; children: ReactNode}
     storageKey: `pims.drawer.${section}`,
   });
   return (
-    <aside id={DRAWER_ID} className="drawer" style={{width: size}} aria-label={spec.label}>
+    <aside id={DRAWER_ID} className="drawer" style={{width: size}} aria-label={spec.label} data-tour="drawer">
       <div className="drawer-body">{children}</div>
       <div
         className={dragging ? 'resizer resizer-v is-dragging' : 'resizer resizer-v'}

@@ -30,8 +30,6 @@ interface Props {
   limits: AppState['limits'];
   /** The clinic's database exists, so the simulator can write to it. */
   ready: boolean;
-  /** Setup is running the simulator to seed the topics, and will stop it. */
-  seeding: boolean;
 }
 
 function Kpi({label, value, sub, text}: {label: string; value: string; sub: string; text?: boolean}) {
@@ -45,13 +43,14 @@ function Kpi({label, value, sub, text}: {label: string; value: string; sub: stri
 }
 
 /**
- * SimulatePanel starts and stops the simulator and sets its rate. The simulator
- * is off until the operator starts it; once it has run, the panel also shows
- * its counts, which outlive a stop.
+ * SimulatePanel starts and stops the simulator and sets its rate. Nothing starts the
+ * simulator but a person: setup runs none, and a restart leaves it off. Once it has run,
+ * the panel also shows its counts, which outlive a stop.
  */
-export function SimulatePanel({sim, limits, ready, seeding}: Props) {
+export function SimulatePanel({sim, limits, ready}: Props) {
   const [rate, setRate] = useState(sim.rate || limits.defaultRate);
   const [error, setError] = useState('');
+  const [note, setNote] = useState('');
   const [editing, setEditing] = useState(false);
 
   // Follow the backend's rate unless the operator is dragging the slider.
@@ -59,13 +58,23 @@ export function SimulatePanel({sim, limits, ready, seeding}: Props) {
     if (!editing && sim.rate) setRate(sim.rate);
   }, [sim.rate, editing]);
 
-  async function call(fn: () => Promise<void>) {
+  async function call(fn: () => Promise<unknown>) {
     setError('');
+    setNote('');
     try {
       await fn();
     } catch (err) {
       setError(errorText(err));
     }
+  }
+
+  // The server starts one simulation. A start that arrives while one runs, from another tab or
+  // another person, is ignored, rate and all, and says so.
+  async function start() {
+    await call(async () => {
+      const res = await api.startSimulation(rate);
+      if (!res.started) setNote('A simulation was already running, started from another tab or by someone else, so this start was ignored and its rate was not applied.');
+    });
   }
 
   function commitRate(r: number) {
@@ -90,16 +99,15 @@ export function SimulatePanel({sim, limits, ready, seeding}: Props) {
 
       <p className="muted small">
         Plays a busy outpatient clinic: patients register, book, cancel, turn up, miss appointments, walk in and are
-        discharged. It is off until you start it. Its events go to MySQL and on to Tableflow, beside what you save in the console.
+        discharged. Its events go to MySQL and on to Tableflow, beside what you save in the console.
+      </p>
+      <p className="muted small">
+        <b>Nothing runs until you press Start.</b> Setup writes one patient, one appointment and one visit and no more, and a restart
+        leaves the simulator off. After Start, events reach MySQL within a second. They reach the Iceberg tables you query in DuckDB
+        a few minutes later, once Tableflow has committed them. If someone else starts it first, your Start is ignored.
       </p>
 
-      {seeding && (
-        <Notice title="Setup is seeding the topics.">
-          It runs the simulator until every topic has a first record, then stops it. A run you start yourself keeps going.
-        </Notice>
-      )}
-
-      <div className="row sim-controls">
+      <div className="row sim-controls" data-tour="simulate-controls">
         <div className="rate">
           <label htmlFor="rate">Events per second</label>
           <input
@@ -130,11 +138,12 @@ export function SimulatePanel({sim, limits, ready, seeding}: Props) {
         </div>
         {sim.running
           ? <button onClick={() => call(api.stopSimulation)}>Stop</button>
-          : <button className="primary" disabled={!ready} onClick={() => call(() => api.startSimulation(rate))}>Start</button>}
+          : <button className="primary" disabled={!ready} onClick={start}>Start</button>}
         {!ready && <span className="small faint">Available once setup has installed the schema.</span>}
       </div>
 
       {error && <p className="small text-danger" role="alert">{error}</p>}
+      {note && <Notice>{note}</Notice>}
       {sim.lastError && <p className="small text-danger">Last error: {sim.lastError}</p>}
 
       {showStats ? (

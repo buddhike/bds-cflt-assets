@@ -139,11 +139,12 @@ Tableflow is enabled apart from Terraform:
 * It cannot be enabled on a topic that has no schema.
 * Debezium registers a topic's schema only when it produces the topic's first
   record.
-* Only the simulator writes visits, so the `visits` topic gets its first record
-  from the simulator.
-* Setup therefore starts CDC and the simulator, waits for the `<topic>-value`
-  subjects to appear, stops the simulator, and only then enables Tableflow
-  through the Confluent Cloud API.
+* Only a visit writes to the `visits` topic, and nothing but the simulator makes
+  visits.
+* Setup therefore starts CDC and writes one record to each table (a patient, an
+  appointment and a visit, from the simulator's own generator: a one-shot seed, not a
+  simulation), waits for the `<topic>-value` subjects to appear, and only then enables
+  Tableflow through the Confluent Cloud API.
 
 The Metrics API is not provisioned. It is a Confluent Cloud service that the
 app reads, using the operator's own Cloud API key.
@@ -157,8 +158,8 @@ The server is the control plane. It also hosts the two long-running behaviours.
   2. Wait for MySQL, Kafka Connect and DuckDB.
   3. Install the MySQL schema.
   4. Start the Debezium connector.
-  5. Run the simulator.
-  6. Wait for the topic schemas, then stop the simulator.
+  5. Seed: write one patient, one appointment and one visit.
+  6. Wait for the topic schemas.
   7. Enable Tableflow.
   8. Start the Tableflow metrics monitor.
 - **Simulator** writes the clinic's events to MySQL. See [Simulation](#simulation).
@@ -178,6 +179,7 @@ The UI has a rail on the left. The rail holds pages and drawers.
 | Item | Kind | Shows |
 |---|---|---|
 | Console | Page | The patient and appointment flows. See [Console](#console). |
+| Resources | Page | The Confluent Cloud objects the demo made, each with a link into the console. See [Launchpad](launchpad.md#resources). |
 | DuckDB | Page | The query carousel, the query editor and the table helper. See [Querying the Tableflow tables](#querying-the-tableflow-tables). |
 | Simulate | Page | Start and stop, the rate, the counts and the events by kind. |
 | Metrics | Drawer | Tableflow's freshness charts. |
@@ -190,7 +192,8 @@ Rules:
 - Exactly one page shows. A page that is not showing stays mounted, so a form, a query and its result survive a page change.
 - A drawer opens beside the page and stays open across page changes. Each drawer remembers its width.
 - A green dot on **Simulate** shows the simulator running, from any page.
-- While setup seeds the topics, **Simulate** says so. The UI reads that from the step states: the simulator runs, `simulate` is done, and `schemas` is pending or running.
+- **Simulate** says that nothing runs until Start is pressed, and how long it takes for events to reach MySQL (a second) and the Iceberg tables (a few minutes).
+- **Narrate**, in the top bar, starts a guided tour (see [Launchpad](launchpad.md#ui)). It starts only when pressed.
 
 ## Simulation
 
@@ -201,13 +204,18 @@ gives Tableflow something to replicate at all times.
 
 ### Operator control
 
-* The simulator is off by default. Setup runs it at 2 events per second until
-  every topic has a schema, then stops it.
-* Retrying setup runs it again briefly, which resets its counters.
+* **Nothing starts the simulator but a person.** Setup, the start of the task and a
+  restart leave it off. Setup writes one record to each table (the seed), which touches no
+  simulation state and leaves the counters at zero.
 * The operator can change the rate while it runs, between 0.2 and 200 events
   per second.
 * The operator starts and stops it, and sets the rate, on the **Simulate** page.
-  Setup never stops a run the operator started.
+* One simulation runs at a time. A start is a conditional write in the instance's DynamoDB
+  table (`running` absent or false becomes true). A start that loses, from another tab or
+  person, is answered `200` with `started: false`, and its rate is not applied. If the table
+  cannot be reached the start fails. See [Launchpad](launchpad.md#simulation-state).
+* Launchpad can stop a running simulation through the control hook, by the same path as the
+  Stop button. It never starts one.
 * Each event is one write against MySQL, or one transaction when it touches two
   tables.
 

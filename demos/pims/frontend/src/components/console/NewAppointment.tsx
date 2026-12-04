@@ -1,5 +1,6 @@
 import {useState} from 'react';
 import {Appointment, clinic, errorText, Patient, Provider} from '../../api';
+import {emitGuideEvent} from '../../guide';
 import {Notice} from '../Notice';
 import {APPOINTMENT_PLAN, AppointmentFields, AppointmentForm, appointmentInput, BLANK_APPOINTMENT, toForm} from './AppointmentFields';
 import {MrnSearch, PatientLine} from './MrnSearch';
@@ -63,8 +64,10 @@ export function NewAppointment({initialMrn, onFound, providers}: Props) {
     setError(null);
     setPending('save');
     try {
-      setSaved(await clinic.bookAppointment(patient.mrn, appointmentInput(form)));
+      const booked = await clinic.bookAppointment(patient.mrn, appointmentInput(form));
+      setSaved(booked);
       setStage('saved');
+      emitGuideEvent('appointment-created', {mrn: patient.mrn, id: booked.id}); // the guided tour waits for this
     } catch (err) {
       setError({title: 'Could not book the appointment.', text: errorText(err)});
     } finally {
@@ -74,7 +77,7 @@ export function NewAppointment({initialMrn, onFound, providers}: Props) {
 
   const locked = typist.filling || pending !== '';
   return (
-    <section className="pane" aria-label="New appointment">
+    <section className="pane" aria-label="New appointment" data-tour="new-appointment-flow">
       <MrnSearch initial={initialMrn} onFound={(p) => { reset(); setPatient(p); onFound(p.mrn); }} onReset={reset}/>
 
       {patient && (

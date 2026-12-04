@@ -31,23 +31,26 @@ func shutdownRig(t *testing.T, disable func(context.Context) error) (*rig, *atom
 	}
 	srv := httptest.NewServer(svc.Handler(assets))
 	t.Cleanup(func() { srv.Close(); svc.Close(5 * time.Second) })
-	return &rig{svc: svc, srv: srv, tok: cfg.AccessToken}, &calls
+	return &rig{svc: svc, srv: srv, cfg: cfg, tok: cfg.AccessToken}, &calls
 }
 
 func bearer(tok string) map[string]string { return map[string]string{"Authorization": "Bearer " + tok} }
 
-func TestShutdownNeedsTheAccessTokenAsABearerToken(t *testing.T) {
+func TestShutdownNeedsItsOwnTokenAsABearerToken(t *testing.T) {
 	r, calls := shutdownRig(t, func(context.Context) error { return nil })
 	c := r.client()
 	for name, hdr := range map[string]map[string]string{
 		"none":         nil,
 		"wrong":        bearer("wrong-token-wrong-token-xx"),
-		"not a bearer": {"Authorization": r.tok},
-		"as a query":   nil,
+		"not a bearer": {"Authorization": r.cfg.ShutdownToken},
+		// The access token can be in a link people share, so it must not tear the demo down.
+		"the access token":  bearer(r.tok),
+		"the control token": bearer(r.cfg.ControlToken),
+		"as a query":        nil,
 	} {
 		url := r.srv.URL + "/shutdown"
 		if name == "as a query" {
-			url += "?" + AccessParam + "=" + r.tok
+			url += "?" + AccessParam + "=" + r.cfg.ShutdownToken
 		}
 		res, _ := do(t, c, "POST", url, "", hdr)
 		if res.StatusCode != http.StatusUnauthorized {
@@ -72,7 +75,7 @@ func TestShutdownCookieAloneIsNotEnough(t *testing.T) {
 func TestShutdownStopsTheDemoAndDisablesTableflow(t *testing.T) {
 	r, calls := shutdownRig(t, func(context.Context) error { return nil })
 	r.svc.Start(context.Background())
-	res, body := do(t, r.client(), "POST", r.srv.URL+"/shutdown", "", bearer(r.tok))
+	res, body := do(t, r.client(), "POST", r.srv.URL+"/shutdown", "", bearer(r.cfg.ShutdownToken))
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("status %d: %s", res.StatusCode, body)
 	}
@@ -94,12 +97,12 @@ func TestShutdownCanBeRepeatedAfterItFails(t *testing.T) {
 		}
 		return nil
 	})
-	res, body := do(t, r.client(), "POST", r.srv.URL+"/shutdown", "", bearer(r.tok))
+	res, body := do(t, r.client(), "POST", r.srv.URL+"/shutdown", "", bearer(r.cfg.ShutdownToken))
 	if res.StatusCode != http.StatusInternalServerError {
 		t.Fatalf("status %d: %s", res.StatusCode, body)
 	}
 	fail.Store(false)
-	res, body = do(t, r.client(), "POST", r.srv.URL+"/shutdown", "", bearer(r.tok))
+	res, body = do(t, r.client(), "POST", r.srv.URL+"/shutdown", "", bearer(r.cfg.ShutdownToken))
 	if res.StatusCode != http.StatusOK || calls.Load() != 2 {
 		t.Fatalf("retry: status %d (%s), %d calls", res.StatusCode, body, calls.Load())
 	}

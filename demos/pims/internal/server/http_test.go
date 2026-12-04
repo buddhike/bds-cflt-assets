@@ -85,21 +85,29 @@ var assets = fstest.MapFS{
 type rig struct {
 	svc *Service
 	srv *httptest.Server
+	cfg Config
+	// tok is the access token.
 	tok string
 }
 
 func newRig(t *testing.T, block chan struct{}) *rig { return newRigWith(t, fakeDeps(block)) }
 
-func newRigWith(t *testing.T, deps pipeline.Deps) *rig {
+func newRigWith(t *testing.T, deps pipeline.Deps) *rig { return newRigCfg(t, testConfig(t), deps) }
+
+// newRigCfg is a rig for a Config of the test's own, for example one that takes signed links.
+// Each opt changes the service before it serves anything, for example to give it a clock.
+func newRigCfg(t *testing.T, cfg Config, deps pipeline.Deps, opts ...func(*Service)) *rig {
 	t.Helper()
-	cfg := testConfig(t)
 	svc, err := New(cfg, slog.NewTextHandler(io.Discard, nil), func(*slog.Logger) (pipeline.Deps, error) { return deps, nil })
 	if err != nil {
 		t.Fatal(err)
 	}
+	for _, o := range opts {
+		o(svc)
+	}
 	srv := httptest.NewServer(svc.Handler(assets))
 	t.Cleanup(func() { srv.Close(); svc.Close(5 * time.Second) })
-	return &rig{svc: svc, srv: srv, tok: cfg.AccessToken}
+	return &rig{svc: svc, srv: srv, cfg: cfg, tok: cfg.AccessToken}
 }
 
 // client keeps cookies but does not follow redirects, so a test can see them.
@@ -354,12 +362,17 @@ func TestErrorsMapToStatuses(t *testing.T) {
 		_, b := do(t, c, "GET", r.srv.URL+"/api/state", "", nil)
 		return strings.Contains(b, `"busy":""`)
 	})
-	// Setup leaves the simulator off, so the first start works and the second is refused.
-	if res, _ := do(t, c, "POST", r.srv.URL+"/api/simulation/start", `{"rate":2}`, post); res.StatusCode != http.StatusOK {
-		t.Errorf("start after setup: %d", res.StatusCode)
+	// Setup leaves the simulator off, so the first start runs it, and the second is ignored.
+	res, body := do(t, c, "POST", r.srv.URL+"/api/simulation/start", `{"rate":2}`, post)
+	if res.StatusCode != http.StatusOK || strings.TrimSpace(body) != `{"running":true,"started":true}` {
+		t.Errorf("start after setup: %d %s", res.StatusCode, body)
 	}
-	if res, _ := do(t, c, "POST", r.srv.URL+"/api/simulation/start", `{"rate":2}`, post); res.StatusCode != http.StatusConflict {
-		t.Errorf("start while running: %d", res.StatusCode)
+	res, body = do(t, c, "POST", r.srv.URL+"/api/simulation/start", `{"rate":50}`, post)
+	if res.StatusCode != http.StatusOK || strings.TrimSpace(body) != `{"running":true,"started":false}` {
+		t.Errorf("start while running: %d %s, want 200 with started false", res.StatusCode, body)
+	}
+	if got := r.svc.State().Sim.Rate; got != 2 {
+		t.Errorf("rate after a second start = %v: the loser's rate must not be applied", got)
 	}
 	if res, _ := do(t, c, "POST", r.srv.URL+"/api/simulation/stop", "", post); res.StatusCode != http.StatusOK {
 		t.Errorf("stop: %d", res.StatusCode)
@@ -373,7 +386,7 @@ func TestErrorsMapToStatuses(t *testing.T) {
 	if res, _ := do(t, c, "POST", r.srv.URL+"/api/query", `{"sql":"  "}`, post); res.StatusCode != http.StatusBadRequest {
 		t.Errorf("empty sql: %d", res.StatusCode)
 	}
-	res, body := do(t, c, "POST", r.srv.URL+"/api/query", `{"sql":"select 1"}`, post)
+	res, body = do(t, c, "POST", r.srv.URL+"/api/query", `{"sql":"select 1"}`, post)
 	if res.StatusCode != http.StatusOK || !strings.Contains(body, "tableflow") {
 		t.Errorf("query: %d %s", res.StatusCode, body)
 	}

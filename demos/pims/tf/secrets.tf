@@ -16,8 +16,30 @@ resource "random_password" "mysql_debezium" {
   special = false
 }
 
-# Opens the UI. It is in the link Launchpad shows, once.
+# The key of the session cookie. In the legacy mode it is also in the link Launchpad shows; with
+# signed links it is in no URL at all.
+#
+# A public key is a keeper, so the token is made again when an instance moves from legacy to
+# signed links (and back). Otherwise the token in the old legacy link, which people may still
+# have, could keep signing session cookies for an expiry of its own choosing. Legacy instances
+# have no keepers, so an ordinary update keeps the token they have: adding keepers to a password
+# that already exists would replace it, which Terraform shows as "forces replacement" (tried).
 resource "random_password" "access_token" {
+  length  = 32
+  special = false
+  keepers = var.launchpad_access_public_key != "" ? { signed = "true" } : null
+}
+
+# The bearer token of POST /shutdown, which Launchpad calls before it destroys the demo. It is not
+# the access token, which can be in a link people share, and it is in no URL.
+resource "random_password" "shutdown_token" {
+  length  = 32
+  special = false
+}
+
+# The bearer token of POST /control, which Launchpad calls to stop a simulation. It is not the
+# access token, the shutdown token or any other, and it is in no URL.
+resource "random_password" "control_token" {
   length  = 32
   special = false
 }
@@ -40,6 +62,8 @@ resource "aws_secretsmanager_secret_version" "pims" {
   secret_id = aws_secretsmanager_secret.pims.id
   secret_string = jsonencode({
     ACCESS_TOKEN            = random_password.access_token.result
+    SHUTDOWN_TOKEN          = random_password.shutdown_token.result
+    CONTROL_TOKEN           = random_password.control_token.result
     AGENT_TOKEN             = random_password.agent_token.result
     CC_API_KEY              = var.confluent_cloud_api_key
     CC_API_SECRET           = var.confluent_cloud_api_secret

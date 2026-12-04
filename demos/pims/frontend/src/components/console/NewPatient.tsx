@@ -1,5 +1,6 @@
 import {useState} from 'react';
 import {clinic, errorText, Patient, PatientInput} from '../../api';
+import {emitGuideEvent} from '../../guide';
 import {Notice} from '../Notice';
 import {BLANK_PATIENT, PATIENT_PLAN, PatientFields} from './PatientFields';
 import {sentence} from './text';
@@ -50,6 +51,7 @@ export function NewPatient({onRegistered}: {onRegistered: (mrn: string) => void}
       setSaved(p);
       setStage('saved');
       onRegistered(p.mrn);
+      emitGuideEvent('patient-created', {mrn: p.mrn}); // the guided tour waits for this
     } catch (err) {
       setError({title: 'Could not create the patient.', text: errorText(err)});
     } finally {
@@ -59,7 +61,7 @@ export function NewPatient({onRegistered}: {onRegistered: (mrn: string) => void}
 
   const locked = typist.filling || pending !== '';
   return (
-    <section className="pane" aria-label="New patient">
+    <section className="pane" aria-label="New patient" data-tour="new-patient-flow">
       {stage === 'idle' && (
         <>
           <p className="muted small">Register a patient at the front desk. The form fills itself in with made-up details; change any of them before saving.</p>

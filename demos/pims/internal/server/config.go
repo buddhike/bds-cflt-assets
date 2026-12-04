@@ -21,9 +21,23 @@ const MinTokenLength = 24
 
 // Config is everything the server is told at start-up.
 type Config struct {
-	Listen      string
+	Listen string
+	// AccessToken is the key of the session cookie. In the legacy mode it is also the
+	// token in the link.
 	AccessToken string
-	AWSRegion   string
+	// AccessPublicKey is the base64 DER public key that verifies the signed links Launchpad
+	// makes. Empty is the legacy mode: the link carries AccessToken itself. Set, only a
+	// signed link opens the demo, and a key that does not parse stops the server starting.
+	AccessPublicKey string
+	// LaunchpadAud is the audience the signed links must name: "<demo id>/<instance id>".
+	LaunchpadAud string
+	// ShutdownToken is the bearer token of POST /shutdown, and ControlToken that of
+	// POST /control. Neither is the access token, and they differ from each other.
+	ShutdownToken string
+	ControlToken  string
+	// StateTable is the DynamoDB table of this instance that records whether a simulation runs.
+	StateTable string
+	AWSRegion  string
 	// CloudAPIKey and CloudAPISecret are the launching user's Confluent Cloud API key,
 	// which the Metrics API needs. The demo's own service account may not call it.
 	CloudAPIKey    string
@@ -49,11 +63,20 @@ func (c Config) LogValue() slog.Value {
 	return slog.GroupValue(
 		slog.String("listen", c.Listen),
 		slog.String("aws_region", c.AWSRegion),
+		slog.String("access_links", c.accessMode()),
 		slog.Attr{Key: "outputs", Value: c.Outputs.LogValue()}, // resolved here: a lazily resolved value prints its fields raw
 		slog.String("mysql", net.JoinHostPort(c.MySQLHost, strconv.Itoa(c.MySQLPort))),
 		slog.String("connect", c.ConnectURL),
 		slog.String("agent", c.AgentURL),
 	)
+}
+
+// accessMode names how the demo is opened, for the log.
+func (c Config) accessMode() string {
+	if c.AccessPublicKey == "" {
+		return "legacy token"
+	}
+	return "signed " + c.LaunchpadAud
 }
 
 // String redacts secrets so a Config can never leak through %v.
@@ -92,9 +115,39 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		ConnectURL:            opt("PIMS_CONNECT_URL", "http://127.0.0.1:8083"),
 		AgentURL:              opt("PIMS_DUCKDB_AGENT_URL", "http://127.0.0.1:8081"),
 		AgentToken:            req("PIMS_AGENT_TOKEN"),
+		ShutdownToken:         req("PIMS_SHUTDOWN_TOKEN"),
+		ControlToken:          req("PIMS_CONTROL_TOKEN"),
+		StateTable:            req("PIMS_STATE_TABLE"),
+		AccessPublicKey:       opt("PIMS_ACCESS_PUBLIC_KEY", ""),
+		LaunchpadAud:          opt("PIMS_LAUNCHPAD_AUD", ""),
 	}
-	if c.AccessToken != "" && len(c.AccessToken) < MinTokenLength {
-		problems = append(problems, fmt.Sprintf("PIMS_ACCESS_TOKEN must be at least %d characters", MinTokenLength))
+	// In a fixed order, so the same bad environment gives the same message every time.
+	tokens := []struct{ name, value string }{
+		{"PIMS_ACCESS_TOKEN", c.AccessToken},
+		{"PIMS_SHUTDOWN_TOKEN", c.ShutdownToken},
+		{"PIMS_CONTROL_TOKEN", c.ControlToken},
+	}
+	for _, t := range tokens {
+		if t.value != "" && len(t.value) < MinTokenLength {
+			problems = append(problems, fmt.Sprintf("%s must be at least %d characters", t.name, MinTokenLength))
+		}
+	}
+	// One token must never open two doors: a link, the two hooks and the DuckDB agent each have
+	// their own. The agent's is checked too, since the operator's SQL runs in its container.
+	tokens = append(tokens, struct{ name, value string }{"PIMS_AGENT_TOKEN", c.AgentToken})
+	same := false
+	for i, a := range tokens {
+		for _, b := range tokens[i+1:] {
+			same = same || a.value != "" && a.value == b.value
+		}
+	}
+	if same {
+		problems = append(problems, "PIMS_ACCESS_TOKEN, PIMS_SHUTDOWN_TOKEN, PIMS_CONTROL_TOKEN and PIMS_AGENT_TOKEN must all differ")
+	}
+	if c.AccessPublicKey != "" {
+		if _, err := NewLinkVerifier(c.AccessPublicKey, c.LaunchpadAud); err != nil {
+			problems = append(problems, "PIMS_ACCESS_PUBLIC_KEY or PIMS_LAUNCHPAD_AUD is not usable: "+err.Error())
+		}
 	}
 
 	addr := opt("PIMS_MYSQL_ADDR", "127.0.0.1:3306")
@@ -123,6 +176,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		KafkaAPIKey:              req("PIMS_KAFKA_API_KEY"),
 		KafkaAPISecret:           req("PIMS_KAFKA_API_SECRET"),
 		SchemaRegistryURL:        req("PIMS_SCHEMA_REGISTRY_URL"),
+		SchemaRegistryClusterID:  req("PIMS_SCHEMA_REGISTRY_CLUSTER_ID"),
 		SchemaRegistryAPIKey:     req("PIMS_SCHEMA_REGISTRY_API_KEY"),
 		SchemaRegistryAPISecret:  req("PIMS_SCHEMA_REGISTRY_API_SECRET"),
 		TableflowAPIKey:          req("PIMS_TABLEFLOW_API_KEY"),

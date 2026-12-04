@@ -61,6 +61,20 @@ func (h *TeeHandler) Handle(ctx context.Context, r slog.Record) error {
 	return h.base.Handle(ctx, r)
 }
 
+// ProcessOnly returns a logger that writes to the process log and not to the UI. The activity log
+// is shown to everyone who can open the demo, so a record whose text must stay with the account's
+// owner (an AWS error names the role, the account and the table) is logged through this. A logger
+// that is not a TeeHandler's is returned as it is: it has no UI to keep out of.
+func ProcessOnly(l *slog.Logger) *slog.Logger {
+	h, ok := l.Handler().(*TeeHandler)
+	if !ok {
+		return l
+	}
+	quiet := *h
+	quiet.sink = nil
+	return slog.New(&quiet)
+}
+
 // WithAttrs returns a handler that includes attrs on every record.
 func (h *TeeHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	next := *h

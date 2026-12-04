@@ -34,9 +34,11 @@ One ECS Fargate task runs four containers behind an Application Load Balancer:
 
 **Access and storage**
 
-- The link is HTTPS, on a `*.cloudfront.net` name, and carries a random access token.
+- The link is HTTPS, on a `*.cloudfront.net` name. A current Launchpad signs it, and it stops working after 24 hours. An older Launchpad's link carries a random access token and does not expire. The `launchpad_access_public_key` variable decides which.
 - CloudFront reaches an internal load balancer through a VPC origin. There is no IP allow list.
 - MySQL's data is on the task's own storage, so it is lost if the task is replaced.
+- Whether a simulation runs is kept in a DynamoDB table of the instance. The task has a role that can read and update that one item and nothing else.
+- Launchpad can stop a running simulation without a teardown, through the control hook (`launchpad_control`).
 - Tear the demo down from Launchpad, not from the UI.
 
 **Check the Terraform before launching.** This uses mock providers and needs no account:
@@ -47,11 +49,12 @@ cd tf && terraform init -backend=false && terraform test
 
 ## Find your way around
 
-The left rail has three pages and three drawers.
+The left rail has four pages and three drawers. **Narrate**, in the top bar, walks you through them.
 
 | Item | Kind | What it does |
 |---|---|---|
 | **Console** | Page | Works the clinic's records by hand. It opens first. |
+| **Resources** | Page | Lists what the demo made in Confluent Cloud, each with a link into the console. Links that have not been checked against a live console say **Unverified**. |
 | **DuckDB** | Page | Runs SQL on the Tableflow tables. A carousel offers 50 ready-made queries. |
 | **Simulate** | Page | Starts and stops the simulator, sets its rate and shows its counts. |
 | **Metrics** | Drawer | Charts how fresh the Tableflow tables are. |
@@ -60,8 +63,10 @@ The left rail has three pages and three drawers.
 
 - A page fills the main area. One shows at a time, and a page you leave keeps what you typed.
 - A drawer opens beside the page. It stays open when you change page.
-- The simulator is off by default. Setup runs it only until every topic has its first record, then stops it.
-- Start it on **Simulate**. A green dot on the rail shows it running.
+- Nothing starts the simulator but you. Setup writes one patient, one appointment and one visit, so that every topic has a schema, and no more.
+- Start it on **Simulate**. Events reach MySQL within a second, and the Iceberg tables a few minutes later. A green dot on the rail shows it running.
+- If someone else starts it first, your Start is ignored.
+- **Narrate** is a guided tour. It waits for setup, asks you to register a patient and book an appointment for them, and ends with a DuckDB query for that patient. It starts only when you press it.
 
 ## Work the records by hand
 
