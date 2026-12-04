@@ -48,6 +48,9 @@ for (const [theme, t] of Object.entries(themes)) {
     need(`--${fg} on a 12% tint of itself over --surface`, fg, mix(t[fg], t.surface, 0.12), 4.5);
     need(`--${fg} on a 12% tint of itself over --bg`, fg, mix(t[fg], t.bg, 0.12), 4.5);
   }
+  // The guided tour: its ring and bars are drawn over any surface, and its hint sits on --surface-2.
+  need('tour ring --accent on --surface-2', 'accent', 'surface-2', 3);
+  for (const fg of ['ok', 'warn']) need(`tour hint bar --${fg} on --surface-2`, fg, 'surface-2', 3);
   for (let i = 1; i <= 5; i++) need(`--s${i} on --surface`, `s${i}`, 'surface', 3);
   for (const fg of ['code-text', 'code-muted', 'code-keyword', 'code-type', 'code-builtin', 'code-ident', 'code-string', 'code-number', 'code-warn', 'code-error']) {
     need(`--${fg} on --code-bg`, fg, 'code-bg', 4.5);
