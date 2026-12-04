@@ -35,7 +35,7 @@ func controlConfig(t *testing.T) config.Config {
 	t.Helper()
 	env := map[string]string{
 		"LIGHTNING_ROLE": "control", "LIGHTNING_AWS_REGION": "us-east-1", "LIGHTNING_DEMO_NAME": "d-1",
-		"LIGHTNING_TOPIC": "inventory_positions", "LIGHTNING_WORKER_TOKEN": token, "LIGHTNING_ACCESS_TOKEN": token,
+		"LIGHTNING_TOPIC": "inventory_positions", "LIGHTNING_WORKER_TOKEN": "worker-token-worker-token-1234", "LIGHTNING_ACCESS_TOKEN": token, "LIGHTNING_CONTROL_TOKEN": "control-token-control-token-1234",
 		"LIGHTNING_ENVIRONMENT_ID": "env-1", "LIGHTNING_KAFKA_CLUSTER_ID": "lkc-1",
 		"LIGHTNING_METRICS_NAMESPACE": "LightningInventory/d-1", "LIGHTNING_KAFKA_BOOTSTRAP": "b:9092",
 		"LIGHTNING_CATALOGUE_TABLE": "d-1-catalogue",
@@ -346,8 +346,80 @@ func TestRestoreStopsWhenTheTaskIsStopped(t *testing.T) {
 // allows (the type does not offer any other).
 func TestTheCatalogueStoreUsesTheConfiguredTable(t *testing.T) {
 	cfg := controlConfig(t)
-	st, ok := newCatalogueStore(cfg, aws.Config{Region: cfg.AWSRegion}).(*catalogstore.Dynamo)
-	if !ok || st.Table != "d-1-catalogue" || st.API == nil {
+	st := newCatalogueStore(cfg, aws.Config{Region: cfg.AWSRegion})
+	if st.Table != "d-1-catalogue" || st.API == nil {
 		t.Fatalf("%+v", st)
+	}
+	// The same table keeps the catalogue's item and the simulation's, through the same two calls.
+	var _ catalogstore.Store = st
+	var _ catalogstore.Simulation = st
+}
+
+// Without a key the access gate is the legacy one. With one it is the signed one, and a key that
+// cannot be used stops the task: it never falls back to the legacy mode, which would open the demo
+// to the raw token.
+func TestTheAccessGateModeFollowsTheKey(t *testing.T) {
+	cfg := controlConfig(t)
+	if v, err := newLinks(cfg); v != nil || err != nil {
+		t.Fatalf("no key: %v, %v", v, err)
+	}
+	cfg.AccessPublicKey = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEGki3yJR4hjLadhpnXs8fNyGrt/GetNZUaR+WVkNVpBugNgaLlSKF1lcuUckO1fveCGvOJ7sa30WCabFjTiZNyQ=="
+	cfg.LaunchpadAud = "sample-demo/3f9a1c"
+	v, err := newLinks(cfg)
+	if err != nil || v == nil {
+		t.Fatalf("the golden key: %v, %v", v, err)
+	}
+	if _, err := v.Link("v1.a.b", time.Now()); err == nil {
+		t.Error("a junk link verified")
+	}
+	for name, key := range map[string]string{"not base64": "%%%", "not a key": "aGVsbG8=", "truncated": cfg.AccessPublicKey[:50]} {
+		bad := cfg
+		bad.AccessPublicKey = key
+		v, err := newLinks(bad)
+		if v != nil || err == nil || !strings.Contains(err.Error(), "the demo does not start") {
+			t.Errorf("%s: %v, %v", name, v, err)
+		}
+		if strings.Contains(err.Error(), key) && len(key) > 10 {
+			t.Errorf("%s: the error holds the key", name)
+		}
+	}
+	// A key with no audience cannot be used either.
+	noAud := cfg
+	noAud.LaunchpadAud = ""
+	if _, err := newLinks(noAud); err == nil {
+		t.Error("a key with no audience was accepted")
+	}
+}
+
+// Only the exact empty string is the legacy mode. A key that is only white space is a key that
+// cannot be used: the task does not start, and the demo is never open to the raw token.
+func TestAWhiteSpaceKeyStopsTheTaskAndIsNeverTheLegacyMode(t *testing.T) {
+	for _, v := range []string{" ", "\t", "\n", "   \n  "} {
+		cfg := controlConfig(t)
+		cfg.AccessPublicKey, cfg.LaunchpadAud = v, "sample-demo/3f9a1c"
+		if got, err := newLinks(cfg); got != nil || err == nil {
+			t.Errorf("%q: %v, %v", v, got, err)
+		}
+	}
+	// Through config.Load, as the task reads its environment.
+	for _, v := range []string{" ", "\n"} {
+		env := map[string]string{
+			"LIGHTNING_ROLE": "control", "LIGHTNING_AWS_REGION": "us-east-1", "LIGHTNING_DEMO_NAME": "d-1",
+			"LIGHTNING_TOPIC": "inventory_positions", "LIGHTNING_WORKER_TOKEN": "worker-token-worker-token-1234", "LIGHTNING_ACCESS_TOKEN": token,
+			"LIGHTNING_CONTROL_TOKEN":  "control-token-control-token-1234",
+			"LIGHTNING_ENVIRONMENT_ID": "env-1", "LIGHTNING_KAFKA_CLUSTER_ID": "lkc-1", "LIGHTNING_METRICS_NAMESPACE": "n/d-1",
+			"LIGHTNING_KAFKA_BOOTSTRAP": "b:9092", "LIGHTNING_CATALOGUE_TABLE": "d-1-catalogue", "LIGHTNING_VALUE_SCHEMA_ID": "100001",
+			"LIGHTNING_STATUS_API_KEY": "st", "LIGHTNING_STATUS_API_SECRET": "sts", "LIGHTNING_CLOUD_API_KEY": "m", "LIGHTNING_CLOUD_API_SECRET": "ms",
+			"LIGHTNING_CONSOLE_KAFKA_API_KEY": "ck", "LIGHTNING_CONSOLE_KAFKA_API_SECRET": "cks",
+			"LIGHTNING_CONSOLE_GLOBAL_API_KEY": "cg", "LIGHTNING_CONSOLE_GLOBAL_API_SECRET": "cgs",
+			"LIGHTNING_ACCESS_PUBLIC_KEY": v, "LIGHTNING_LAUNCHPAD_AUD": "lightning-inventory/default",
+		}
+		cfg, err := config.Load(func(n string) string { return env[n] })
+		if err != nil {
+			t.Fatalf("%q: %v", v, err)
+		}
+		if got, err := newLinks(cfg); got != nil || err == nil {
+			t.Errorf("%q through config.Load: %v, %v: the task took it for the legacy mode", v, got, err)
+		}
 	}
 }

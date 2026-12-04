@@ -1,7 +1,8 @@
 <script>
   // One load (the inventory events or the queries): its rate, Start/Stop and what it is
   // doing. The rate is the only number the browser sets; the server bounds it.
-  let { title, unit, load, bounds, busy, disabledReason = '', onchange, children } = $props()
+  // tour names the panel for the guided tour (data-tour), and nothing else.
+  let { title, unit, load, bounds, busy, disabledReason = '', tour = undefined, onchange, children } = $props()
 
   let draft = $state(null)
   const shown = $derived(draft ?? load.rate)
@@ -21,7 +22,7 @@
   }
 </script>
 
-<section class="panel">
+<section class="panel" data-tour={tour}>
   <div class="panel-head">
     <h2>{title}</h2>
     <span class="pill" class:ok={load.running}>{load.running ? 'Running' : 'Stopped'}</span>
@@ -43,7 +44,7 @@
         />
         {#if dirty}<button class="sm" disabled={!valid || busy} onclick={apply}>Apply</button>{/if}
         <span class="spacer"></span>
-        <button class:primary={!load.running} class:danger={load.running} disabled={busy || (!load.running && !!disabledReason)} onclick={toggle}>
+        <button class:primary={!load.running} class:danger={load.running} data-tour={tour ? `${tour}-toggle` : undefined} disabled={busy || (!load.running && !!disabledReason)} onclick={toggle}>
           {load.running ? 'Stop' : 'Start'}
         </button>
       </div>

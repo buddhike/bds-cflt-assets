@@ -92,18 +92,29 @@ func runControl(ctx context.Context, cfg config.Config) error {
 	if err != nil {
 		return err
 	}
+	// A key that is set and does not parse stops the task: it never falls back to the legacy mode,
+	// which would open the demo to the raw token.
+	links, err := newLinks(cfg)
+	if err != nil {
+		return err
+	}
 	con := newConsole(cfg, hc)
 	defer con.close()
+	store := newCatalogueStore(cfg, awsCfg)
 	svc := server.New(server.Options{
 		DemoName: cfg.DemoName, Region: cfg.AWSRegion, Topic: cfg.Topic, Namespace: cfg.MetricsNamespace,
 		AccessToken: cfg.AccessToken, WorkerToken: cfg.WorkerToken,
+		Links: links, ControlToken: cfg.ControlToken,
+		EnvironmentID: cfg.EnvironmentID, KafkaClusterID: cfg.KafkaClusterID,
 		Tables:    newTables(cfg, hc),
 		Latency:   &cw.Reader{API: cloudwatch.NewFromConfig(awsCfg), Namespace: cfg.MetricsNamespace},
 		Usage:     confluentmetrics.New(cfg.CloudAPIKey, cfg.CloudAPISecret, cfg.KafkaClusterID, cfg.Topic, hc),
 		Catalog:   cat,
 		Positions: con.positions,
 		Writer:    con.writer,
-		Store:     newCatalogueStore(cfg, awsCfg),
+		Store:     store,
+		// Which loads run is the same table's second item (internal/catalogstore).
+		Sim: store,
 	})
 	// The catalogue's size and the load's progress are the ones the last control task kept: they
 	// are read before anything is served, because a plan with another size would have the
@@ -158,8 +169,21 @@ func newTables(cfg config.Config, hc *http.Client) *lightning.Tables {
 // newCatalogueStore is where control keeps the catalogue's state: the one DynamoDB table
 // Terraform made for it, through the task role, which may read and write one item of it and
 // nothing else.
-func newCatalogueStore(cfg config.Config, awsCfg aws.Config) catalogstore.Store {
+func newCatalogueStore(cfg config.Config, awsCfg aws.Config) *catalogstore.Dynamo {
 	return &catalogstore.Dynamo{API: dynamodb.NewFromConfig(awsCfg), Table: cfg.CatalogueTable}
+}
+
+// newLinks is the access gate's signed-link mode, or nil (the legacy mode) when Launchpad gave the
+// demo no public key. A key that is set and cannot be used is an error.
+func newLinks(cfg config.Config) (*server.LinkVerifier, error) {
+	if cfg.AccessPublicKey == "" {
+		return nil, nil
+	}
+	v, err := server.NewLinkVerifier(cfg.AccessPublicKey, cfg.LaunchpadAud)
+	if err != nil {
+		return nil, fmt.Errorf("LIGHTNING_ACCESS_PUBLIC_KEY is set and cannot be used, so the demo does not start: %w", err)
+	}
+	return v, nil
 }
 
 // restorer is what restoreCatalogue needs of the service.

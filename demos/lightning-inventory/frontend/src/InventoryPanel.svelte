@@ -8,6 +8,7 @@
   // says or implies that the table already has a written value.
   import { tick } from 'svelte'
   import { SelectPosition, QueryPosition, AdjustPosition, ApiError } from './api.js'
+  import { emitGuideEvent } from './guide'
   import Notice from './Notice.svelte'
   import { n, clock, ms } from './format.js'
 
@@ -106,6 +107,7 @@
     changed = ''
     unsure = false
     history = []
+    emitGuideEvent('position-selected')
   }
 
   async function doQuery() {
@@ -139,6 +141,7 @@
       note: '',
       took: `${ms(r.ack_ms)} to ack`,
     })
+    emitGuideEvent('position-adjusted', { action: r.action })
   }
 
   const actionLabel = (a) => labels[a] ?? 'Write'
@@ -163,9 +166,9 @@
 </div>
 
 <div class="row" role="group" aria-label="Position actions">
-  <button bind:this={els.select} disabled={busy} onclick={select}>Select</button>
+  <button bind:this={els.select} data-tour="console-select" disabled={busy} onclick={select}>Select</button>
   <button bind:this={els.query} class="primary" disabled={!ready} aria-describedby="inv-reason" onclick={doQuery}>Query</button>
-  <button bind:this={els.sell} disabled={!ready} aria-describedby="inv-reason" aria-label="Sell 1 unit" onclick={() => adjust('sell')}>Sell 1</button>
+  <button bind:this={els.sell} data-tour="console-sell" disabled={!ready} aria-describedby="inv-reason" aria-label="Sell 1 unit" onclick={() => adjust('sell')}>Sell 1</button>
   <button bind:this={els.stock} disabled={!ready} aria-describedby="inv-reason" aria-label="Stock 1 unit" onclick={() => adjust('stock')}>Stock 1</button>
 </div>
 <span class="hint" id="inv-reason">{#if !position}Click Select to pick a position.{/if}{#if !position && disabledReason}{' '}{/if}{#if disabledReason}{disabledReason}{/if}</span>
@@ -229,7 +232,7 @@
   {/if}
 </div>
 
-<div class="history">
+<div class="history" data-tour="console-history">
   <span class="kpi-label" id="inv-history-label">Last {HISTORY} actions on this position, newest first</span>
   {#if history.length}
     <div class="table-box">

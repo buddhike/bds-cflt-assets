@@ -13,11 +13,12 @@ The demo asks the table two questions at a rate you set, and charts how long eac
 
 A second part shows **read-after-write** for one position: select it, query it, sell or stock one unit (a write to Kafka), and query again to watch the table catch up.
 
-It is a [Launchpad](../launchpad/README.md) demo. Launch it from Launchpad and open the link.
+It is a [Launchpad](../launchpad/README.md) demo. Launch it from Launchpad and open it from there: the link Launchpad makes expires after 24 hours (open the demo again from Launchpad for a new one).
 [docs/specs/launchpad.md](docs/specs/launchpad.md) covers how it fits together, what was verified in Confluent's documentation and what was not.
 
 ## Using it
 
+0. Press **Narrate** in the top bar for a guided tour of all this. It starts only when you press it.
 1. Wait for **Table: Active** in the top bar. Terraform creates the table during the launch. It can take a few minutes more to become active.
 2. **Catalogue**: choose its size, then **Load catalogue**.
    - The default and the maximum are 1,000,000 SKUs at 2,000 locations (stores), each SKU stocked at about 10 of them: some 10 million positions, loaded in about 7 minutes.
@@ -26,12 +27,14 @@ It is a [Launchpad](../launchpad/README.md) demo. Launch it from Launchpad and o
    - **The size is fixed** once the catalogue starts to load or the events start. The table keeps its rows, so launch the demo again for another size.
    - The size and the load's progress are saved in DynamoDB, so a replaced control task still knows the catalogue was loaded.
 3. **Inventory events**: set events per second (1 to 200, default 10) and **Start**. They update random positions of the catalogue.
-4. **Queries**: set queries per second (1 to 1000, default 1) and **Start**.
+   - If someone else has already started them, your Start is ignored: the page says so, and the rate you set is not applied.
+4. **Queries**: set queries per second (1 to 1000, default 1) and **Start**. A second Start is ignored the same way, scenario by scenario.
    - The rate is split evenly between the three scenarios.
    - The charts show p50, p95 and p99 per second for 5, 15 or 60 minutes.
    - A few percent of queries ask for SKUs that do not exist.
 5. **Reported by Confluent** shows the table's compute, scanned bytes and storage from the Metrics API. It is usage, not latency, and arrives minutes late.
-6. **Inventory console**: read-after-write of one position. It needs the catalogue loaded. Click **Console** in the left rail, then:
+6. **Resources** in the left rail lists the environment, the cluster, the topic, its schema and the Lightning Table, with links into the Confluent Cloud console. Confluent does not document the console's page addresses, so the links have not been checked against a live console yet, and the page says so.
+7. **Inventory console**: read-after-write of one position. It needs the catalogue loaded. Click **Console** in the left rail, then:
    1. **Select** picks a random store and SKU that the catalogue stocks. The SKU and location ID show large.
    2. **Query** reads the position's quantity from the table by primary key. It shows the quantity, the time and the latency.
    3. **Sell 1** or **Stock 1** writes the quantity minus or plus 1 to Kafka. The result shows the quantity read, the quantity written, the acknowledgement time, the partition and the offset. The quantity from step 2 does not change: it is marked "Changed since this query".
@@ -41,7 +44,7 @@ It is a [Launchpad](../launchpad/README.md) demo. Launch it from Launchpad and o
    - The first Sell or Stock after the control task starts takes longer, because it connects to Kafka.
    - The API is `POST /api/inventory/select|query|adjust` (see the design doc).
 
-- Nothing starts by itself.
+- Nothing starts by itself. The events and the queries run until you stop them, and the cluster is billed meanwhile. Launchpad's **Stop simulations** action (for its admin) stops the events and the queries from outside; it does not stop a catalogue load.
 - The query tasks measure latency from request sent to answer fully read.
 - They run in the same AWS region as the cluster, so the latency includes the network.
 
@@ -61,7 +64,8 @@ Three ECS services run one image:
 
 - Terraform creates the table (`confluent_rtce_topic`) and removes it on destroy. There is no Launchpad shutdown hook.
 - The control task reads the table's status. It shows it and keeps the loads off until the table is active.
-- The control task keeps the catalogue's size and the load's progress in a DynamoDB table that Terraform makes and removes. It may read and write one item of it and nothing else in DynamoDB.
+- The control task keeps the catalogue's size and the load's progress in a DynamoDB table that Terraform makes and removes, and which loads run in a second item of it (what makes a second Start a no-op). It may read and write items of that table and nothing else in DynamoDB.
+- Launchpad links to the demo with a signed link that expires, and can stop the simulations through a control hook (`POST /control`, with its own token). Both are described in the design doc ("Access").
 - For the console, the control task also looks one position up in the table and writes one record at a time. It does so with the keys of its own service account (`console`), not the producers' or the query tasks'.
 - Six Confluent service accounts keep each task to what it uses. See "Confluent permissions" in the design doc.
 

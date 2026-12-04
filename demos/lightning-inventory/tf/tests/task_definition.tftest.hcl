@@ -104,6 +104,23 @@ mock_provider "random" {
 
 mock_provider "time" {}
 
+# The three tokens get their own values, so a test can tell them apart (the mock gives every
+# random_password the same one).
+override_resource {
+  target = random_password.access_token
+  values = { result = "accesstokenaccesstokenaccess1234" }
+}
+
+override_resource {
+  target = random_password.worker_token
+  values = { result = "workertokenworkertokenworker1234" }
+}
+
+override_resource {
+  target = random_password.control_token
+  values = { result = "controltokencontroltokencontrol12" }
+}
+
 # Each service account gets its own id, so a test can tell them apart. (An override at the top of
 # the file applies from the first run: a run's own override would not touch an account an earlier
 # run created.)
@@ -168,8 +185,8 @@ run "task_definitions" {
   }
 
   assert {
-    condition     = alltrue([for r, t in aws_ecs_task_definition.role : length([for e in jsondecode(t.container_definitions)[0].environment : e if can(regex("(?i)secret|password|token|key$", e.name))]) == 0])
-    error_message = "a secret is in a plain environment variable; it must come from Secrets Manager"
+    condition     = alltrue([for r, t in aws_ecs_task_definition.role : length([for e in jsondecode(t.container_definitions)[0].environment : e if can(regex("(?i)secret|password|token|key$", e.name)) && e.name != "LIGHTNING_ACCESS_PUBLIC_KEY"]) == 0])
+    error_message = "a secret is in a plain environment variable; it must come from Secrets Manager (the access public key is public, and the only exception)"
   }
 
   assert {
@@ -193,9 +210,28 @@ run "task_definitions" {
     error_message = "only the control task may hold the access token, which opens the UI"
   }
 
+  # The control hook's token is the hook's alone: only the control task holds it, it is not another
+  # token, and it is in the secret under its own name.
   assert {
-    condition     = toset([for s in jsondecode(aws_ecs_task_definition.role["control"].container_definitions)[0].secrets : s.name]) == toset(["LIGHTNING_ACCESS_TOKEN", "LIGHTNING_WORKER_TOKEN", "LIGHTNING_STATUS_API_KEY", "LIGHTNING_STATUS_API_SECRET", "LIGHTNING_CLOUD_API_KEY", "LIGHTNING_CLOUD_API_SECRET", "LIGHTNING_CONSOLE_KAFKA_API_KEY", "LIGHTNING_CONSOLE_KAFKA_API_SECRET", "LIGHTNING_CONSOLE_GLOBAL_API_KEY", "LIGHTNING_CONSOLE_GLOBAL_API_SECRET"])
-    error_message = "the control task holds the two tokens, the status key (CloudClusterAdmin), the read-only Cloud key and the console's two keys, and no producer or query key"
+    condition     = !contains([for s in jsondecode(aws_ecs_task_definition.role["producer"].container_definitions)[0].secrets : s.name], "LIGHTNING_CONTROL_TOKEN") && !contains([for s in jsondecode(aws_ecs_task_definition.role["query"].container_definitions)[0].secrets : s.name], "LIGHTNING_CONTROL_TOKEN")
+    error_message = "only the control task may hold the control token, which can stop the simulations"
+  }
+
+  assert {
+    condition = (
+      alltrue([for s in jsondecode(aws_ecs_task_definition.role["control"].container_definitions)[0].secrets : endswith(s.valueFrom, ":CONTROL_TOKEN::") if s.name == "LIGHTNING_CONTROL_TOKEN"])
+      && jsondecode(nonsensitive(aws_secretsmanager_secret_version.demo.secret_string)).CONTROL_TOKEN == random_password.control_token.result
+      && random_password.control_token.result != random_password.access_token.result
+      && random_password.control_token.result != random_password.worker_token.result
+      && jsondecode(nonsensitive(aws_secretsmanager_secret_version.demo.secret_string)).CONTROL_TOKEN != jsondecode(nonsensitive(aws_secretsmanager_secret_version.demo.secret_string)).ACCESS_TOKEN
+      && length(random_password.control_token.result) >= 24
+    )
+    error_message = "the control token is its own secret: injected from CONTROL_TOKEN, not the access or worker token, at least 24 characters"
+  }
+
+  assert {
+    condition     = toset([for s in jsondecode(aws_ecs_task_definition.role["control"].container_definitions)[0].secrets : s.name]) == toset(["LIGHTNING_ACCESS_TOKEN", "LIGHTNING_WORKER_TOKEN", "LIGHTNING_CONTROL_TOKEN", "LIGHTNING_STATUS_API_KEY", "LIGHTNING_STATUS_API_SECRET", "LIGHTNING_CLOUD_API_KEY", "LIGHTNING_CLOUD_API_SECRET", "LIGHTNING_CONSOLE_KAFKA_API_KEY", "LIGHTNING_CONSOLE_KAFKA_API_SECRET", "LIGHTNING_CONSOLE_GLOBAL_API_KEY", "LIGHTNING_CONSOLE_GLOBAL_API_SECRET"])
+    error_message = "the control task holds the three tokens (access, worker, control), the status key (CloudClusterAdmin), the read-only Cloud key and the console's two keys, and no producer or query key"
   }
 
   # Each task's keys are the keys of its own account: the secret a name is injected from is
@@ -347,12 +383,132 @@ run "catalogue_table" {
   }
 }
 
+# Without a public key (an older Launchpad, or a demo Launchpad passed none) the link is today's:
+# the access token in the address, and the control tasks told the legacy mode.
 run "launchpad_interface" {
   command = apply
 
   assert {
-    condition     = startswith(nonsensitive(output.launchpad_url), "https://d111111abcdef8.cloudfront.net/?access=") && length(nonsensitive(random_password.access_token.result)) >= 24
-    error_message = "launchpad_url must be an HTTPS address on CloudFront, with an access token"
+    condition     = nonsensitive(output.launchpad_url) == "https://d111111abcdef8.cloudfront.net/?access=accesstokenaccesstokenaccess1234" && length(nonsensitive(random_password.access_token.result)) >= 24
+    error_message = "launchpad_url must be an HTTPS address on CloudFront, with an access token, when no public key is given"
+  }
+
+  assert {
+    condition     = { for e in jsondecode(aws_ecs_task_definition.role["control"].container_definitions)[0].environment : e.name => e.value }["LIGHTNING_ACCESS_PUBLIC_KEY"] == "" && { for e in jsondecode(aws_ecs_task_definition.role["control"].container_definitions)[0].environment : e.name => e.value }["LIGHTNING_LAUNCHPAD_AUD"] == "lightning-inventory/default"
+    error_message = "with no public key the control task is told the legacy mode (an empty key), and its audience is <demo>/default"
+  }
+  # A legacy instance has no keepers, so an ordinary update keeps the token it has: adding keepers to
+  # a password that exists would replace it (the random provider treats null to a map as a change).
+  assert {
+    condition     = random_password.access_token.keepers == null
+    error_message = "a legacy instance's access token has no keepers, so a plain update does not replace it"
+  }
+}
+
+# With a public key the link is signed by Launchpad: the address has no token, and the control task
+# is given the key and the audience of this instance.
+run "launchpad_interface_signed_links" {
+  command = apply
+
+  variables {
+    launchpad_access_public_key = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEGki3yJR4hjLadhpnXs8fNyGrt/GetNZUaR+WVkNVpBugNgaLlSKF1lcuUckO1fveCGvOJ7sa30WCabFjTiZNyQ=="
+    launchpad_instance_id       = "3f9a1c"
+  }
+
+  assert {
+    condition     = nonsensitive(output.launchpad_url) == "https://d111111abcdef8.cloudfront.net/"
+    error_message = "with signed links launchpad_url is the bare HTTPS address on CloudFront, with no token"
+  }
+
+  assert {
+    condition     = !strcontains(nonsensitive(output.launchpad_url), nonsensitive(random_password.access_token.result)) && !strcontains(nonsensitive(output.launchpad_url), "access=")
+    error_message = "the access token must not be in the link"
+  }
+
+  assert {
+    condition     = { for e in jsondecode(aws_ecs_task_definition.role["control"].container_definitions)[0].environment : e.name => e.value }["LIGHTNING_ACCESS_PUBLIC_KEY"] == var.launchpad_access_public_key && { for e in jsondecode(aws_ecs_task_definition.role["control"].container_definitions)[0].environment : e.name => e.value }["LIGHTNING_LAUNCHPAD_AUD"] == "lightning-inventory/3f9a1c"
+    error_message = "the control task is given the public key and the audience <demo id>/<instance id>"
+  }
+
+  assert {
+    condition     = alltrue([for r in ["producer", "query"] : !contains([for e in jsondecode(aws_ecs_task_definition.role[r].container_definitions)[0].environment : e.name], "LIGHTNING_ACCESS_PUBLIC_KEY") && !contains([for e in jsondecode(aws_ecs_task_definition.role[r].container_definitions)[0].environment : e.name], "LIGHTNING_LAUNCHPAD_AUD")])
+    error_message = "only the control task, which has the gate, is given the access link settings"
+  }
+
+  assert {
+    condition     = !strcontains(nonsensitive(aws_secretsmanager_secret_version.demo.secret_string), "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE")
+    error_message = "the public key is not a secret and does not go in the secret"
+  }
+
+  # An instance that moves from the legacy mode to signed links gets a new access token: the one in
+  # the old link (which never expired) could otherwise still compute a session cookie.
+  assert {
+    condition     = random_password.access_token.keepers["signed"] == "true" && length(random_password.access_token.keepers) == 1
+    error_message = "the access token's keepers are { signed = \"true\" } in the signed mode, so it is regenerated when an instance moves between the modes"
+  }
+}
+
+# A key that is not the standard base64 of a DER key fails at plan time, not in a crash-looping task.
+run "a_malformed_access_public_key_is_refused" {
+  command = plan
+
+  variables {
+    launchpad_access_public_key = "not base64!"
+  }
+
+  expect_failures = [var.launchpad_access_public_key]
+}
+
+run "an_access_public_key_of_white_space_is_refused" {
+  command = plan
+
+  variables {
+    launchpad_access_public_key = " "
+  }
+
+  expect_failures = [var.launchpad_access_public_key]
+}
+
+run "an_unpadded_access_public_key_is_refused" {
+  command = plan
+
+  variables {
+    launchpad_access_public_key = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEGki3yJR4hjLadhpnXs8fNyGrt/GetNZUaR+WVkNVpBugNgaLlSKF1lcuUckO1fveCGvOJ7sa30WCabFjTiZNyQ"
+  }
+
+  expect_failures = [var.launchpad_access_public_key]
+}
+
+run "an_instance_id_that_is_not_one_is_refused" {
+  command = plan
+
+  variables {
+    launchpad_instance_id = "../etc"
+  }
+
+  expect_failures = [var.launchpad_instance_id]
+}
+
+# Launchpad's control hook: where to post a command and the bearer. The URL is HTTPS on CloudFront
+# (which reaches the control task), the token is the control token, and the output is sensitive.
+run "launchpad_control_hook" {
+  command = apply
+
+  assert {
+    condition     = jsondecode(nonsensitive(output.launchpad_control)).url == "https://d111111abcdef8.cloudfront.net/control" && startswith(jsondecode(nonsensitive(output.launchpad_control)).url, "https://")
+    error_message = "launchpad_control.url must be https, on CloudFront, at /control"
+  }
+
+  assert {
+    condition     = jsondecode(nonsensitive(output.launchpad_control)).token == "controltokencontroltokencontrol12" && jsondecode(nonsensitive(output.launchpad_control)).token == random_password.control_token.result
+    error_message = "launchpad_control.token must be the control token"
+  }
+
+  assert {
+    condition = (jsondecode(nonsensitive(output.launchpad_control)).token != random_password.access_token.result
+      && jsondecode(nonsensitive(output.launchpad_control)).token != random_password.worker_token.result
+    && toset(keys(jsondecode(nonsensitive(output.launchpad_control)))) == toset(["token", "url"]))
+    error_message = "the hook's token is never the access or worker token, and the output is exactly {url, token}"
   }
 }
 

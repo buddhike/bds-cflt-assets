@@ -55,6 +55,16 @@ type Options struct {
 	Tables                             Tables
 	Latency                            LatencyReader
 	Usage                              UsageReader
+	// Links, when set, is the signed-link mode of the access gate: Launchpad gave the demo a public
+	// key, links expire, and the raw AccessToken no longer opens the demo. Nil is the legacy mode,
+	// where the link carries the AccessToken itself. See accesslink.go.
+	Links *LinkVerifier
+	// ControlToken is the bearer of POST /control (Launchpad's control hook). It is its own secret:
+	// never the access token or the worker token. Empty turns the route off (it answers 401).
+	ControlToken string
+	// EnvironmentID and KafkaClusterID are where the Resources page's links into the Confluent
+	// Cloud console point (consolelinks.go).
+	EnvironmentID, KafkaClusterID string
 	// Catalog is the density of the population the console accepts positions from, the same as
 	// the producers' and at the full size. The size in use is the one the operator chose
 	// (catalogueSize), which control also tells the workers in every plan.
@@ -62,6 +72,10 @@ type Options struct {
 	// Store keeps the catalogue's state (its size and the progress of its load) across a
 	// restart of this task. Nil keeps it in memory only, as the tests do.
 	Store catalogstore.Store
+	// Sim keeps which loads run, so that a second Start is ignored (simulation.go). Nil keeps it
+	// in memory, which is right for one task and for the tests. A task that is given a table also
+	// resets what a task before it left marked as running.
+	Sim catalogstore.Simulation
 	// Positions and Writer are the console's look-up and write. The console answers 503 while
 	// either is nil.
 	Positions PositionReader
@@ -112,6 +126,12 @@ type Service struct {
 	// sizeChanges bounds how often the size is changed.
 	sizeChanges *tokenBucket
 
+	// simMu serialises the claims (a start: claim, then start the engine, release if that fails)
+	// and the writes of a stop to the table, so a start never sees a stop half done. It is taken
+	// before saveMu and mu, and the table is called with it held and with mu not held. A stop
+	// changes the engine under mu first and does not wait for it.
+	simMu sync.Mutex
+
 	mu      sync.Mutex
 	events  load
 	queries queryLoad
@@ -131,6 +151,17 @@ type Service struct {
 		message string
 		err     string
 	}
+	// settleQueued says a goroutine of settleSoon has been queued and has not begun; bg waits for them
+	// (the tests, a shutdown). mu guards settleQueued.
+	settleQueued bool
+	bg           sync.WaitGroup
+	// release holds the loads whose stop the table has not been told yet (a stop whose write failed,
+	// a start that failed after its claim, and every load at the task's start). A start settles it
+	// before it claims, and the loop of Run retries it. mu guards it.
+	release map[string]bool
+	// lastSimLog is when a failure of the simulation's state was last logged, so an outage is a line
+	// a minute. mu guards it.
+	lastSimLog time.Time
 	// dirty says the load's progress changed since it was last kept; the save loop keeps it.
 	dirty bool
 	// saveErr is what the state says while the load's progress is not in the store ("" when it is).
@@ -167,8 +198,21 @@ func New(o Options) *Service {
 	if o.Now == nil {
 		o.Now = time.Now
 	}
+	// A table that a task before this one may have left marked "running" is reset: a billed
+	// cluster never resumes a load nobody asked for. That is a write, so it is done by the loop of
+	// Run (and by the first start, which settles it first), not here, and the restore's time in
+	// front of the health check grace stays what main_test.go measures.
+	release := map[string]bool{}
+	if o.Sim == nil {
+		o.Sim = catalogstore.NewMemorySimulation()
+	} else {
+		for _, name := range allLoads() {
+			release[name] = true
+		}
+	}
 	svc := &Service{
 		o:        o,
+		release:  release,
 		events:   load{rate: worker.DefaultEventsPerSec},
 		queries:  queryLoad{load: load{rate: worker.DefaultQueriesPerSec}, scenarios: map[string]bool{}},
 		workers:  map[string]*workerInfo{},
@@ -351,6 +395,21 @@ type LoadChange struct {
 	Scenarios map[string]bool `json:"scenarios,omitempty"`
 }
 
+// LoadResult says what a change did. A start that was ignored because the load already runs is
+// not an error: it is Started false and Running true, and what the request set was not applied.
+type LoadResult struct {
+	// Started: this request started the load, or at least one scenario of it.
+	Started bool `json:"started"`
+	// Stopped: this request stopped something that was running. Not sent to the browser; the
+	// control hook uses it to tell "applied" from "noop".
+	Stopped bool `json:"-"`
+	// Running: the load runs after the request (for the queries, at least one scenario does).
+	Running bool `json:"running"`
+	// Ignored are the loads the request asked to start and did not, because they already run:
+	// "events", or scenario names. Its rate was not applied either.
+	Ignored []string `json:"ignored,omitempty"`
+}
+
 // checkRate refuses a rate outside 1..maxRate.
 func checkRate(rate *int, maxRate int) error {
 	if rate != nil && (*rate < 1 || *rate > maxRate) {
@@ -359,46 +418,116 @@ func checkRate(rate *int, maxRate int) error {
 	return nil
 }
 
-// change applies a change to the events (the only load that has no table requirement).
-func (s *Service) change(l *load, c LoadChange, maxRate int) error {
+// ChangeEvents starts, stops or re-rates the live events (1..200 per second). It is ApplyEvents
+// for a caller that wants only the error.
+func (s *Service) ChangeEvents(c LoadChange) error {
+	_, err := s.ApplyEvents(c)
+	return err
+}
+
+// ChangeQueries is ApplyQueries for a caller that wants only the error.
+func (s *Service) ChangeQueries(c LoadChange) error {
+	_, err := s.ApplyQueries(c)
+	return err
+}
+
+// ApplyEvents starts, stops or re-rates the live events (the only load that has no table
+// requirement).
+//
+// A start is a claim first (see simulation.go): only the caller that wins it starts the events and
+// sets their rate. A start that loses is answered, and nothing else of it is applied. A stop
+// changes the engine at once and then tells the table.
+func (s *Service) ApplyEvents(c LoadChange) (LoadResult, error) {
 	if len(c.Scenarios) > 0 {
-		return fmt.Errorf("%w: this load has no scenarios", ErrInvalid)
+		return LoadResult{}, fmt.Errorf("%w: this load has no scenarios", ErrInvalid)
 	}
-	if err := checkRate(c.Rate, maxRate); err != nil {
-		return err
+	if err := checkRate(c.Rate, worker.MaxEventsPerSec); err != nil {
+		return LoadResult{}, err
 	}
-	if c.Running != nil && *c.Running {
-		// The events write positions of the catalogue as it is now: from here on it is that
-		// one, whatever the load of the catalogue does later. The size is fixed, and kept, before
-		// the first of them is sent.
-		if err := s.fixSize(); err != nil {
-			return err
-		}
+	switch {
+	case c.Running != nil && *c.Running:
+		return s.startEvents(c)
+	case c.Running != nil:
+		return s.stopEvents(c), nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if c.Rate != nil {
-		l.rate = *c.Rate
+		s.events.rate = *c.Rate
 	}
-	if c.Running != nil {
-		l.running = *c.Running
-	}
-	return nil
+	return LoadResult{Running: s.events.running}, nil
 }
 
-// ChangeEvents starts, stops or re-rates the live events (1..200 per second).
-func (s *Service) ChangeEvents(c LoadChange) error {
-	return s.change(&s.events, c, worker.MaxEventsPerSec)
+func (s *Service) startEvents(c LoadChange) (LoadResult, error) {
+	s.simMu.Lock()
+	defer s.simMu.Unlock()
+	won, err := s.claim([]string{loadEvents})
+	if err != nil {
+		return LoadResult{}, err
+	}
+	if len(won) == 0 {
+		// The table says they run, and this task's engine runs them (a load it is not running is a
+		// stale claim, which claim has released and claimed again). Whoever started them chose the
+		// rate: this one is not applied.
+		return LoadResult{Running: true, Ignored: []string{loadEvents}}, nil
+	}
+	// The events write positions of the catalogue as it is now: from here on it is that one,
+	// whatever the load of the catalogue does later. The size is fixed, and kept, before the first
+	// of them is sent. If that fails the claim is given back.
+	if err := s.fixSize(); err != nil {
+		s.giveBack(loadEvents)
+		return LoadResult{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if c.Rate != nil {
+		s.events.rate = *c.Rate
+	}
+	s.events.running = true
+	return LoadResult{Started: true, Running: true}, nil
 }
 
-// ChangeQueries starts, stops or re-rates the queries (1..1000 per second, in total, shared
-// equally by the scenarios that run). Each scenario starts and stops on its own.
-func (s *Service) ChangeQueries(c LoadChange) error {
+func (s *Service) stopEvents(c LoadChange) LoadResult {
+	s.mu.Lock()
+	if c.Rate != nil {
+		s.events.rate = *c.Rate
+	}
+	was := s.stopEventsLocked()
+	s.mu.Unlock()
+	s.settleSoon()
+	return LoadResult{Stopped: was}
+}
+
+// stopEventsLocked stops the events in the engine and owes the table the release. It reports
+// whether they were running. The caller holds mu, and then calls settleReleases without it.
+func (s *Service) stopEventsLocked() bool {
+	was := s.events.running
+	s.events.running = false
+	if was {
+		s.release[loadEvents] = true
+	}
+	return was
+}
+
+// stopScenariosLocked stops these query scenarios in the engine and owes the table their release.
+// The caller holds mu, and then calls settleReleases without it.
+func (s *Service) stopScenariosLocked(names []string) {
+	for _, sc := range names {
+		s.queries.scenarios[sc] = false
+		s.release[sc] = true
+	}
+	s.queries.running = anyOn(s.queries.scenarios)
+}
+
+// ApplyQueries starts, stops or re-rates the queries (1..1000 per second, in total, shared equally
+// by the scenarios that run). Each scenario starts and stops on its own, and each start is its own
+// claim: a scenario that already runs is ignored, and a request that starts nothing sets no rate.
+func (s *Service) ApplyQueries(c LoadChange) (LoadResult, error) {
 	if err := checkRate(c.Rate, worker.MaxQueriesPerSec); err != nil {
-		return err
+		return LoadResult{}, err
 	}
 	if len(c.Scenarios) > len(protocol.Scenarios) {
-		return fmt.Errorf("%w: too many scenarios", ErrInvalid)
+		return LoadResult{}, fmt.Errorf("%w: too many scenarios", ErrInvalid)
 	}
 	names := make([]string, 0, len(c.Scenarios))
 	for sc := range c.Scenarios {
@@ -407,11 +536,25 @@ func (s *Service) ChangeQueries(c LoadChange) error {
 	sort.Strings(names)
 	for _, sc := range names {
 		if !slices.Contains(protocol.Scenarios, sc) {
-			return fmt.Errorf("%w: unknown scenario %q", ErrInvalid, sc)
+			return LoadResult{}, fmt.Errorf("%w: unknown scenario %q", ErrInvalid, sc)
 		}
 	}
+	// What the request asks to run. A start that asks for nothing to run is a stop or a re-rate.
+	asked := map[string]bool{}
+	if c.Running != nil && *c.Running {
+		for _, sc := range protocol.Scenarios {
+			asked[sc] = true
+		}
+	}
+	for sc, on := range c.Scenarios {
+		asked[sc] = on
+	}
+	wantsStart := false
+	for _, on := range asked {
+		wantsStart = wantsStart || on
+	}
+
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	next := map[string]bool{}
 	for sc, on := range s.queries.scenarios {
 		next[sc] = on
@@ -424,23 +567,86 @@ func (s *Service) ChangeQueries(c LoadChange) error {
 	for sc, on := range c.Scenarios {
 		next[sc] = on
 	}
-	anyOn := false
-	for _, on := range next {
-		anyOn = anyOn || on
+	var starts, stops []string
+	for _, sc := range protocol.Scenarios {
+		switch {
+		case next[sc] && !s.queries.scenarios[sc]:
+			starts = append(starts, sc)
+		case !next[sc] && s.queries.scenarios[sc]:
+			stops = append(stops, sc)
+		}
 	}
-	// Only a start needs the table: stopping is always allowed.
-	starts := false
-	for sc, on := range next {
-		starts = starts || (on && !s.queries.scenarios[sc])
+	// Only a start needs the table: stopping is always allowed. A refused request changes nothing.
+	if len(starts) > 0 && s.table.phase != lightning.PhaseActive {
+		s.mu.Unlock()
+		return LoadResult{}, fmt.Errorf("%w: the Lightning Table is not active yet", ErrConflict)
 	}
-	if starts && s.table.phase != lightning.PhaseActive {
-		return fmt.Errorf("%w: the Lightning Table is not active yet", ErrConflict)
-	}
-	if c.Rate != nil {
+	// The stops are applied at once, and the table is told after.
+	s.stopScenariosLocked(stops)
+	if !wantsStart && c.Rate != nil {
 		s.queries.rate = *c.Rate
 	}
-	s.queries.scenarios, s.queries.running = next, anyOn
-	return nil
+	s.mu.Unlock()
+
+	var won []string
+	if len(starts) > 0 {
+		var err error
+		if won, err = s.startQueries(c, starts); err != nil {
+			return LoadResult{Stopped: len(stops) > 0}, err
+		}
+	} else {
+		s.settleSoon()
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	res := LoadResult{Started: len(won) > 0, Stopped: len(stops) > 0, Running: s.queries.running}
+	for _, sc := range protocol.Scenarios {
+		if asked[sc] && !slices.Contains(won, sc) {
+			res.Ignored = append(res.Ignored, sc)
+		}
+	}
+	return res, nil
+}
+
+// startQueries claims the scenarios and starts the ones this caller won, in memory, before the
+// next start can claim. The rate is the one of whoever starts the load from rest: a start of one
+// more scenario of a load that is running keeps the rate that is there, and a start that wins
+// nothing sets none. A claim that was won while the table has stopped being active is given back.
+func (s *Service) startQueries(c LoadChange, scenarios []string) ([]string, error) {
+	s.simMu.Lock()
+	defer s.simMu.Unlock()
+	won, err := s.claim(scenarios)
+	if err != nil {
+		return nil, err
+	}
+	if len(won) == 0 {
+		return nil, nil
+	}
+	s.mu.Lock()
+	if s.table.phase != lightning.PhaseActive {
+		s.mu.Unlock()
+		s.giveBack(won...)
+		return nil, fmt.Errorf("%w: the Lightning Table is not active yet", ErrConflict)
+	}
+	defer s.mu.Unlock()
+	if c.Rate != nil && !s.queries.running {
+		s.queries.rate = *c.Rate
+	}
+	for _, sc := range won {
+		s.queries.scenarios[sc] = true
+	}
+	s.queries.running = true
+	return won, nil
+}
+
+func anyOn(m map[string]bool) bool {
+	for _, on := range m {
+		if on {
+			return true
+		}
+	}
+	return false
 }
 
 // StartSeed begins the one-off load of the catalogue. It fixes the catalogue's size. The new load

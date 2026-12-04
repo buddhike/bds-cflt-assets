@@ -1,6 +1,8 @@
 package server
 
 import (
+	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -16,6 +18,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"time"
 
 	"lightninginv/internal/protocol"
 )
@@ -30,14 +33,16 @@ const (
 	maxBody    = 1 << 20
 )
 
-// Handler serves the UI and API in assets (the built Svelte app) and the workers' heartbeat.
-// There is no shutdown hook: Terraform owns everything the demo creates.
+// Handler serves the UI and API in assets (the built Svelte app), the workers' heartbeat and
+// Launchpad's control hook. There is no shutdown hook: Terraform owns everything the demo creates.
 func (s *Service) Handler(assets fs.FS) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/state", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, http.StatusOK, s.State()) })
 	mux.HandleFunc("GET /api/latency", s.handleLatency)
-	mux.HandleFunc("POST /api/events", s.handleLoad(s.ChangeEvents))
-	mux.HandleFunc("POST /api/queries", s.handleLoad(s.ChangeQueries))
+	mux.HandleFunc("POST /api/events", s.handleLoad(s.ApplyEvents))
+	mux.HandleFunc("POST /api/queries", s.handleLoad(s.ApplyQueries))
+	// The Resources page: links into the Confluent Cloud console (consolelinks.go).
+	mux.HandleFunc("GET /api/resources", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, http.StatusOK, s.Resources()) })
 	mux.HandleFunc("POST /api/catalogue/size", s.handleCatalogueSize)
 	mux.HandleFunc("POST /api/catalogue/load", func(w http.ResponseWriter, _ *http.Request) {
 		if err := s.StartSeed(); err != nil {
@@ -62,6 +67,9 @@ func (s *Service) Handler(assets fs.FS) http.Handler {
 	root.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "ok") })
 	// Workers: the worker token, and never through CloudFront, which people use.
 	root.HandleFunc("POST "+protocol.HeartbeatPath, s.handleHeartbeat)
+	// Launchpad's control hook: outside the cookie gate, the bearer control token only, and through
+	// CloudFront (Launchpad is not on the VPC). See control.go.
+	root.HandleFunc("POST "+ControlPath, s.handleControl)
 	root.Handle("/", securityHeaders(s.gate(mux)))
 	return recoverer(root)
 }
@@ -166,17 +174,26 @@ func (s *Service) handleLatency(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"series": series, "now": s.o.Now().Unix()})
 }
 
-func (s *Service) handleLoad(apply func(LoadChange) error) http.HandlerFunc {
+// loadResponse is what a start or stop answers: the state, which the page shows, and what the
+// request did. A start that lost (another user's started the load first) is 200 with started
+// false and running true, and what it asked for was not applied.
+type loadResponse struct {
+	State
+	LoadResult
+}
+
+func (s *Service) handleLoad(apply func(LoadChange) (LoadResult, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var c LoadChange
 		if !decode(w, r, &c) {
 			return
 		}
-		if err := apply(c); err != nil {
+		res, err := apply(c)
+		if err != nil {
 			writeError(w, statusFor(err), err)
 			return
 		}
-		writeJSON(w, http.StatusOK, s.State())
+		writeJSON(w, http.StatusOK, loadResponse{State: s.State(), LoadResult: res})
 	}
 }
 
@@ -213,38 +230,82 @@ func statusFor(err error) int {
 	return http.StatusInternalServerError
 }
 
-// cookieValue is what the cookie holds: not the token, so the cookie is not a copy of the link.
+// cookieValue is what the cookie holds in the legacy mode: not the token, so the cookie is not a
+// copy of the link.
 func cookieValue(token string) string {
 	sum := sha256.Sum256([]byte("lightning-session:" + token))
 	return hex.EncodeToString(sum[:])
 }
 
 // gate lets a request through only if it carries the access cookie. A request with the
-// token in its address is given the cookie and sent to the same page without the token.
+// access link in its address is given the cookie and sent to the same page without it.
+//
+// There are two modes, chosen by whether Launchpad gave the demo a public key (Options.Links):
+//
+//   - No key (legacy): the link carries the raw access token, and the cookie is a hash of it that
+//     never expires (7 days). Exactly what the demo did before signed links.
+//   - A key: the link is signed by Launchpad and expires. The raw token is refused. The cookie is
+//     "<exp>.<mac>", checked on every request, and a response that is still being written when it
+//     ends is cut at exp (the request's context ends then).
 func (s *Service) gate(next http.Handler) http.Handler {
-	want := cookieValue(s.o.AccessToken)
+	legacy := cookieValue(s.o.AccessToken)
+	links := s.o.Links
+	// openWithLink gives the cookie a valid ?access= earns and sends the person to the same page
+	// without it. It reports whether it did, and has then answered.
+	openWithLink := func(w http.ResponseWriter, r *http.Request) bool {
+		token := r.URL.Query().Get(AccessParam)
+		if token == "" || r.Method != http.MethodGet {
+			return false
+		}
+		value, maxAge, ok := s.exchange(token)
+		if !ok {
+			return false
+		}
+		http.SetCookie(w, &http.Cookie{
+			Name: CookieName, Value: value, Path: "/", HttpOnly: true,
+			// Lax: the first visit is a click from Launchpad, a cross-site redirect chain.
+			// Every state change is a non-GET and needs the header as well.
+			SameSite: http.SameSiteLaxMode,
+			Secure:   viaHTTPS(r),
+			MaxAge:   maxAge,
+		})
+		q := r.URL.Query()
+		q.Del(AccessParam)
+		dest := url.URL{Path: r.URL.Path, RawQuery: q.Encode()}
+		http.Redirect(w, r, dest.String(), http.StatusSeeOther)
+		return true
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if c, err := r.Cookie(CookieName); err == nil && equal(c.Value, want) {
-			if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Header.Get(CSRFHeader) != "1" {
-				writeError(w, http.StatusForbidden, errors.New("missing request header"))
-				return
-			}
-			next.ServeHTTP(w, r)
+		// Signed links: the link is looked at first. A valid one is exchanged for a fresh cookie and
+		// the person is sent to the clean address even when a valid cookie is already there, so a live
+		// link never stays in the address bar or the history. An invalid one is not a reason to refuse
+		// a valid cookie. (Legacy: the cookie first, as the demo always did.)
+		if links != nil && openWithLink(w, r) {
 			return
 		}
-		if token := r.URL.Query().Get(AccessParam); token != "" && equal(token, s.o.AccessToken) && r.Method == http.MethodGet {
-			http.SetCookie(w, &http.Cookie{
-				Name: CookieName, Value: want, Path: "/", HttpOnly: true,
-				// Lax: the first visit is a click from Launchpad, a cross-site redirect chain.
-				// Every state change is a non-GET and needs the header as well.
-				SameSite: http.SameSiteLaxMode,
-				Secure:   viaHTTPS(r),
-				MaxAge:   7 * 24 * 3600,
-			})
-			q := r.URL.Query()
-			q.Del(AccessParam)
-			dest := url.URL{Path: r.URL.Path, RawQuery: q.Encode()}
-			http.Redirect(w, r, dest.String(), http.StatusSeeOther)
+		if c, err := r.Cookie(CookieName); err == nil {
+			var until time.Time
+			ok := false
+			if links == nil {
+				ok = equal(c.Value, legacy)
+			} else if exp, err := links.Session(s.o.AccessToken, c.Value, s.o.Now()); err == nil {
+				ok, until = true, time.Unix(exp, 0)
+			}
+			if ok {
+				if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Header.Get(CSRFHeader) != "1" {
+					writeError(w, http.StatusForbidden, errors.New("missing request header"))
+					return
+				}
+				if !until.IsZero() {
+					ctx, cancel := context.WithDeadline(r.Context(), until)
+					defer cancel()
+					r = r.WithContext(ctx)
+				}
+				next.ServeHTTP(w, r)
+				return
+			}
+		}
+		if links == nil && openWithLink(w, r) {
 			return
 		}
 		if strings.HasPrefix(r.URL.Path, "/api/") {
@@ -253,8 +314,34 @@ func (s *Service) gate(next http.Handler) http.Handler {
 		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusUnauthorized)
+		if links != nil {
+			_, _ = io.WriteString(w, "This demo needs a link from Launchpad. A link expires after 24 hours: open the demo from Launchpad again.\n")
+			return
+		}
 		_, _ = io.WriteString(w, "This demo needs the link Launchpad shows, which carries its access token.\n")
 	})
+}
+
+// exchange turns the ?access= value into the cookie it earns, and how long that cookie lives.
+// Legacy: the raw access token earns the hash, for 7 days. Signed: only a link that verifies
+// earns a cookie, which lives until the link expires.
+func (s *Service) exchange(token string) (value string, maxAge int, ok bool) {
+	if s.o.Links == nil {
+		if !equal(token, s.o.AccessToken) {
+			return "", 0, false
+		}
+		return cookieValue(s.o.AccessToken), 7 * 24 * 3600, true
+	}
+	now := s.o.Now()
+	exp, err := s.o.Links.Link(token, now)
+	if err != nil {
+		return "", 0, false
+	}
+	left := exp - now.Unix()
+	if left <= 0 {
+		return "", 0, false
+	}
+	return SessionCookie(s.o.AccessToken, exp), int(left), true
 }
 
 // viaHTTPS reports whether the viewer used HTTPS, as the proxies in front say.
@@ -290,6 +377,19 @@ func writeError(w http.ResponseWriter, status int, err error) {
 // mistake or an attempt to set what is not theirs to set.
 func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 	return decodeJSON(w, r, v, true)
+}
+
+// lenientJSON reads one JSON value from b into v. Fields v does not have are ignored (the control
+// hook's, so that a newer Launchpad can add one), and anything after the value is refused.
+func lenientJSON(b []byte, v any) error {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("data after the JSON value")
+	}
+	return nil
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, v any, strict bool) bool {

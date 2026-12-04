@@ -467,9 +467,9 @@ func TestEachTaskGetsExactlyItsOwnKeys(t *testing.T) {
 			"LIGHTNING_GLOBAL_API_SECRET": {"GLOBAL_API_SECRET", "query_global", "secret", "query"},
 		},
 	}
-	// the tokens are not keys of any account
+	// the tokens are not keys of any account (the control task alone holds the control hook's)
 	tokens := map[string][]string{
-		config.RoleControl:  {"LIGHTNING_ACCESS_TOKEN=ACCESS_TOKEN", "LIGHTNING_WORKER_TOKEN=WORKER_TOKEN"},
+		config.RoleControl:  {"LIGHTNING_ACCESS_TOKEN=ACCESS_TOKEN", "LIGHTNING_WORKER_TOKEN=WORKER_TOKEN", "LIGHTNING_CONTROL_TOKEN=CONTROL_TOKEN"},
 		config.RoleProducer: {"LIGHTNING_WORKER_TOKEN=WORKER_TOKEN"},
 		config.RoleQuery:    {"LIGHTNING_WORKER_TOKEN=WORKER_TOKEN"},
 	}
@@ -871,6 +871,247 @@ func TestTheIAMResourcesAreExactlyTheKnownOnes(t *testing.T) {
 		}
 		if strings.Contains(readFile(t, f), "aws_dynamodb_table.catalogue") {
 			t.Errorf("%s refers to the catalogue's table", f)
+		}
+	}
+}
+
+// Launchpad's control hook (POST /control): its token is its own secret, held by the control task
+// alone, and the output Launchpad reads carries it with an HTTPS address on CloudFront.
+func TestTheControlHookTokenIsHeldByTheControlTaskAlone(t *testing.T) {
+	ecs := readFile(t, "../../tf/ecs.tf")
+	secrets := code(readFile(t, "../../tf/secrets.tf"))
+	outputs := code(readFile(t, "../../tf/outputs.tf"))
+
+	// Only control is given it, as a secret and never as a plain variable.
+	for _, role := range []string{config.RoleControl, config.RoleProducer, config.RoleQuery} {
+		src := block(t, ecs, role+"_secrets")
+		has := strings.Contains(src, `"LIGHTNING_CONTROL_TOKEN"`)
+		if want := role == config.RoleControl; has != want {
+			t.Errorf("%s_secrets holds LIGHTNING_CONTROL_TOKEN: %v, want %v", role, has, want)
+		}
+		if strings.Contains(block(t, ecs, role+"_env"), "CONTROL_TOKEN") {
+			t.Errorf("%s_env holds the control token as a plain variable", role)
+		}
+		read, required := readAndRequired(t, role)
+		if want := role == config.RoleControl; read["LIGHTNING_CONTROL_TOKEN"] != want || required["LIGHTNING_CONTROL_TOKEN"] != want {
+			t.Errorf("%s: config reads the control token %v and requires it %v, want both %v", role, read["LIGHTNING_CONTROL_TOKEN"], required["LIGHTNING_CONTROL_TOKEN"], want)
+		}
+	}
+	// It is injected from its own entry of the secret, which is its own random password.
+	if !regexp.MustCompile(`name\s*=\s*"LIGHTNING_CONTROL_TOKEN",\s*valueFrom\s*=\s*local\.from_secret\["CONTROL_TOKEN"\]`).MatchString(ecs) {
+		t.Error("LIGHTNING_CONTROL_TOKEN is not injected from the CONTROL_TOKEN entry")
+	}
+	if !regexp.MustCompile(`(?m)^\s*CONTROL_TOKEN\s*=\s*random_password\.control_token\.result\s*$`).MatchString(secrets) {
+		t.Error("the secret's CONTROL_TOKEN is not random_password.control_token")
+	}
+	if !regexp.MustCompile(`(?m)^resource "random_password" "control_token" \{`).MatchString(secrets) {
+		t.Error("tf/secrets.tf has no random_password.control_token")
+	}
+	// The three tokens are three passwords.
+	for entry, pw := range map[string]string{"ACCESS_TOKEN": "access_token", "WORKER_TOKEN": "worker_token", "CONTROL_TOKEN": "control_token"} {
+		if !regexp.MustCompile(`(?m)^\s*` + entry + `\s*=\s*random_password\.` + pw + `\.result\s*$`).MatchString(secrets) {
+			t.Errorf("the secret's %s is not random_password.%s", entry, pw)
+		}
+	}
+	// The password is used where the hook is: the secret and the output, nowhere else.
+	files, _ := filepath.Glob("../../tf/*.tf")
+	for _, f := range files {
+		src := code(readFile(t, f))
+		uses := strings.Count(src, "random_password.control_token")
+		switch filepath.Base(f) {
+		case "secrets.tf":
+			if uses != 1 {
+				t.Errorf("%s uses the control password %d times, want once (the secret)", f, uses)
+			}
+		case "outputs.tf":
+			if uses != 1 {
+				t.Errorf("%s uses the control password %d times, want once (launchpad_control)", f, uses)
+			}
+		default:
+			if uses != 0 {
+				t.Errorf("%s uses the control password: it is the hook's alone", f)
+			}
+		}
+	}
+	// The output: sensitive, an HTTPS URL on CloudFront at /control, the control token and nothing else.
+	out := regexp.MustCompile(`(?s)output "launchpad_control" \{(.*?)\n\}`).FindStringSubmatch(outputs)
+	if out == nil {
+		t.Fatal("tf/outputs.tf has no launchpad_control")
+	}
+	if !regexp.MustCompile(`(?m)^\s*sensitive\s*=\s*true\s*$`).MatchString(out[1]) {
+		t.Error("launchpad_control is not sensitive: its token would show in Terraform's output")
+	}
+	for _, want := range []string{`url   = "https://${aws_cloudfront_distribution.demo.domain_name}/control"`, `token = random_password.control_token.result`} {
+		if !strings.Contains(out[1], want) {
+			t.Errorf("launchpad_control lacks %s", want)
+		}
+	}
+	for _, not := range []string{"access_token", "worker_token", "http://"} {
+		if strings.Contains(out[1], not) {
+			t.Errorf("launchpad_control names %s", not)
+		}
+	}
+}
+
+// The hook is called by Launchpad, which is not in the VPC, so it goes through CloudFront. The
+// route is not behind a path rule, a second behaviour or a firewall that would refuse it, and the
+// request keeps its Authorization header and its POST. The one path that is refused through
+// CloudFront is the workers', and the app does that, not the routing.
+func TestTheControlRouteIsReachableThroughCloudFront(t *testing.T) {
+	cf := code(readFile(t, "../../tf/cloudfront.tf"))
+	if strings.Contains(cf, "ordered_cache_behavior") {
+		t.Error("tf/cloudfront.tf has a second cache behaviour: /control would have to be allowed in it")
+	}
+	if !regexp.MustCompile(`allowed_methods\s*=\s*\[[^\]]*"POST"`).MatchString(cf) {
+		t.Error("CloudFront does not forward POST: the hook is a POST")
+	}
+	// The origin request policy that forwards every viewer header, Authorization included.
+	if !strings.Contains(cf, "origin_request_policy_id = local.origin_policy_all_viewer_and_cf") || !strings.Contains(cf, `origin_policy_all_viewer_and_cf = "33f36d7e-f396-46d9-90e0-52428a34d9dc"`) {
+		t.Error("CloudFront does not forward the Authorization header to the app")
+	}
+	if strings.Contains(cf, "web_acl_id") {
+		t.Error("tf/cloudfront.tf has a web ACL: say here whether it lets POST /control through")
+	}
+	all := ""
+	files, _ := filepath.Glob("../../tf/*.tf")
+	for _, f := range files {
+		all += code(readFile(t, f)) + "\n"
+	}
+	for _, rule := range []string{`"aws_lb_listener_rule"`, `"aws_wafv2_`, `"aws_cloudfront_function"`, `lambda_function_association`} {
+		if strings.Contains(all, rule) {
+			t.Errorf("tf/ declares %s: a rule in front of the app may refuse POST /control, so decide it here", rule)
+		}
+	}
+	// The listener forwards everything to the one target group.
+	listener := regexp.MustCompile(`(?s)resource "aws_lb_listener" "http" \{(.*?)\n\}`).FindStringSubmatch(code(readFile(t, "../../tf/network.tf")))
+	if listener == nil || strings.Count(listener[1], "default_action") != 1 || !strings.Contains(listener[1], `type             = "forward"`) {
+		t.Error("the load balancer's listener is not one default action that forwards")
+	}
+	// In the app: the route is registered on the root mux, outside the gate, and not as /internal.
+	src := readFile(t, "../server/http.go")
+	route := strings.Index(src, `root.HandleFunc("POST "+ControlPath, s.handleControl)`)
+	gated := strings.Index(src, `root.Handle("/", securityHeaders(s.gate(mux)))`)
+	if route < 0 || gated < 0 || route > gated {
+		t.Error("POST /control is not registered on the root mux before the gate's catch-all")
+	}
+	if strings.Contains(src, `mux.HandleFunc("POST "+ControlPath`) {
+		t.Error("POST /control is registered behind the cookie gate")
+	}
+	ctl := code(readFile(t, "../server/control.go"))
+	if strings.Contains(ctl, "viaCloudFront") {
+		t.Error("the control hook refuses requests that came through CloudFront: Launchpad comes that way")
+	}
+	if !strings.Contains(code(src), "func (s *Service) handleHeartbeat") || !strings.Contains(code(src), "viaCloudFront(r) || !bearer(r, s.o.WorkerToken)") {
+		t.Error("the workers' route no longer refuses a request that came through CloudFront")
+	}
+	if !strings.Contains(ctl, `ControlPath = "/control"`) {
+		t.Error("the control route is not /control, which launchpad_control names")
+	}
+}
+
+// The signed access link's settings: the variables Launchpad passes (and the warnings of
+// Launchpad's interface check for them), the two modes of launchpad_url, and the control task as the
+// only one given them.
+func TestSignedLinkSettingsAreWiredForControlOnly(t *testing.T) {
+	secrets := code(readFile(t, "../../tf/secrets.tf"))
+	vars := code(readFile(t, "../../tf/variables.tf"))
+	key := regexp.MustCompile(`(?s)variable "launchpad_access_public_key" \{(.*?)\n\}`).FindStringSubmatch(vars)
+	if key == nil || !regexp.MustCompile(`(?m)^\s*default\s*=\s*""\s*$`).MatchString(key[1]) {
+		t.Error(`launchpad_access_public_key must be declared with default = "": a Launchpad from before signed links passes no value`)
+	}
+	if key != nil && strings.Contains(key[1], "sensitive") {
+		t.Error("the public key is not a secret")
+	}
+	for _, v := range []string{"launchpad_instance_id", "launchpad_demo_id"} {
+		if !regexp.MustCompile(`variable "` + v + `" \{`).MatchString(vars) {
+			t.Errorf("tf/variables.tf does not declare %s: the audience of a signed link is <demo id>/<instance id>", v)
+		}
+	}
+	ecs := readFile(t, "../../tf/ecs.tf")
+	env := map[string]string{
+		"LIGHTNING_ACCESS_PUBLIC_KEY": `{ name = "LIGHTNING_ACCESS_PUBLIC_KEY", value = var.launchpad_access_public_key }`,
+		"LIGHTNING_LAUNCHPAD_AUD":     `{ name = "LIGHTNING_LAUNCHPAD_AUD", value = "${var.launchpad_demo_id}/${var.launchpad_instance_id}" }`,
+	}
+	for _, role := range []string{config.RoleControl, config.RoleProducer, config.RoleQuery} {
+		read, required := readAndRequired(t, role)
+		for name, line := range env {
+			has := strings.Contains(block(t, ecs, role+"_env"), line)
+			if want := role == config.RoleControl; has != want || read[name] != want {
+				t.Errorf("%s: %s is set %v and read %v, want both %v", role, name, has, read[name], want)
+			}
+			if required[name] {
+				t.Errorf("%s requires %s: with no key the demo is in the legacy mode and needs neither", role, name)
+			}
+		}
+	}
+	// A key that is not base64 of a DER key is refused at plan time (the task would refuse to start).
+	if key != nil {
+		val := regexp.MustCompile(`(?s)validation \{(.*?)\n  \}`).FindStringSubmatch(key[1])
+		if val == nil || !strings.Contains(val[1], `var.launchpad_access_public_key == "" ||`) || !strings.Contains(val[1], `^[A-Za-z0-9+/]+={0,2}$`) || !strings.Contains(val[1], "% 4 == 0") {
+			t.Error("launchpad_access_public_key has no validation: empty, or the standard base64 of a DER key")
+		}
+	}
+	// The access token is made again when an instance goes from the legacy mode to signed links: in
+	// the old link it never expired, and it keys the session cookie of the signed mode.
+	pw := regexp.MustCompile(`(?s)resource "random_password" "access_token" \{(.*?)\n\}`).FindStringSubmatch(secrets)
+	// null in the legacy mode, so that a plain update of an existing instance replaces nothing (adding
+	// keepers to a password that exists forces a replacement, even from null to a map).
+	if pw == nil || !regexp.MustCompile(`(?m)^\s*keepers\s*=\s*var\.launchpad_access_public_key\s*!=\s*""\s*\?\s*\{\s*signed\s*=\s*"true"\s*\}\s*:\s*null\s*$`).MatchString(pw[1]) {
+		t.Error(`random_password.access_token has no keepers = var.launchpad_access_public_key != "" ? { signed = "true" } : null: moving between the modes would keep a token that an old link still holds, or a legacy update would replace it`)
+	}
+	// launchpad_url: today's link when there is no key, the bare address when there is one.
+	outputs := code(readFile(t, "../../tf/outputs.tf"))
+	url := regexp.MustCompile(`(?s)output "launchpad_url" \{(.*?)\n\}`).FindStringSubmatch(outputs)
+	if url == nil {
+		t.Fatal("tf/outputs.tf has no launchpad_url")
+	}
+	for _, want := range []string{
+		`var.launchpad_access_public_key == "" ?`,
+		`"https://${aws_cloudfront_distribution.demo.domain_name}/?access=${random_password.access_token.result}"`,
+		`: "https://${aws_cloudfront_distribution.demo.domain_name}/"`,
+		"sensitive   = true",
+	} {
+		if !strings.Contains(url[1], want) {
+			t.Errorf("launchpad_url lacks %s", want)
+		}
+	}
+	// Launchpad's gate and the demo agree on the cookie name and the parameter.
+	if !strings.Contains(code(readFile(t, "../server/http.go")), `AccessParam = "access"`) {
+		t.Error("the link's parameter is not access")
+	}
+}
+
+// The new routes are described in the design doc and CLAUDE.md, as the console's are.
+func TestTheControlAndResourcesRoutesAreDocumented(t *testing.T) {
+	doc := readFile(t, "../../docs/specs/launchpad.md")
+	claude := readFile(t, "../../CLAUDE.md")
+	for _, route := range []string{"POST /control", "GET /api/resources"} {
+		if !strings.Contains(doc, "`"+route+"`") {
+			t.Errorf("docs/specs/launchpad.md does not describe %s", route)
+		}
+	}
+	for _, word := range []string{"/control", "/api/resources", "launchpad_control"} {
+		if !strings.Contains(claude, word) {
+			t.Errorf("CLAUDE.md does not mention %s", word)
+		}
+	}
+	src := readFile(t, "../server/http.go")
+	if !strings.Contains(src, `"GET /api/resources"`) {
+		t.Error("http.go does not register GET /api/resources")
+	}
+	// Every pattern the resources use is in the doc's table of console links, with confirmed: no.
+	links := readFile(t, "../server/consolelinks.go")
+	for _, pattern := range []string{"/environments/<env>/clusters", "/environments/<env>/clusters/<lkc>", "/environments/<env>/clusters/<lkc>/topics/<topic>/overview"} {
+		if !strings.Contains(links, pattern) {
+			t.Errorf("consolelinks.go does not name the pattern %s", pattern)
+		}
+		if !strings.Contains(doc, "`"+pattern+"`") {
+			t.Errorf("docs/specs/launchpad.md does not list the console link pattern %s", pattern)
+		}
+	}
+	for _, c := range regexp.MustCompile(`(?m)^verified\w+Link\s*=\s*(\w+)`).FindAllStringSubmatch(strings.ReplaceAll(links, "\t", ""), -1) {
+		if c[1] != "false" && !strings.Contains(doc, "confirmed: yes") {
+			t.Errorf("a link pattern is marked verified in consolelinks.go and docs/specs/launchpad.md records no confirmation")
 		}
 	}
 }

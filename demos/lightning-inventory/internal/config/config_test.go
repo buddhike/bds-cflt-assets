@@ -11,11 +11,11 @@ const tok = "0123456789012345678901234567890123"
 func env(role string, extra map[string]string) func(string) string {
 	base := map[string]string{
 		"LIGHTNING_ROLE": role, "LIGHTNING_AWS_REGION": "us-east-1", "LIGHTNING_DEMO_NAME": "d-1",
-		"LIGHTNING_TOPIC": "inventory_positions", "LIGHTNING_WORKER_TOKEN": tok,
+		"LIGHTNING_TOPIC": "inventory_positions", "LIGHTNING_WORKER_TOKEN": "worker-token-worker-token-1234",
 		"LIGHTNING_ENVIRONMENT_ID": "env-1", "LIGHTNING_KAFKA_CLUSTER_ID": "lkc-1",
 		"LIGHTNING_METRICS_NAMESPACE": "LightningInventory/d-1", "LIGHTNING_CATALOGUE_TABLE": "d-1-catalogue",
 		"LIGHTNING_GLOBAL_API_KEY": "k", "LIGHTNING_GLOBAL_API_SECRET": "s",
-		"LIGHTNING_ACCESS_TOKEN": tok, "LIGHTNING_STATUS_API_KEY": "st", "LIGHTNING_STATUS_API_SECRET": "sts", "LIGHTNING_CLOUD_API_KEY": "m", "LIGHTNING_CLOUD_API_SECRET": "ms",
+		"LIGHTNING_ACCESS_TOKEN": tok, "LIGHTNING_CONTROL_TOKEN": "control-token-control-token-1234", "LIGHTNING_STATUS_API_KEY": "st", "LIGHTNING_STATUS_API_SECRET": "sts", "LIGHTNING_CLOUD_API_KEY": "m", "LIGHTNING_CLOUD_API_SECRET": "ms",
 		"LIGHTNING_KAFKA_BOOTSTRAP": "b:9092", "LIGHTNING_KAFKA_API_KEY": "k", "LIGHTNING_KAFKA_API_SECRET": "s",
 		"LIGHTNING_VALUE_SCHEMA_ID": "100001", "LIGHTNING_CONTROL_URL": "http://alb",
 		"LIGHTNING_CONSOLE_KAFKA_API_KEY": "ck", "LIGHTNING_CONSOLE_KAFKA_API_SECRET": "cks",
@@ -178,6 +178,121 @@ func TestOnlyControlKnowsTheCatalogueTable(t *testing.T) {
 	for _, name := range []string{"abc", "lightning-inventory-ab12cd-catalogue", "a_b.c-d", strings.Repeat("a", 255)} {
 		if _, err := Load(env(RoleControl, map[string]string{"LIGHTNING_CATALOGUE_TABLE": name})); err != nil {
 			t.Errorf("the table name %q was refused: %v", name, err)
+		}
+	}
+}
+
+// The control hook's token is its own secret, held by control only: the workers are not given it
+// and are not asked for it, and it is held to the length of the other tokens.
+func TestOnlyControlKnowsTheControlToken(t *testing.T) {
+	c, err := Load(env(RoleControl, nil))
+	if err != nil || c.ControlToken != "control-token-control-token-1234" {
+		t.Fatalf("%q, %v", c.ControlToken, err)
+	}
+	if c.ControlToken == c.AccessToken || c.ControlToken == c.WorkerToken {
+		t.Error("the control token is another token")
+	}
+	for _, r := range []string{RoleProducer, RoleQuery} {
+		c, err := Load(env(r, nil))
+		if err != nil || c.ControlToken != "" {
+			t.Errorf("%s holds the control token %q (%v)", r, c.ControlToken, err)
+		}
+		if _, err := Load(env(r, map[string]string{"LIGHTNING_CONTROL_TOKEN": ""})); err != nil {
+			t.Errorf("%s asked for the control token: %v", r, err)
+		}
+	}
+	if _, err := Load(env(RoleControl, map[string]string{"LIGHTNING_CONTROL_TOKEN": ""})); err == nil || !strings.Contains(err.Error(), "LIGHTNING_CONTROL_TOKEN is not set") {
+		t.Errorf("control started without a control token: %v", err)
+	}
+	if _, err := Load(env(RoleControl, map[string]string{"LIGHTNING_CONTROL_TOKEN": "short"})); err == nil {
+		t.Error("a short control token was accepted")
+	}
+}
+
+// A demo that Launchpad gave no key is in the legacy mode and needs nothing else. One that was given
+// a key needs its audience, and only control reads either.
+func TestSignedLinksAreOptInAndControlsOnly(t *testing.T) {
+	c, err := Load(env(RoleControl, nil))
+	if err != nil || c.AccessPublicKey != "" || c.LaunchpadAud != "" {
+		t.Fatalf("legacy mode: %+v, %v", c, err)
+	}
+	c, err = Load(env(RoleControl, map[string]string{"LIGHTNING_ACCESS_PUBLIC_KEY": "MFkw", "LIGHTNING_LAUNCHPAD_AUD": "lightning-inventory/3f9a1c"}))
+	if err != nil || c.AccessPublicKey != "MFkw" || c.LaunchpadAud != "lightning-inventory/3f9a1c" {
+		t.Fatalf("signed mode: %+v, %v", c, err)
+	}
+	if c, err = Load(env(RoleControl, map[string]string{"LIGHTNING_LAUNCHPAD_AUD": "lightning-inventory/default"})); err != nil || c.AccessPublicKey != "" {
+		t.Errorf("an audience with no key: %+v, %v", c, err)
+	}
+	// A key with no audience, or one that is not <demo>/<instance>, stops the task.
+	for _, aud := range []string{"", "lightning-inventory", "/3f9a1c", "a/b/c", "a b/c", "lightning-inventory/"} {
+		_, err := Load(env(RoleControl, map[string]string{"LIGHTNING_ACCESS_PUBLIC_KEY": "MFkw", "LIGHTNING_LAUNCHPAD_AUD": aud}))
+		if err == nil || !strings.Contains(err.Error(), "LIGHTNING_LAUNCHPAD_AUD") {
+			t.Errorf("the audience %q was accepted: %v", aud, err)
+		}
+	}
+	if _, err := Load(env(RoleControl, map[string]string{"LIGHTNING_ACCESS_PUBLIC_KEY": strings.Repeat("A", 513), "LIGHTNING_LAUNCHPAD_AUD": "a/b"})); err == nil {
+		t.Error("a key too long to be a P-256 key was accepted")
+	}
+	// The workers never read them.
+	for _, r := range []string{RoleProducer, RoleQuery} {
+		c, err := Load(env(r, map[string]string{"LIGHTNING_ACCESS_PUBLIC_KEY": "MFkw", "LIGHTNING_LAUNCHPAD_AUD": "x"}))
+		if err != nil || c.AccessPublicKey != "" || c.LaunchpadAud != "" {
+			t.Errorf("%s read the access link settings: %+v, %v", r, c, err)
+		}
+	}
+	// The log line says which mode, and holds neither the key nor a token.
+	signed, _ := Load(env(RoleControl, map[string]string{"LIGHTNING_ACCESS_PUBLIC_KEY": "MFkwSECRETKEYTEXT", "LIGHTNING_LAUNCHPAD_AUD": "lightning-inventory/3f9a1c"}))
+	if s := fmt.Sprintf("%+v %v", signed, signed); !strings.Contains(s, "signed_links=true") || strings.Contains(s, "SECRETKEYTEXT") || strings.Contains(s, "control-token") {
+		t.Errorf("the log line: %s", s)
+	}
+}
+
+// Only the exact empty string is the legacy mode. A value that is white space is a key that cannot
+// be used, not "no key": it must not open the demo to the raw token. Load keeps what it was given
+// (so the check "is it empty" is made before anything is trimmed), and says that it is signed mode,
+// which needs its audience.
+func TestOnlyTheEmptyStringIsTheLegacyMode(t *testing.T) {
+	for _, v := range []string{" ", "\t", "\n", "  \n ", "\u00a0"} {
+		c, err := Load(env(RoleControl, map[string]string{"LIGHTNING_ACCESS_PUBLIC_KEY": v, "LIGHTNING_LAUNCHPAD_AUD": "lightning-inventory/default"}))
+		if err != nil || c.AccessPublicKey != v {
+			t.Errorf("%q: kept as %q (%v): a white-space key is not no key", v, c.AccessPublicKey, err)
+		}
+		// And it is the signed mode's rules that apply to it.
+		if _, err := Load(env(RoleControl, map[string]string{"LIGHTNING_ACCESS_PUBLIC_KEY": v})); err == nil || !strings.Contains(err.Error(), "LIGHTNING_LAUNCHPAD_AUD") {
+			t.Errorf("%q with no audience was taken for the legacy mode: %v", v, err)
+		}
+	}
+	if c, err := Load(env(RoleControl, map[string]string{"LIGHTNING_ACCESS_PUBLIC_KEY": ""})); err != nil || c.AccessPublicKey != "" {
+		t.Errorf("the empty string: %q, %v", c.AccessPublicKey, err)
+	}
+}
+
+// The three tokens are three passwords. One shared by two of them would let the holder of one do what
+// the other does: the access token opens the UI, the worker token the heartbeat, the control token
+// the hook. The control task, which holds all three, will not start with two alike.
+func TestTheThreeTokensMustDiffer(t *testing.T) {
+	a, w, c := "access-token-access-token-1234", "worker-token-worker-token-1234", "control-token-control-token-1234"
+	if _, err := Load(env(RoleControl, map[string]string{"LIGHTNING_ACCESS_TOKEN": a, "LIGHTNING_WORKER_TOKEN": w, "LIGHTNING_CONTROL_TOKEN": c})); err != nil {
+		t.Fatalf("three tokens: %v", err)
+	}
+	for name, extra := range map[string]map[string]string{
+		"access and worker":  {"LIGHTNING_ACCESS_TOKEN": a, "LIGHTNING_WORKER_TOKEN": a, "LIGHTNING_CONTROL_TOKEN": c},
+		"access and control": {"LIGHTNING_ACCESS_TOKEN": a, "LIGHTNING_WORKER_TOKEN": w, "LIGHTNING_CONTROL_TOKEN": a},
+		"worker and control": {"LIGHTNING_ACCESS_TOKEN": a, "LIGHTNING_WORKER_TOKEN": c, "LIGHTNING_CONTROL_TOKEN": c},
+		"all three":          {"LIGHTNING_ACCESS_TOKEN": a, "LIGHTNING_WORKER_TOKEN": a, "LIGHTNING_CONTROL_TOKEN": a},
+	} {
+		_, err := Load(env(RoleControl, extra))
+		if err == nil || !strings.Contains(err.Error(), "must all differ") {
+			t.Errorf("%s: %v", name, err)
+		}
+		if err != nil && (strings.Contains(err.Error(), a) || strings.Contains(err.Error(), c)) {
+			t.Errorf("%s: the error holds a token: %v", name, err)
+		}
+	}
+	// A worker holds one token, so there is nothing to compare, and it is not asked for the others.
+	for _, r := range []string{RoleProducer, RoleQuery} {
+		if _, err := Load(env(r, map[string]string{"LIGHTNING_ACCESS_TOKEN": w, "LIGHTNING_CONTROL_TOKEN": w})); err != nil {
+			t.Errorf("%s: %v", r, err)
 		}
 	}
 }

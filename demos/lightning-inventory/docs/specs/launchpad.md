@@ -3,6 +3,7 @@
 Status: **built, not yet run in the cloud.**
 
 * Terraform owns the Lightning Table and everything else. There is no shutdown hook (owner's decision, 2026-11-27).
+* It follows Launchpad's [standards for every demo](../../../launchpad/docs/specs/001_design.md#standards-for-every-demo): signed access links that expire, a control hook that stops the simulations, one start (a second Start is ignored), nothing starts by itself, a left rail with **Console** and **Resources**, and a **Narrate** tour. Each is described below ("Access", "Control hook", "Which loads run", "Resources and console links", "The rail, Narrate and what the page says").
 * Everything below about Confluent Cloud Lightning Tables was read from Confluent's documentation on 2026-11-27 (sources in "Verified facts").
 * What the documentation does not say is listed under "Not documented". The demo does not assume an answer to it.
 
@@ -135,7 +136,7 @@ One image, one binary. `LIGHTNING_ROLE` is `control`, `producer` or `query`.
 ### Control
 
 * Control is its own service, not part of a worker. It also serves the inventory console (see that section): a look-up of one position in the table and one record to the topic per click, inside the request. Scaling workers therefore never restarts the UI, and one place holds the rates.
-* It holds the rates, the loads and the workers' heartbeats in memory. A replaced task starts from the defaults: loads stopped, default rates.
+* It holds the rates, the loads and the workers' heartbeats in memory. A replaced task starts from the defaults: loads stopped, default rates. Which loads run is also in DynamoDB, so that a second Start is ignored (see "Which loads run"); a replaced task resets it to stopped.
 * It keeps the catalogue's size and the catalogue load's progress in DynamoDB (see "Catalogue size and its saved state"). A replaced task takes them back.
 * Workers reach control through the internal ALB (security group rule from the worker group only).
 * The `/internal/` paths refuse a request that came through CloudFront.
@@ -369,6 +370,37 @@ What the panel shows, and what it never claims:
 * The page keeps nothing in the browser (no `localStorage`) and renders server text as text only.
 * When a request ends, focus returns to the button used, because all four buttons are off while it runs.
 
+## The rail, Narrate and what the page says
+
+**Left rail.** Console, Resources, Metrics, in that order (`App.svelte`). Each opens a drawer, and one drawer is open at a time. Console is the inventory console above. Resources is `ResourcesPanel.svelte`: the links of "Resources and console links", grouped, each an `<a target="_blank" rel="noopener noreferrer">` with the external icon last and `(opens in a new tab)` for a screen reader. A link that is not into `https://confluent.cloud/` is shown as text. A visible note says the links have not been checked, and so does each link. Metrics is Confluent's usage numbers.
+
+**Nothing starts by itself, and the page says how long it takes.** The controls open with: nothing runs until a Start button is pressed, the Lightning Table is made during the launch and can take a few more minutes to be Active, loading 288 positions takes seconds and the full catalogue about 7 minutes. The queries, the load of the catalogue and the console's Query, Sell and Stock say they need the table to be Active.
+
+**A start that lost.** The page reads `started` and `ignored` in the answer to a start. When the load was already running (someone else's start stands) it shows a status line, "Start ignored", and says its rate was not applied. It is not an error.
+
+**Narrate.** A `.guide-launch` button in the top bar (the `help` icon and the word, `aria-pressed` while it runs) starts a `libs/guide` tour on a click, and never by itself. `frontend/src/tour.js` holds the storyline, and the targets are `data-tour` attributes that the components own:
+
+| Step | Target | Waits for |
+|---|---|---|
+| What the demo shows: inventory events, a Lightning Table, sub-second queries | none | |
+| The Lightning Table | `table-status` (the pill) | |
+| Choose a small catalogue (100 SKUs at 5 locations, as the README suggests) | `catalogue-size` | the event `catalogue-size-applied` (skippable) |
+| Load the catalogue | `catalogue-load` | the table to be Active (said on the card, up to 10 minutes), then `catalogue-load-started` |
+| The load finishes (seconds for 288 positions, minutes for the full one) | `catalogue-progress` | the catalogue to be loaded, up to 15 minutes. Next carries on without it |
+| Start the inventory events | `events` | `events-started` |
+| Start the queries (a second person's Start is ignored) | `queries` | the table to be Active, then `queries-started` |
+| Read the latency charts (they lag a few seconds) | `charts` | |
+| Console: Select | `console-select`, the Console drawer opened | `position-selected` |
+| Console: Sell 1 | `console-sell` | the table to be Active, then `position-adjusted` with action `sell` |
+| The history row | `console-history` | |
+| Metrics drawer | `metrics-drawer` | |
+| Resources drawer | `resources-drawer` | |
+| Done | none | |
+
+* Each step's `before` opens the right drawer through the same `drawer` state as the rail. A target that is not on the screen is not an error: the card shows with no ring.
+* The events are emitted by the page when the action succeeded: `emitGuideEvent` from `App.svelte` (the sizes, the load, the two starts) and `InventoryPanel.svelte` (select, sell and stock).
+* The `libs/guide` copy in `frontend/src/guide/` is written by `libs/design/sync.sh`. Never edit it.
+
 ## Queries and what is measured
 
 ```sql
@@ -451,8 +483,9 @@ Each query task publishes every second:
 * The provisioner's keys, which Terraform uses to create the topic and the schema, are not in it.
 * What shrank with the hook gone:
   * Control lost the Global key of the query account. It now holds the console account's own Kafka and Global keys (see "Confluent permissions").
-  * The access token is held by control only and is used only by the access gate. It no longer authenticates a teardown call.
+  * The access token is held by control only and is used only by the access gate (the cookie's key, and in the legacy mode the link's token). It no longer authenticates a teardown call.
   * The worker token is unchanged (workers still poll control).
+  * The control token is new, held by control only, and can stop the simulations and do nothing else.
 
 Variables per role (x = set, opt = optional):
 
@@ -471,8 +504,11 @@ Variables per role (x = set, opt = optional):
 | `LIGHTNING_METRICS_NAMESPACE` | x | | x | CloudWatch namespace |
 | `LIGHTNING_CATALOGUE_TABLE` | x | | | The DynamoDB table that keeps the catalogue's size and the load's progress (`tf/catalogue.tf`). Workers are not given it: they hear the size in their plan |
 | `LIGHTNING_CONTROL_URL` | | x | x | `http://<internal ALB>` |
-| `LIGHTNING_ACCESS_TOKEN` (secret) | x | | | Opens the UI. Used for nothing else (there is no hook) |
-| `LIGHTNING_WORKER_TOKEN` (secret) | x | x | x | `/internal/*` only |
+| `LIGHTNING_ACCESS_PUBLIC_KEY` | opt | | | The public key that verifies Launchpad's signed access links (base64 of a DER `SubjectPublicKeyInfo`, ECDSA P-256), from `var.launchpad_access_public_key`. **Only the exact empty string is the legacy mode**: the link carries the raw access token. Anything else is signed mode, and only signed links open the demo: a value that is only white space is a key that cannot be used and stops the task. Not a secret. Control only. A key that is set and does not parse stops the task. See "Access" |
+| `LIGHTNING_LAUNCHPAD_AUD` | opt | | | The audience a signed link must name: `<demo id>/<instance id>` from `var.launchpad_demo_id` and `var.launchpad_instance_id`. Required by `config.Load` only when the key is set. Control only |
+| `LIGHTNING_ACCESS_TOKEN` (secret) | x | | | The key of the session cookie, and in the legacy mode the token in the link. Used for nothing else (there is no shutdown hook) |
+| `LIGHTNING_WORKER_TOKEN` (secret) | x | x | x | `/internal/*` only. Not in any URL, never expires, refused through CloudFront |
+| `LIGHTNING_CONTROL_TOKEN` (secret) | x | | | The bearer of Launchpad's control hook (`POST /control`). Its own password (`random_password.control_token`), in no URL. Control only. See "Control hook". The access, worker and control tokens must all differ, or the control task does not start |
 | `LIGHTNING_KAFKA_API_KEY`, `LIGHTNING_KAFKA_API_SECRET` (secret) | | x | | Kafka cluster key |
 | `LIGHTNING_GLOBAL_API_KEY`, `LIGHTNING_GLOBAL_API_SECRET` (secret) | | | x | Queries. Global key of the query service account (`DeveloperRead`) |
 | `LIGHTNING_STATUS_API_KEY`, `LIGHTNING_STATUS_API_SECRET` (secret) | x | | | The table's status. Global key of the status service account (`CloudClusterAdmin` on the cluster): the app only GETs |
@@ -499,19 +535,81 @@ The browser sets only the two rates, whether each load runs, and the catalogue's
 
 ## Access
 
-As in the demo-builder skill:
+As in the demo-builder skill, with the signed link of Launchpad's [Access links](../../../launchpad/docs/specs/001_design.md#access-links):
 
-* The per-launch token in `launchpad_url` (sensitive).
-* A `Secure; HttpOnly` cookie.
-* 401 for everything but `/healthz`.
+* A `Secure; HttpOnly` cookie, `SameSite=Lax` (the first visit is a cross-site redirect from Launchpad).
+* 401 for everything but `/healthz`, `POST /control` (its own bearer) and `/internal/*` (the worker token).
 * Header `X-LIGHTNING` on state changes. That includes `POST /api/catalogue/size` and the three `POST /api/inventory/*` endpoints.
 * `/internal/*` with the worker token, and never via CloudFront.
 * There is no `/shutdown`.
 
-JSON bodies:
+### Two modes, chosen by the key
 
-* They refuse unknown fields and trailing data.
-* Exception: `/internal/heartbeat` ignores unknown fields, so a worker of a newer version can run beside an older control during a rolling deploy. Its counts are bounded either way.
+| | `LIGHTNING_ACCESS_PUBLIC_KEY` empty (legacy) | Key set (signed) |
+|---|---|---|
+| `launchpad_url` | `https://<cloudfront>/?access=<access token>` | `https://<cloudfront>/`, no token |
+| `?access=` opens the demo with | the raw access token | a signed link only. The raw token is refused (401) |
+| Cookie | `lightning_access` = a hash of the access token, 7 days, as before | `lightning_access` = `<exp>.<hex HMAC-SHA256(access token, "session:"+exp)>`, `Max-Age = exp - now` |
+| Checked | on every request | on every request: `exp` in the future, no further than 24 h 5 min away, and the MAC (constant time) |
+| A response still being written at `exp` | not cut | cut: the request's context has `exp` as its deadline |
+| A request with `?access=` and a valid cookie | the cookie is served, as before | **the link is verified first**: a valid one earns a fresh cookie and a redirect to the clean URL, so a live link never stays in the address bar or the history. An invalid one is not a reason to refuse a valid cookie |
+
+* An older Launchpad passes no key, so the demo stays in the legacy mode. A newer Launchpad passes the key only to a demo that declares the variable.
+* A key that is set and does not parse (or is not an ECDSA P-256 key) stops the control task at start (`newLinks` in `cmd/server`). It never falls back to the legacy mode, which would open the demo to the raw token. Only the exact empty string is the legacy mode: the key is kept as it was given, so white space is a bad key.
+* `tf/variables.tf` refuses at plan time a key that is not empty or the standard base64 of a DER key (alphabet and padding), so a malformed key does not crash-loop the task.
+* The control task does not start if the access, worker and control tokens are not three different values.
+* **`keepers` on the access token.** `random_password.access_token` has `keepers = var.launchpad_access_public_key != "" ? { signed = "true" } : null`, so the token is **replaced when an instance moves between the legacy mode and signed links, in either direction**. In the legacy mode the token is in a link that never expires, and in the signed mode it keys the session cookie: without this, anyone who still held the old link could compute a cookie for any `exp`. The cookie check also refuses an `exp` further than 24 h 5 min away, so even a computed cookie is short. A legacy instance has no keepers (null), so an ordinary update of it replaces nothing and its access token and link stay as they are (adding keepers to an existing password forces a replacement, even from null to a map, which is why the legacy mode has none). Staying in one mode never replaces the token. After a switch Launchpad reads `launchpad_url` again from the apply, and a tab that was open has to be opened again from Launchpad.
+* `internal/server/accesslink.go` is this demo's copy of the verifier. `accesslink_test.go` runs the spec's golden vector and its accept and refuse table exactly (valid, last second, at the cap, wrong audience, expired, too far out, altered signature, altered payload, wrong version, padding, raw token, cookie, expired cookie, altered cookie), and more: base64url is decoded strictly (unused bits refused), a carriage return or line feed anywhere in a token is refused before decoding (Go's decoder would skip it and give a second spelling of the token), the payload is read only after the signature, `exp` must be an integer, nothing may follow the JSON object, and the 24 h cap is compared in whole seconds (as a `Duration` an `exp` 18446744074 s away wraps to 0.29 s and the cap would pass).
+* A tab whose cookie has expired gets 401 on its next call and the page says to open the demo from Launchpad again.
+* The worker token and `/internal/*` are as before: non-expiring, not in a URL, refused through CloudFront.
+
+### Control hook
+
+`POST /control` is Launchpad's hook for a running demo. It is served by the **control task** (workers know nothing of it) and is for stopping a billed simulation without a teardown.
+
+| | |
+|---|---|
+| Output | `launchpad_control`, sensitive, JSON `{"url": "https://<cloudfront>/control", "token": "<control token>"}` |
+| Auth | `Authorization: Bearer <LIGHTNING_CONTROL_TOKEN>`, compared in constant time. Outside the cookie gate. The cookie, the access token and the worker token are not it. With no token configured the route answers 401 to everything |
+| Body | The whole request is read through a limit of 16 KiB (`413 too_large` beyond it, never decoded). `{"code": "...", "body": "..."}`. The `body` field is at most 4096 bytes once decoded (`400 invalid_body` above that, for any code). Fields this demo does not know are **ignored**, so a newer Launchpad can add one, as the other demos do; data after the object is `400 invalid_request`. The code matches `^[A-Za-z][A-Za-z0-9]{0,63}$` |
+| Reachable through CloudFront | Yes. CloudFront has one behaviour that allows POST and forwards the `Authorization` header, and the load balancer's listener forwards everything to the one target group. `/internal/*` is the one path the app refuses through CloudFront (it checks the headers), and `/control` does not. Nothing in `tf/` had to change; `contract_test.go` (`TestTheControlRouteIsReachableThroughCloudFront`) fails if a rule that could block it is added |
+
+| Answer | When |
+|---|---|
+| `200 {"status": "applied", "message": "..."}` | A simulation was running and is now stopped |
+| `200 {"status": "noop", "message": "..."}` | Nothing was running. Sending the command twice is safe |
+| `400 invalid_body` | The body is not `Stopped` (`Started` included: starting is a person's action in the demo), or is longer than 4096 bytes |
+| `400 invalid_request` | Malformed JSON, data after the object, a code that is not a code |
+| `401` | No or wrong token |
+| `413 too_large` | A request of more than 16 KiB |
+| `501 unknown_command` | A code this demo does not have |
+| `500 {"error": "..."}` | The command was tried and failed. The cause is in the log |
+
+The command table (`commands` in `internal/server/control.go`) has one entry, so a new code is one entry:
+
+| `code` | `body` | Does |
+|---|---|---|
+| `SetSimulatorState` | `Stopped` | Stops the live events and every query scenario, by the path of the Stop buttons: the engine first (the workers learn it from their next heartbeat), then `running=false` in the table. It does **not** stop a catalogue load: that is seeding the table, not simulating, and the message says it carries on |
+
+* The stop does not need the table, and **its answer does not wait for it**: the engine is stopped and the hook answers, and the write of `running=false` is made in the background (`settleSoon`, only if no start is talking to the table, which settles what is owed before it claims), and by the loop of `Run` every second. A table that is slow, hanging or unreachable does not delay the answer (Launchpad gives the hook 10 s); the answer is `applied` all the same. `TestAStopDoesNotWaitForAHangingTable` uses a table that blocks until released.
+* The token and the answers never hold the table's error text. Logs hold the code and the status, never the token.
+
+### Resources and console links
+
+`GET /api/resources` (behind the gate) answers a list of `{group, name, kind, url, description, verified}`, built by `internal/server/consolelinks.go` from the environment id, the cluster id and the topic the control task already has. No new variable was needed, because no pattern below uses the Schema Registry's id or the Lightning Table's.
+
+Confluent does not document the paths of the console's pages. Every pattern below is one the owner is confident of and **none has been opened against a live console**, so every link is sent with `verified: false`, the page says so, and a kind with no pattern of its own links to the nearest page and says so in its `description`. Nothing is made up. To confirm a pattern, open it once against a live console, set its constant in `consolelinks.go` to `true`, change `confirmed` below to `yes` with the date, and update `TestNoConsoleLinkIsVerifiedUntilSomeoneOpensIt`.
+
+| Kind | Pattern (after `https://confluent.cloud`) | Opens | confirmed |
+|---|---|---|---|
+| `environment` | `/environments/<env>/clusters` | The environment's clusters | no |
+| `kafka_cluster` | `/environments/<env>/clusters/<lkc>` | The cluster | no |
+| `topic` | `/environments/<env>/clusters/<lkc>/topics/<topic>/overview` | The topic's overview | no |
+| `schema_subject` | none: uses the topic's pattern | The topic. The subject is `<topic>-value`. Confluent does not document a link to a subject | no (nearest page) |
+| `lightning_table` | none: uses the topic's pattern | The topic. The table is named like the topic. Confluent does not document a link to a table | no (nearest page) |
+
+* An id is one path segment, `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`. Anything else (a `..`, a slash, a query) makes no link at all and the list is empty.
+* The UI lists them in the **Resources** drawer, grouped, each as an external link (`target="_blank"`, `rel="noopener noreferrer"`, the external icon last) with a note that the links have not been checked.
 
 ## Catalogue size and its saved state
 
@@ -598,6 +696,46 @@ sequenceDiagram
 * **One writer.** There is one control task, and the old one stops before the new one starts (`deployment_minimum_healthy_percent = 0`). Writes are unconditional.
 * **Reads are strongly consistent.**
 
+### Which loads run
+
+A second item of the same table says which loads run, so that **a second Start is ignored**: the table, not each tab or task, decides who started a load.
+
+| Item | Value |
+|---|---|
+| Key | `id` = `simulation` (the catalogue's is `catalogue`) |
+| Attributes | `run_events`, `run_by_sku`, `run_by_locations`, `run_by_key` (booleans), `rev` (a number), `updated`. **All optional**: a missing item, a missing attribute and a damaged one all read as "not running" |
+| Layout version | None. The item is never read through the catalogue's `decode`, which refuses any layout but its own and makes the control task exit, so nothing in it can crash the task. An item of the catalogue's layout is untouched by it, and an existing table with no `simulation` item loads as before |
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant C as Control
+    participant D as DynamoDB
+    B->>C: Start (rate 150)
+    C->>D: GetItem simulation, then PutItem if rev is unchanged
+    alt it set running from absent or false to true (winner)
+        C->>C: save the size if the events (fixSize), then start the engine and apply the rate
+        C-->>B: started true, running true
+    else it was already running (loser)
+        C-->>B: started false, running true, ignored: ["events"]. Nothing else applied
+    end
+    B->>C: Stop
+    C->>C: stop the engine
+    C->>D: PutItem run_events false
+```
+
+* **A start is a claim first**, and only the winner starts the engine and sets the rate. A loser is answered `200` with `started: false` and `running: true` (and `ignored` naming what it asked for), and **its rate or settings are not applied**. Before this change the second caller's rate was applied.
+* **Each query scenario is its own claim.** "Start all" while one scenario runs starts the others and ignores that one. The rate is the one of whoever starts the load from rest: starting one more scenario of a load that runs keeps the rate that is there, and a start that wins nothing sets none. A rate change that starts nothing (the Apply button) is applied as before.
+* **Claim, then start.** If the engine then cannot start (the size cannot be saved), the claim is given back.
+* **The claim is a conditional `PutItem`**, so the task role stays `GetItem` and `PutItem`. The item is read (strongly consistent), the flags are changed, and it is written back with the condition `rev = <the rev read>` (`attribute_not_exists(rev)` when there was none), and read again if that fails, up to 4 times. Attributes this version does not know are kept. One claim or release is bounded at 8 s as a whole.
+* **If DynamoDB cannot be reached, a start fails** (`502`, "could not record that the load is running, so nothing was started; try again"). The cause is in the log, at most once a minute.
+* **A stop changes the engine first**, under the state lock and without waiting for the table, and then writes `running=false` **in the background**: the answer of a Stop button or of the hook never waits for the table, nor for a start that is stuck in its claim. A write that fails, or that was not tried because a start held the table, is owed: it is retried every second (the loop of `Run`) and settled before any start claims, so a stop that was never written cannot make the next start look like a second one. The hook's stop of the events and every scenario happens under one lock, so neither waits for the other.
+* **A claim whose answer was lost** (a timeout or a lost connection after the conditional write went through, or an SDK retry that fails the revision condition because its first attempt was committed, and then reads its own write and calls it lost) must not leave the table saying "running" while the engine is stopped, which would ignore every Start and make the hook answer `noop`. Two rules: (1) any error from a claim owes a release of everything it asked for, settled before the next claim, so the next Start recovers and a Stop puts the table right; (2) a claim that is lost for a load **this task's engine is not running** is its own stale write (there is one control task): it is released and claimed once more in the same request, with a warning in the log, and the start goes ahead. A load this task runs stays a lost claim, and its second start is ignored. Tests: `TestAClaimWhoseAnswerWasLostRecovers` (a fake that commits and then fails, or reads its own write) and, in `catalogstore`, `TestAClaimWhoseAnswerIsLostIsSettledByARelease`.
+* **A request that stops some scenarios and starts others** applies the stops first and at once. If the start's claim then fails (the table cannot be reached), the stops stay applied and the request answers 502. That is intended: a stop is always safe, and a failed start never undoes it. A start that the table's phase refuses (not Active) is refused before anything of the request is applied.
+* **A task resets the table at start.** A task that is given a table owes a release of every load when it starts, written within a second by the loop of `Run` or by the first start, whichever comes first. A billed cluster never resumes a load nobody asked for. This is not done in `Restore`, so the restore's worst case (49 s, the health check grace's arithmetic above) is unchanged.
+* The catalogue load is **not** a simulation and is not in this item: a stop (the buttons' or the hook's) leaves it running.
+* One control task at a time still holds. The conditional write does not rely on it, but nothing here makes two control tasks safe for the rest of the state.
+
 ### Restore
 
 Control restores the state before it serves anything.
@@ -619,13 +757,13 @@ The control service's health check grace is 120 s (`health_check_grace_period_se
 
 ## AWS permissions of the tasks (a deliberate exception)
 
-The skill says the app gets no AWS permissions unless it truly needs them. Two roles do, and need exactly this:
+Launchpad's standard is a task role limited to one table of the demo, plus any action AWS cannot limit to a resource that the demo already uses and records as deliberate here. Two roles have permissions, and need exactly this:
 
 | Task role | Permission | Why |
 |---|---|---|
 | query | `cloudwatch:PutMetricData` on `*` with condition `StringEquals cloudwatch:namespace = LightningInventory/<name>` | Publish the latency distribution. `PutMetricData` has no resource-level scoping; the namespace condition is the restriction |
 | control | `cloudwatch:GetMetricData` on `*` | Read the charts. `GetMetricData` supports no resource or namespace condition |
-| control | `dynamodb:GetItem`, `dynamodb:PutItem` on the ARN of the catalogue's table, in a policy of its own (`control_catalogue`) | Restore and keep the catalogue's state. No other action, no other table, no index |
+| control | `dynamodb:GetItem`, `dynamodb:PutItem` on the ARN of the catalogue's table, in a policy of its own (`control_catalogue`) | Restore and keep the catalogue's state (item `catalogue`), and claim and release the loads (item `simulation`: a conditional `PutItem` guarded by a revision, so `UpdateItem` is not needed). No other action, no other table, no index |
 | producer | none | |
 
 The execution role (image pull, secrets) is separate and unchanged from the other demos.
@@ -684,16 +822,33 @@ Service accounts, their roles and keys:
 ## Launchpad contract
 
 * Needs `aws_region`, `launchpad_tags`, both Confluent variables and `launchpad_url`.
+* Also declares the optional `launchpad_demo_id`, `launchpad_instance_id` and `launchpad_access_public_key` (default `""`, so an older Launchpad that passes none leaves the legacy mode), and the optional sensitive output `launchpad_control` (see "Control hook").
 * There is no `launchpad_shutdown`: Terraform owns everything.
 * Image: `ghcr.io/<owner>/lightning-inventory`, tagged with `launchpad_ref`. The same image runs all three roles.
 * Build: `.github/workflows/lightning-inventory-image.yml`.
 * Tags in `demo.json`: `Apache Kafka`, `Lightning Tables` (both in the skill's tag vocabulary).
-* `libs/design/sync.sh` lists this demo.
+* `libs/design/sync.sh` lists this demo, and copies `libs/guide` into `frontend/src/guide/`.
 * No request to `launchpad-dev` is open.
+
+Launchpad's standards for every demo, and where this demo meets each:
+
+| Standard | Here |
+|---|---|
+| Left rail with Console and Resources | `App.svelte`: **Console** (the inventory console drawer), **Resources**, then **Metrics**, one drawer at a time |
+| Narrate | The `.guide-launch` button in the top bar, `frontend/src/tour.js` on `libs/guide`. Starts on a click only |
+| No autostart | Nothing starts by itself. The page says the table needs a few minutes to be Active, and that a load of the catalogue takes seconds to minutes |
+| Simulation state in a table | The `simulation` item of the catalogue's table ("Which loads run"). A demo that already has such a table may keep it as an item |
+| One start | The claim, above. A loser gets `200 {started: false, running: true}` and none of its settings is applied |
+| Restored as stopped | A task resets the table when it starts |
+| Task role | `GetItem` and `PutItem` on the one table, and the two CloudWatch exceptions. No `UpdateItem`, so the IAM tests are unchanged |
+| Separate tokens | Access, worker and control tokens are three passwords. There is no shutdown hook |
 
 ## Known limits
 
-* The rates, the running loads and the workers' heartbeats are in memory. Replacing the control task resets the rates and stops the live events and the queries. The catalogue's size and the catalogue load's progress are kept in DynamoDB, so the UI still knows the catalogue was loaded. The table keeps the data.
+* The rates and the workers' heartbeats are in memory. Replacing the control task resets the rates and stops the live events and the queries (the table's `simulation` item is reset to stopped too). The catalogue's size and the catalogue load's progress are kept in DynamoDB, so the UI still knows the catalogue was loaded. The table keeps the data.
+* A second Start is ignored only as far as the table says so. A stop whose write to DynamoDB failed is owed and retried every second, and a start settles it first. While DynamoDB cannot be reached nothing can be started, and a stop still stops the engine.
+* A signed link works until its `exp`, however many times it is used: anyone who has it can open the demo until then. There is no key rotation: the public key is part of each running demo's configuration.
+* A stop's answer never waits for DynamoDB: the engine is stopped and the answer is sent, and the table is told in the background. A start that is still talking to a slow DynamoDB (up to about 25 s: a release and a claim of up to 8 s each, then the 10 s save of the size) holds the table, so the write of a stop that came meanwhile is made by that start before its next claim, or by the loop within a second after it.
 * A demo launched before the catalogue state was saved has no item. Its first start saves the full size, **not fixed**, with no load recorded. The UI then shows "Not loaded" for a catalogue that is in the table. Do not choose another size on such a demo. The server cannot tell it from a new one, because both have no item. No demo has been launched yet (first launch checklist), so none is in this state today.
 * The control task reads the table's status with a key whose role for that call is not documented (item 6 above).
   * If the read is refused, the UI shows the error and the loads stay blocked.
@@ -761,6 +916,17 @@ Adding the console to a running demo (an apply over it):
 | Effect of the replaced control task | The rates return to default and the live events and queries stop. The catalogue's size and the load's progress are restored from DynamoDB. The workers and the table keep their data. |
 | Image | The tag follows the commit (`launchpad_ref`), so the new control image and its new variables arrive together. An old control image ignores the new variables. A new one needs them, or it exits at start naming each one. |
 
+Adding signed links, the control hook, the claim and Resources to a running demo (an apply over it):
+
+| Change | Effect |
+|---|---|
+| `random_password.control_token`, a new key `CONTROL_TOKEN` in the secret | Created. Nothing the topic or the table depends on changes, so the topic, the schema, the Lightning Table and the DynamoDB table are not replaced. That follows from the dependency chain and was not checked with a plan against a live state: confirm it in `terraform plan` before applying. (The `simulation` item is made by the app, not Terraform.) |
+| New variables `launchpad_instance_id` and `launchpad_access_public_key` | Defaults `"default"` and `""`. With no key the demo is in the legacy mode and `launchpad_url` is what it was. A Launchpad that passes a key makes the link signed: the cookie of a tab open before the update stops working and the person opens the demo from Launchpad again |
+| New output `launchpad_control` | Launchpad stores it on its next update of the instance. Until then the instance has no hook |
+| Control task definition | Three new variables (`LIGHTNING_ACCESS_PUBLIC_KEY`, `LIGHTNING_LAUNCHPAD_AUD`, `LIGHTNING_CONTROL_TOKEN`). The control service is redeployed with it, which already resets the rates and stops the loads. A new control image needs the control token, or it exits at start naming it. An old control image ignores the new variables |
+| Task role | Unchanged: `GetItem` and `PutItem` on the catalogue's table |
+| Workers | Unchanged. They are not given the new variables, and a worker of an older image works with the new control |
+
 Adding the catalogue size and its saved state to a running demo (an apply over it):
 
 | Change | Effect |
@@ -796,3 +962,7 @@ Moving a running demo from the earlier design (app-enabled table) to this one:
 12. **Console write.** The console's Kafka key (cluster-scoped; its account holds `DeveloperWrite` and `DeveloperRead` on the topic) can produce one record with acks from all replicas from the control task, and the response has a partition and an offset. The first write includes the connection, so its `ack_ms` is higher.
 13. **Read-after-write.** Click Sell, then Query repeatedly. Note how long the table takes to show the new quantity. Nothing documents it (item 10 of "Not documented").
 14. **Console refusals.** Sell at 0 and Stock at 500 answer 409. A position not yet loaded answers 404.
+15. **Signed link.** Open the instance from Launchpad's Open action (a signed link): the demo answers 303, sets the cookie with `Max-Age` of about a day, and opens. The raw access token as `?access=` is refused. After `exp` the next call is 401.
+16. **Control hook through CloudFront.** From Launchpad, **Stop simulations** with events and queries running answers "applied" and the loads stop (the workers' next heartbeat says so); pressed again it answers "noop". The `Authorization` header reaches the app through CloudFront.
+17. **Second Start.** Start the events in one tab and press Start with another rate in a second tab: the second is ignored and the rate does not change.
+18. **Console links.** Open each pattern in "Resources and console links" once against a live console. Set its constant to `true` and its `confirmed` to `yes` with the date, or replace it with the nearest page that works.

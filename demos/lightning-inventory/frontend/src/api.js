@@ -42,10 +42,19 @@ export const GetState = () => http('GET', '/api/state')
 /** The latency series of every scenario for the last 5, 15 or 60 minutes, at 1 s. */
 export const GetLatency = (minutes) => http('GET', `/api/latency?minutes=${encodeURIComponent(minutes)}`)
 
-/** Starts or stops the live events, and/or sets their rate. Resolves to the new state. */
+/**
+ * Starts or stops the live events, and/or sets their rate. Resolves to the new state plus what the
+ * request did: `started` (this request started them), `running` (they run now) and `ignored` (what
+ * the request asked to start that already ran). A start that loses to someone else's is a 200 with
+ * started false and running true, and nothing it asked for, the rate included, was applied.
+ */
 export const ChangeEvents = (change) => http('POST', '/api/events', change)
 
-/** Starts or stops all the queries ({running}) or single scenarios ({scenarios: {by_sku: true}}), and/or sets their total rate. Resolves to the new state. */
+/**
+ * Starts or stops all the queries ({running}) or single scenarios ({scenarios: {by_sku: true}}),
+ * and/or sets their total rate. Resolves to the new state plus `started`, `running` and `ignored`
+ * (the scenario names whose start was ignored because they already run), as ChangeEvents does.
+ */
 export const ChangeQueries = (change) => http('POST', '/api/queries', change)
 
 /**
@@ -76,3 +85,10 @@ export const QueryPosition = ({ sku, location_id }) => http('POST', '/api/invent
  * the table shows it yet.
  */
 export const AdjustPosition = ({ sku, location_id, action }) => http('POST', '/api/inventory/adjust', { sku, location_id, action })
+
+/**
+ * What the demo made in Confluent Cloud, with a link into the console for each. Resolves to a list of
+ * {group, name, kind, url, description, verified}. `verified` is true only for a link whose pattern
+ * was opened against a live console.
+ */
+export const GetResources = () => http('GET', '/api/resources')

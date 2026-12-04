@@ -23,7 +23,7 @@ locals {
 
   # A secret's JSON key as a container secret: <arn>:<key>::
   from_secret = { for k in [
-    "ACCESS_TOKEN", "WORKER_TOKEN", "KAFKA_API_KEY", "KAFKA_API_SECRET",
+    "ACCESS_TOKEN", "WORKER_TOKEN", "CONTROL_TOKEN", "KAFKA_API_KEY", "KAFKA_API_SECRET",
     "GLOBAL_API_KEY", "GLOBAL_API_SECRET", "STATUS_API_KEY", "STATUS_API_SECRET",
     "CLOUD_API_KEY", "CLOUD_API_SECRET",
     "CONSOLE_KAFKA_API_KEY", "CONSOLE_KAFKA_API_SECRET", "CONSOLE_GLOBAL_API_KEY", "CONSOLE_GLOBAL_API_SECRET",
@@ -51,10 +51,15 @@ locals {
     { name = "LIGHTNING_KAFKA_BOOTSTRAP", value = replace(confluent_kafka_cluster.demo.bootstrap_endpoint, "SASL_SSL://", "") },
     { name = "LIGHTNING_VALUE_SCHEMA_ID", value = tostring(confluent_schema.inventory_value.schema_identifier) },
     { name = "LIGHTNING_LOCATIONS_PER_SKU", value = tostring(var.locations_per_sku) },
+    # Launchpad's signed access links. An empty key is the legacy mode (the link carries the access
+    # token). The key is public, so it is a plain variable; the audience is this demo and instance.
+    { name = "LIGHTNING_ACCESS_PUBLIC_KEY", value = var.launchpad_access_public_key },
+    { name = "LIGHTNING_LAUNCHPAD_AUD", value = "${var.launchpad_demo_id}/${var.launchpad_instance_id}" },
   ]
   control_secrets = [
     { name = "LIGHTNING_ACCESS_TOKEN", valueFrom = local.from_secret["ACCESS_TOKEN"] },
     { name = "LIGHTNING_WORKER_TOKEN", valueFrom = local.from_secret["WORKER_TOKEN"] },
+    { name = "LIGHTNING_CONTROL_TOKEN", valueFrom = local.from_secret["CONTROL_TOKEN"] },
     { name = "LIGHTNING_STATUS_API_KEY", valueFrom = local.from_secret["STATUS_API_KEY"] },
     { name = "LIGHTNING_STATUS_API_SECRET", valueFrom = local.from_secret["STATUS_API_SECRET"] },
     { name = "LIGHTNING_CLOUD_API_KEY", valueFrom = local.from_secret["CLOUD_API_KEY"] },
@@ -161,8 +166,10 @@ resource "aws_iam_role_policy" "execution_secrets" {
 #            resource-level scoping; the namespace condition is the restriction.
 #   control  GetMetricData, to draw the charts. It supports no resource or namespace
 #            condition, so it is "*". It can read metrics, nothing else.
-#            GetItem and PutItem on the one table that keeps the catalogue's state, and no
-#            other table or action (see aws_iam_role_policy.control_catalogue).
+#            GetItem and PutItem on the one table that keeps the catalogue's state and which
+#            loads run (its two items), and no other table or action (see
+#            aws_iam_role_policy.control_catalogue). The claim that makes a second Start a no-op
+#            is a conditional PutItem, so UpdateItem is not needed.
 #   producer none.
 resource "aws_iam_role" "query" {
   name               = "${local.name}-query"
@@ -201,8 +208,9 @@ resource "aws_iam_role_policy" "control" {
   })
 }
 
-# The catalogue's state is the control task's. It reads the one item when it starts and writes it
-# when the operator changes the size or the load makes progress: two actions, on this table only.
+# The catalogue's state and which loads run are the control task's, two items of one table. It reads
+# them and writes them when the operator changes the size, the load makes progress, or a load starts
+# or stops: two actions, on this table only.
 resource "aws_iam_role_policy" "control_catalogue" {
   name = "catalogue-state"
   role = aws_iam_role.control.id

@@ -12,6 +12,9 @@
  * installed: the @font-face rules below resolve them through the bundler.
  *
  * Demos add class="dense" to <body>. Launchpad does not.
+ *
+ * The .guide-* rules at the end style the markup that libs/guide builds. That module is
+ * copied into each app by the same script, to frontend/src/guide/.
  */
 
 /* ---- fonts: IBM Plex, self-hosted, Latin only ---- */
@@ -248,6 +251,11 @@ pre code { padding: 0; background: none; }
   font: 600 var(--fs-label)/1.3 var(--font);
   text-transform: uppercase; letter-spacing: .08em; color: var(--text-2);
 }
+/* Text for assistive technology only: a live region, a label that has no room on screen. */
+.sr-only {
+  position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0;
+  overflow: hidden; clip-path: inset(50%); white-space: nowrap;
+}
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 :where(input, select, textarea):focus-visible { outline-offset: 0; }
 @media (prefers-reduced-motion: reduce) {
@@ -264,22 +272,30 @@ pre code { padding: 0; background: none; }
   cursor: pointer; text-decoration: none;
   transition: background-color .15s, border-color .15s, filter .15s;
 }
-:where(button, .button):hover:not(:disabled) { background: var(--surface-2); }
-:where(button, .button):disabled { opacity: .5; cursor: not-allowed; }
+:where(button, .button):hover:not(:disabled, [aria-disabled="true"]) { background: var(--surface-2); }
+/* aria-disabled is for a button that must stay focusable so its reason can be read (see .tip). */
+:where(button, .button):is(:disabled, [aria-disabled="true"]) { opacity: .5; cursor: not-allowed; }
 :is(button, .button).primary { color: var(--accent-text); background: var(--accent); border-color: transparent; }
-:is(button, .button).primary:hover:not(:disabled) { background: var(--accent-hover); }
+:is(button, .button).primary:hover:not(:disabled, [aria-disabled="true"]) { background: var(--accent-hover); }
 :is(button, .button).danger { color: var(--on-danger); background: var(--danger); border-color: transparent; }
-:is(button, .button).danger:hover:not(:disabled) { background: var(--danger); filter: brightness(1.08); }
+:is(button, .button).danger:hover:not(:disabled, [aria-disabled="true"]) { background: var(--danger); filter: brightness(1.08); }
 :is(button, .button).quiet { border-color: transparent; background: transparent; color: var(--text-2); }
-:is(button, .button).quiet:hover:not(:disabled) { background: var(--surface-2); color: var(--text); }
+:is(button, .button).quiet:hover:not(:disabled, [aria-disabled="true"]) { background: var(--surface-2); color: var(--text); }
 :is(button, .button).link {
   height: auto; padding: 0; border: 0; background: none; color: var(--accent-ink);
   text-decoration: underline; text-decoration-color: transparent; text-underline-offset: 3px;
 }
-:is(button, .button).link:hover:not(:disabled) { background: none; text-decoration-color: currentColor; }
+:is(button, .button).link:hover:not(:disabled, [aria-disabled="true"]) { background: none; text-decoration-color: currentColor; }
 :is(button, .button)[aria-pressed="true"] { color: var(--accent-ink); background: color-mix(in srgb, var(--accent) 12%, var(--surface)); border-color: var(--accent); }
 :is(button, .button).sm { height: calc(var(--ctl-h) - 6px); padding: 0 10px; font-size: var(--fs-small); }
 button svg, .button svg { width: 14px; height: 14px; flex: none; }
+
+/* An icon-only button: square, the same height as any button, the glyph centred at 16px.
+   It takes .quiet, .primary and .danger like any button. It must carry an aria-label. */
+:is(button, .button).icon-btn { width: var(--ctl-h); padding: 0; flex: none; }
+/* .sm keeps a 24px target at compact density (WCAG 2.2 target size), so it is not .sm's height. */
+:is(button, .button).icon-btn.sm { width: calc(var(--ctl-h) - 4px); height: calc(var(--ctl-h) - 4px); }
+.icon-btn svg { width: 16px; height: 16px; }
 .icon { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 
 /* ---- forms ---- */
@@ -362,6 +378,112 @@ button svg, .button svg { width: 14px; height: 14px; flex: none; }
 .spacer { flex: 1; }
 .row { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
 .confirm { display: inline-flex; flex-wrap: wrap; gap: .5rem .75rem; align-items: center; font-size: var(--fs-small); }
+
+/* ---- tooltip ---- */
+/*
+ * <span class="tip-wrap">
+ *   <button class="icon-btn quiet" aria-label="Update PIMS" aria-describedby="t1"><svg class="icon">…</svg></button>
+ *   <span role="tooltip" id="t1" class="tip">Update to the latest version</span>
+ * </span>
+ *
+ * Shown on hover and on keyboard focus (:focus-visible, so a mouse click does not leave it open).
+ * Pure CSS cannot dismiss it with Escape: the wrapper component sets data-tip-dismissed on
+ * .tip-wrap while Escape is held down on it, and removes it on pointer leave and blur.
+ * A button that is unavailable carries aria-disabled="true", not disabled, so it stays focusable
+ * and its tip (the reason) can be reached. The wrapper also sets --tip-shift (px) to keep the tip
+ * inside the viewport. z-index: top bar 10, tooltip 20, guided tour 30.
+ */
+.tip-wrap { position: relative; display: inline-flex; }
+.tip {
+  --tip-gap: .45rem;
+  position: absolute; z-index: 20; left: 50%; bottom: calc(100% + var(--tip-gap));
+  width: max-content; max-width: min(17rem, calc(100vw - 2rem));
+  padding: .35rem .6rem; text-align: left; white-space: normal; overflow-wrap: anywhere;
+  font: 500 var(--fs-small)/1.4 var(--font); letter-spacing: 0; text-transform: none;
+  color: var(--text); background: var(--surface); border: 1px solid var(--border-strong); border-radius: var(--r-md);
+  transform: translateX(calc(-50% + var(--tip-shift, 0px)));
+  visibility: hidden; opacity: 0; transition: opacity .12s, visibility 0s linear .12s;
+}
+/* The gap between the button and the tip is part of the tip, so the pointer can reach it (WCAG 1.4.13). */
+.tip::before { content: ''; position: absolute; left: 0; right: 0; top: 100%; height: calc(var(--tip-gap) + 1px); }
+.tip.below { bottom: auto; top: calc(100% + var(--tip-gap)); }
+.tip.below::before { top: auto; bottom: 100%; }
+.tip.left, .tip.right { bottom: auto; top: 50%; transform: translateY(-50%); }
+.tip.left { left: auto; right: calc(100% + var(--tip-gap)); }
+.tip.right { left: calc(100% + var(--tip-gap)); }
+.tip.left::before, .tip.right::before { top: 0; bottom: 0; height: auto; width: calc(var(--tip-gap) + 1px); }
+.tip.left::before { left: 100%; right: auto; }
+.tip.right::before { right: 100%; left: auto; }
+/* Aligned to an edge of the button instead of centred: for a button near the edge of the screen. */
+.tip.start { left: 0; transform: translateX(var(--tip-shift, 0px)); }
+.tip.end { left: auto; right: 0; transform: translateX(var(--tip-shift, 0px)); }
+.tip-wrap:hover > .tip { visibility: visible; opacity: 1; transition-delay: 0s; }
+.tip-wrap:has(:focus-visible) > .tip { visibility: visible; opacity: 1; transition-delay: 0s; }
+.tip-wrap[data-tip-dismissed] > .tip { visibility: hidden; opacity: 0; transition: none; }
+/* No room beside a button on a phone: a left or right tip goes above it. */
+@media (max-width: 30rem) {
+  .tip.left, .tip.right { left: 50%; right: auto; top: auto; bottom: calc(100% + var(--tip-gap)); transform: translateX(calc(-50% + var(--tip-shift, 0px))); }
+  .tip.left::before, .tip.right::before { left: 0; right: 0; top: 100%; bottom: auto; width: auto; height: calc(var(--tip-gap) + 1px); }
+}
+
+/* ---- compact list ---- */
+/*
+ * <ul class="list">
+ *   <li class="list-row">
+ *     <span class="list-lead"><span class="pill ok">Running</span></span>
+ *     <div class="list-main"><span class="list-title">PIMS</span><span class="list-desc">One line, cut with an ellipsis</span></div>
+ *     <ul class="tags">…</ul>  <span class="list-meta">a1b2c3d</span>
+ *     <div class="list-actions"><span class="tip-wrap">…<button class="icon-btn quiet">…</button>…</span></div>
+ *   </li>
+ *   <li class="list-row sub">…an instance of the row above, indented…</li>
+ * </ul>
+ * One line per row. Actions are always visible (touch and keyboard have no hover). Do not put
+ * overflow on .list or .list-row: it would clip the tooltips of the actions.
+ */
+.list {
+  --row-y: calc(var(--pad-card) / 4); --row-x: calc(var(--pad-card) * .75);
+  min-width: 0; margin: 0; padding: 0; list-style: none;
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-lg);
+}
+.list-row {
+  position: relative; display: flex; align-items: center; gap: .25rem .9rem; min-width: 0;
+  min-height: calc(var(--ctl-h) + 2 * var(--row-y)); padding: var(--row-y) var(--row-x);
+  border-top: 1px solid var(--border);
+}
+.list > .list-row:first-child { border-top-color: transparent; border-top-left-radius: calc(var(--r-lg) - 1px); border-top-right-radius: calc(var(--r-lg) - 1px); }
+.list > .list-row:last-child { border-bottom-left-radius: calc(var(--r-lg) - 1px); border-bottom-right-radius: calc(var(--r-lg) - 1px); }
+.list-row:hover { background: var(--surface-2); }
+.list-row:has(:focus-visible) { background: var(--surface-2); }
+.list-row:focus-visible { outline-offset: -2px; }
+/* A fixed-width cell for the status pill, so the titles of the rows line up. */
+.list-lead { flex: none; width: 9rem; }
+.list-main { flex: 1 1 0; min-width: 0; display: flex; align-items: center; gap: .15rem .7rem; }
+.list-title { flex: 0 1 auto; min-width: 0; max-width: 70%; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.list-desc { flex: 1 1 0; min-width: 0; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.list-meta { flex: none; font-size: var(--fs-small); color: var(--text-3); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.list-row > .tags { flex: 0 1 auto; flex-wrap: nowrap; min-width: 0; overflow: hidden; }
+.list-actions { flex: none; display: flex; align-items: center; gap: .15rem; margin-left: auto; }
+/* A sub-row belongs to the row above: indented, with an elbow. */
+.list-row.sub { padding-left: calc(var(--row-x) + 2rem); }
+.list-row.sub .list-title { font-weight: 500; }
+.list-row.sub::before {
+  content: ''; position: absolute; top: -1px; left: calc(var(--row-x) + .55rem); width: .75rem; height: 50%;
+  border-left: 1px solid var(--border-strong); border-bottom: 1px solid var(--border-strong); border-bottom-left-radius: var(--r-sm);
+}
+@media (max-width: 48rem) {
+  .list-row > .tags { display: none; }
+  .list-lead { width: auto; }
+}
+/* On a phone the actions drop under the text, and the title sits above its description. */
+@media (max-width: 30rem) {
+  .list-row { flex-wrap: wrap; row-gap: .35rem; padding-block: calc(var(--row-y) * 2); }
+  .list-main { flex-direction: column; align-items: stretch; gap: 0; }
+  .list-title { max-width: 100%; }
+  .list-desc { flex: none; }
+  .list-actions { flex: 1 1 100%; margin-left: 0; }
+  .list-row.sub { padding-left: calc(var(--row-x) + 1.25rem); }
+  .list-row.sub::before { left: calc(var(--row-x) + .3rem); width: .5rem; }
+}
 
 /* ---- app shell ---- */
 .topbar {
@@ -469,3 +591,70 @@ table.data .r { text-align: right; font-variant-numeric: tabular-nums; }
 .code .n { color: var(--code-number); }
 .code .c { color: var(--code-muted); font-style: italic; }
 .kbd { font: 500 11px/1 var(--mono); padding: 3px 6px; color: var(--text-2); background: var(--surface); border: 1px solid var(--border-strong); border-bottom-width: 2px; border-radius: 5px; }
+
+/* ---- guided tour (libs/guide builds this markup) ---- */
+/*
+ * Flat on purpose: no dimmed backdrop, no spotlight cut-out. An accent ring marks the target and
+ * a bordered card explains it, so the page stays readable and usable (a step may ask the person
+ * to click it). Everything lives in .guide-root, a fixed layer that ignores the pointer, so only
+ * the card takes clicks. z-index: top bar 10, tooltip 20, guided tour 30.
+ */
+.guide-root { position: fixed; inset: 0; z-index: 30; pointer-events: none; }
+.guide-ring {
+  position: absolute; pointer-events: none;
+  border: 2px solid var(--accent); border-radius: var(--r-md);
+  transition: left .25s ease, top .25s ease, width .25s ease, height .25s ease;
+}
+.guide-ring[hidden] { display: none; }
+/* The first placement of a step jumps to its target instead of gliding from wherever the ring was. */
+.guide-ring.snap, .guide-card.snap { transition: none; }
+/* .pulse marks a step that waits for the person to act. It runs only where motion is allowed. */
+@media (prefers-reduced-motion: no-preference) {
+  .guide-ring.pulse::after {
+    content: ''; position: absolute; inset: -2px; border: 2px solid var(--accent); border-radius: inherit;
+    animation: gx-ring 1.8s ease-out infinite;
+  }
+}
+@keyframes gx-ring { from { inset: -2px; opacity: .8; } to { inset: -10px; opacity: 0; } }
+
+.guide-card {
+  position: absolute; pointer-events: auto;
+  width: min(24rem, calc(100vw - 2rem)); display: grid; gap: .65rem; padding: var(--pad-card);
+  font-size: var(--fs-body); line-height: 1.5; color: var(--text);
+  background: var(--surface); border: 1px solid var(--border-strong); border-radius: var(--r-lg);
+  transition: left .25s ease, top .25s ease;
+}
+.guide-card [hidden] { display: none; }
+/* A short accent bar on the edge that faces the target. data-side says where the card sits (libs/guide sets it). */
+.guide-card::before { content: ''; display: none; position: absolute; background: var(--accent); border-radius: 2px; }
+.guide-card:is([data-side="top"], [data-side="dock-top"])::before { display: block; left: var(--r-lg); right: var(--r-lg); bottom: -1px; height: 3px; }
+.guide-card:is([data-side="bottom"], [data-side="dock-bottom"])::before { display: block; left: var(--r-lg); right: var(--r-lg); top: -1px; height: 3px; }
+.guide-card[data-side="left"]::before { display: block; top: var(--r-lg); bottom: var(--r-lg); right: -1px; width: 3px; }
+.guide-card[data-side="right"]::before { display: block; top: var(--r-lg); bottom: var(--r-lg); left: -1px; width: 3px; }
+.guide-top { display: flex; align-items: center; gap: .5rem; }
+.guide-step { flex: 1; margin: 0; }
+.guide-progress { height: 4px; border-radius: 2px; background: var(--grid); overflow: hidden; }
+.guide-progress > i { display: block; height: 100%; width: calc(var(--p, 0) * 1%); background: var(--accent); transition: width .25s ease; }
+.guide-title { margin: 0; font-size: var(--fs-h3); }
+.guide-body { margin: 0; color: var(--text-2); }
+/* "Do this now" (a step that waits for the person), "Done", and the note when a target never appeared. */
+.guide-hint, .guide-note {
+  --tone: var(--accent-ink);
+  margin: 0; padding: .4rem .65rem; font-size: var(--fs-small);
+  background: var(--surface-2); border-left: 3px solid var(--tone); border-radius: var(--r-sm);
+}
+.guide-hint b, .guide-note b { color: var(--tone); font-weight: 650; }
+.guide-hint.done { --tone: var(--ok); }
+.guide-note { --tone: var(--warn); }
+.guide-foot { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .75rem; }
+.guide-dots { display: flex; flex-wrap: wrap; gap: .3rem; margin: 0; padding: 0; list-style: none; }
+.guide-dots > li { width: .5rem; height: .5rem; border: 1px solid var(--control-border); border-radius: 1px; }
+.guide-dots > li.done { background: var(--text-3); border-color: var(--text-3); }
+.guide-dots > li.on { width: 1.1rem; background: var(--accent); border-color: var(--accent); }
+.guide-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
+/* Back and Next stay together, at the end of the row, or of the second row when the card is narrow. */
+.guide-nav { display: flex; gap: .4rem; margin-left: auto; }
+/* The button that starts a tour (Narrate): outlined in the accent so it is found, but not a second primary. */
+:is(button, .button).guide-launch { color: var(--accent-ink); background: transparent; border-color: var(--accent); }
+:is(button, .button).guide-launch:hover:not(:disabled, [aria-disabled="true"]) { background: var(--surface-2); }
+:is(button, .button).guide-launch[aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 12%, var(--surface)); }

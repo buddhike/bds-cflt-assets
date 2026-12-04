@@ -24,7 +24,7 @@
   }
 </script>
 
-<section class="panel">
+<section class="panel" data-tour="catalogue">
   <div class="panel-head">
     <h2>Catalogue</h2>
     <span class="pill" class:ok={cat.status === 'loaded'} class:busy={cat.status === 'loading'}>
@@ -36,7 +36,7 @@
     <p class="muted">
       {n(cat.skus)} SKUs at {n(cat.locations)} locations: {n(cat.positions)} positions, produced once to <code>{topic}</code>.
     </p>
-    <div class="row">
+    <div class="row" data-tour="catalogue-size">
       <div class="field" class:invalid={!skusOk}>
         <label for="catalogue-skus">SKUs</label>
         <input
@@ -79,13 +79,13 @@
       {/if}
     </span>
     {#if cat.status !== 'not_loaded'}
-      <div role="progressbar" aria-label="Catalogue loaded" aria-valuemin="0" aria-valuemax={cat.shards_total} aria-valuenow={cat.shards_done} class="bar">
+      <div role="progressbar" data-tour="catalogue-progress" aria-label="Catalogue loaded" aria-valuemin="0" aria-valuemax={cat.shards_total} aria-valuenow={cat.shards_done} class="bar">
         <div class="fill" style={`width: ${(100 * cat.shards_done) / cat.shards_total}%`}></div>
       </div>
       <span class="hint">{cat.shards_done} of {cat.shards_total} parts, {n(cat.records)} records sent{cat.errors ? `, ${n(cat.errors)} errors` : ''}.</span>
     {/if}
     <div class="row">
-      <button class="primary" disabled={busy || !active || cat.status === 'loading' || dirty} onclick={onload}>
+      <button class="primary" data-tour="catalogue-load" disabled={busy || !active || cat.status === 'loading' || dirty} onclick={onload}>
         {cat.status === 'loaded' ? 'Load again' : 'Load catalogue'}
       </button>
       {#if !active}
@@ -96,3 +96,10 @@
     </div>
   </div>
 </section>
+
+<style>
+  /* The load's progress bar. These rules were in App.svelte, whose scoped styles do not reach this
+     component's elements, so the bar had no height and was invisible. */
+  .bar { height: .5rem; border-radius: var(--r-pill); background: var(--surface-2); overflow: hidden; }
+  .fill { height: 100%; background: var(--accent); transition: width .5s; }
+</style>

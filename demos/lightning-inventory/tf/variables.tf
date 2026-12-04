@@ -1,4 +1,5 @@
-# The first five are Launchpad's interface. See demos/launchpad/README.md.
+# The first five are Launchpad's interface, and so are launchpad_instance_id and
+# launchpad_access_public_key. See demos/launchpad/README.md and docs/specs/launchpad.md.
 
 variable "aws_region" {
   description = "Region for the ECS services and the Confluent Cloud cluster. Set by Launchpad. It must be a region where Confluent Cloud offers Lightning Tables on AWS (docs.confluent.io/cloud/current/clusters/regions.html, the Lightning Tables row)."
@@ -23,6 +24,31 @@ variable "launchpad_demo_id" {
   description = "The demo's directory name. Set by Launchpad."
   type        = string
   default     = "lightning-inventory"
+}
+
+variable "launchpad_instance_id" {
+  description = "The instance id: \"default\" or 6 hex characters. Set by Launchpad. With launchpad_demo_id it is the audience of a signed access link (<demo id>/<instance id>)."
+  type        = string
+  default     = "default"
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", var.launchpad_instance_id))
+    error_message = "launchpad_instance_id must be letters, digits, dots, underscores and hyphens, from 1 to 64 characters."
+  }
+}
+
+variable "launchpad_access_public_key" {
+  description = "The public key that verifies Launchpad's signed access links: the base64 of a DER SubjectPublicKeyInfo of an ECDSA P-256 key. Set by Launchpad, which passes it to a demo that declares this variable. Empty (the default) is the legacy mode: the link carries the access token and never expires. Set, the link is signed, expires after 24 hours and carries no token. It is not a secret."
+  type        = string
+  default     = ""
+
+  validation {
+    # A DER key is not UTF-8, so base64decode() would refuse it: check the alphabet and the padding.
+    # The server parses the key itself, and a key it cannot use stops it starting (it never falls back
+    # to the legacy mode), so a malformed one is refused here, at plan time, instead of crash-looping.
+    condition     = var.launchpad_access_public_key == "" || (can(regex("^[A-Za-z0-9+/]+={0,2}$", var.launchpad_access_public_key)) && length(var.launchpad_access_public_key) % 4 == 0)
+    error_message = "launchpad_access_public_key must be empty or the standard base64 of a DER public key. A key the server cannot read stops it starting, and never falls back to the token."
+  }
 }
 
 variable "confluent_cloud_api_key" {
