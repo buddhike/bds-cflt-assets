@@ -119,7 +119,7 @@
 
 </script>
 
-<main>
+<main data-tour="service-health">
   <h2 class="label">Service health</h2>
 
   {#if monitorError}

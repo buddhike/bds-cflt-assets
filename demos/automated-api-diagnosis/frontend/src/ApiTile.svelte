@@ -4,6 +4,7 @@
 
   export let config // { name, path, rate, pct500, pct403, pct404, latencyMs, gatewayError, dependsOn }
   export let otherNames = [] // all other API names, for the dependency select
+  export let tour = '' // the guided tour's name for this tile, if it points at it
 
   const dispatch = createEventDispatcher()
 
@@ -35,7 +36,7 @@
   $: statusCounts = stats?.statusCounts ?? {}
 </script>
 
-<div class="card" class:is-error={config.gatewayError}>
+<div class="card" class:is-error={config.gatewayError} data-tour={tour || undefined}>
   <div class="card-head">
     <h3 class="mono">{config.name}</h3>
     <button class="quiet sm" on:click={() => dispatch('reset')} title="Reset this API to its defaults">Reset</button>
@@ -63,7 +64,7 @@
     <label for="{config.name}-latency">Latency (<span class="num">{config.latencyMs}</span> ms)</label>
     <input id="{config.name}-latency" type="range" min="1" max="1000" step="1" bind:value={config.latencyMs} on:input={emitChange} />
   </div>
-  <div class="field">
+  <div class="field" data-tour={tour ? `${tour}-500` : undefined}>
     <label for="{config.name}-500">500s (<span class="num">{config.pct500}</span>%)</label>
     <input id="{config.name}-500" type="range" min="0" max="100" step="1" bind:value={config.pct500} on:input={emitChange} />
   </div>

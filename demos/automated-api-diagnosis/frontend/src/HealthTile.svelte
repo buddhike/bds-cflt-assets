@@ -3,7 +3,7 @@
   export let service // { unhealthyRate, isAnomaly, statusCounts, totalCount }
 </script>
 
-<div class="health" class:danger={service.isAnomaly}>
+<div class="health" class:danger={service.isAnomaly} data-anomaly={service.isAnomaly ? 'true' : undefined}>
   <header>
     <h3 class="mono">{name}</h3>
     <span class="pill" class:ok={!service.isAnomaly} class:danger={service.isAnomaly}>{service.isAnomaly ? 'Anomaly' : 'Normal'}</span>

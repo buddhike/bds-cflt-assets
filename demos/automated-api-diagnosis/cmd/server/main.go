@@ -21,6 +21,14 @@ import (
 
 // ECS sends SIGTERM and kills the task after 30 seconds by default. Stopping the service
 // and then the HTTP server each get this long, so together they fit.
+//
+// In the usual case Service.Close is quick. It can also wait on the lock of the simulation's life
+// cycle, which a start or a stop in flight holds across its calls to DynamoDB (each bounded at 5
+// seconds by the store, and a start makes up to three), and then it records the simulation as
+// stopped, another 5 seconds at most. Only after that does grace bound the wait for the Kafka
+// readers. So the worst case, a start that was under way at SIGTERM while DynamoDB is slow, can
+// run past the 30 seconds. That is accepted and safe: the next task resets a claim the table still
+// holds, which is why the reset exists, and nothing runs in a task that is being closed.
 const shutdownGrace = 10 * time.Second
 
 func main() {
@@ -46,7 +54,14 @@ func run(ctx context.Context, log *slog.Logger, getenv func(string) string) erro
 		return err
 	}
 	log.Info("Starting", "config", cfg)
-	svc, err := server.New(cfg, log, server.NewDeps(cfg))
+	for _, w := range cfg.Warnings {
+		log.Warn(w)
+	}
+	deps, err := server.NewDeps(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	svc, err := server.New(cfg, log, deps)
 	if err != nil {
 		return err
 	}

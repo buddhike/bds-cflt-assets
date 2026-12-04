@@ -1,4 +1,4 @@
-# The first five are Launchpad's interface. See demos/launchpad/README.md.
+# The first seven are Launchpad's interface. See demos/launchpad/README.md.
 
 variable "aws_region" {
   description = "Region for the ECS service, the Confluent Cloud cluster and its Flink compute pool. Set by Launchpad. It must be a region where Confluent Cloud offers Flink (confluent flink region list --cloud AWS)."
@@ -14,6 +14,24 @@ variable "launchpad_demo_id" {
   description = "The demo's directory name. Set by Launchpad."
   type        = string
   default     = "automated-api-diagnosis"
+}
+
+variable "launchpad_instance_id" {
+  description = "Which instance of the demo this is: default, or 6 hex characters. Set by Launchpad. With launchpad_demo_id it is the audience of a signed access link, <demo id>/<instance id>."
+  type        = string
+  default     = "default"
+}
+
+variable "launchpad_access_public_key" {
+  description = "The public key that verifies signed access links: the base64 of a DER P-256 public key. Set by a Launchpad that signs links. Empty, which is what an older Launchpad leaves it, keeps the link that carries the access token."
+  type        = string
+  default     = ""
+
+  validation {
+    # A DER key is not UTF-8, so base64decode() would refuse it: check the alphabet and the padding.
+    condition     = var.launchpad_access_public_key == "" || (can(regex("^[A-Za-z0-9+/]+={0,2}$", var.launchpad_access_public_key)) && length(var.launchpad_access_public_key) % 4 == 0)
+    error_message = "launchpad_access_public_key must be empty or the standard base64 of a DER public key. A key the server cannot read stops it starting, and never falls back to the token."
+  }
 }
 
 variable "confluent_cloud_api_key" {

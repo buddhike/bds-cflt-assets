@@ -5,6 +5,7 @@
 package server
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -44,10 +45,35 @@ type Config struct {
 	// AIReports is whether Terraform deployed an AI agent that writes the reports. Without
 	// one the reports tab says so, instead of waiting for reports that will not come.
 	AIReports bool
-	// AutoStart starts the simulation when the server starts, so the anomaly detector has a
-	// baseline by the time anyone opens the page.
-	AutoStart bool
+
+	// AccessPublicKey is the key that verifies signed access links: the base64 of a DER
+	// SubjectPublicKeyInfo, a P-256 key. Empty means the legacy link, ?access=<access token>.
+	// Set means signed links only, and the raw token is refused. LaunchpadAud is the audience
+	// those links must carry, <demo id>/<instance id>.
+	AccessPublicKey string
+	LaunchpadAud    string
+
+	// StateTable is the DynamoDB table that records whether a simulation is running.
+	StateTable string
+	// ControlToken is the bearer token of POST /control. It is not the access token.
+	ControlToken string
+
+	// FlinkComputePoolID and ResourceNames feed the Resources page. Terraform names them, so
+	// the server never rebuilds a name from the pattern Terraform happens to use. ResourceNames
+	// maps a ResourceKey to the name of that Terraform resource. Both are optional: the page
+	// leaves out what it was not told.
+	FlinkComputePoolID string
+	ResourceNames      map[string]string
+
+	// Warnings are what LoadConfig found wrong with settings that do not matter enough to stop the
+	// task: the Resources page is cosmetic, and a task that holds a billed demo and the control
+	// hook must not fail to start over it. The caller logs them. They never hold a value.
+	Warnings []string
 }
+
+// Signed reports whether access links are signed, and so whether the raw access token
+// is refused.
+func (c Config) Signed() bool { return c.AccessPublicKey != "" }
 
 // LogValue keeps secrets out of logs.
 func (c Config) LogValue() slog.Value {
@@ -60,7 +86,9 @@ func (c Config) LogValue() slog.Value {
 		slog.String("bootstrap", c.KafkaBootstrap),
 		slog.String("topic", c.Topic),
 		slog.Bool("ai_reports", c.AIReports),
-		slog.Bool("auto_start", c.AutoStart),
+		slog.Bool("signed_links", c.Signed()),
+		slog.String("launchpad_aud", c.LaunchpadAud),
+		slog.String("state_table", c.StateTable),
 	)
 }
 
@@ -115,10 +143,36 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		SchemaRegistryAPISecret: req("APIDIAG_SCHEMA_REGISTRY_API_SECRET"),
 		Topic:                   opt("APIDIAG_TOPIC", DefaultTopic),
 		AIReports:               flag("APIDIAG_AI_REPORTS", false),
-		AutoStart:               flag("APIDIAG_AUTOSTART", true),
+		AccessPublicKey:         opt("APIDIAG_ACCESS_PUBLIC_KEY", ""),
+		LaunchpadAud:            opt("APIDIAG_LAUNCHPAD_AUD", ""),
+		StateTable:              req("APIDIAG_STATE_TABLE"),
+		ControlToken:            req("APIDIAG_CONTROL_TOKEN"),
+		FlinkComputePoolID:      opt("APIDIAG_FLINK_COMPUTE_POOL_ID", ""),
 	}
 	if c.AccessToken != "" && len(c.AccessToken) < MinTokenLength {
 		problems = append(problems, fmt.Sprintf("APIDIAG_ACCESS_TOKEN must be at least %d characters", MinTokenLength))
+	}
+	if c.ControlToken != "" && len(c.ControlToken) < MinTokenLength {
+		problems = append(problems, fmt.Sprintf("APIDIAG_CONTROL_TOKEN must be at least %d characters", MinTokenLength))
+	}
+	if c.ControlToken != "" && c.ControlToken == c.AccessToken {
+		problems = append(problems, "APIDIAG_CONTROL_TOKEN must not be the access token")
+	}
+	// A key that does not parse is a failure to start, never a fall back to the legacy link:
+	// that would quietly accept the raw token on a demo that was meant to refuse it.
+	if c.AccessPublicKey != "" {
+		if _, err := ParseAccessPublicKey(c.AccessPublicKey); err != nil {
+			problems = append(problems, "APIDIAG_ACCESS_PUBLIC_KEY is not usable: "+err.Error())
+		}
+		if !validAudience(c.LaunchpadAud) {
+			problems = append(problems, "APIDIAG_LAUNCHPAD_AUD must be <demo id>/<instance id> when APIDIAG_ACCESS_PUBLIC_KEY is set")
+		}
+	}
+	if raw := strings.TrimSpace(getenv("APIDIAG_RESOURCE_NAMES")); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &c.ResourceNames); err != nil {
+			c.ResourceNames = nil
+			c.Warnings = append(c.Warnings, "APIDIAG_RESOURCE_NAMES is not a JSON object of names, so the Resources page lists no Flink statements, connection or artifact")
+		}
 	}
 
 	if len(problems) > 0 {

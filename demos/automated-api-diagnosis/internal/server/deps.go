@@ -2,9 +2,14 @@ package server
 
 import (
 	"context"
+	"fmt"
+
+	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 
 	"apidiag/internal/health"
 	"apidiag/internal/reports"
+	"apidiag/internal/simstate"
 	"apidiag/internal/simulator"
 )
 
@@ -14,9 +19,16 @@ const (
 	AnomalyReportsTopic  = "api_anomaly_ai_reports"
 )
 
-// NewDeps connects the service to the Confluent Cloud cluster Terraform made.
-func NewDeps(cfg Config) Deps {
+// NewDeps connects the service to the Confluent Cloud cluster and the state table Terraform
+// made. The table is reached with the task role's credentials, which the AWS SDK finds in the
+// container's environment; nothing in the configuration holds a key.
+func NewDeps(ctx context.Context, cfg Config) (Deps, error) {
+	awsCfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(cfg.AWSRegion))
+	if err != nil {
+		return Deps{}, fmt.Errorf("loading the AWS configuration: %w", err)
+	}
 	return Deps{
+		State: &simstate.Dynamo{API: dynamodb.NewFromConfig(awsCfg), Table: cfg.StateTable},
 		NewSink: func() (simulator.Sink, func(), error) {
 			p, err := simulator.NewProducer(context.Background(), cfg.KafkaBootstrap, cfg.KafkaAPIKey, cfg.KafkaAPISecret, cfg.Topic,
 				cfg.SchemaRegistryURL, cfg.SchemaRegistryAPIKey, cfg.SchemaRegistryAPISecret)
@@ -45,5 +57,5 @@ func NewDeps(cfg Config) Deps {
 			c.Run(ctx, onReport, onErr)
 			return nil
 		},
-	}
+	}, nil
 }

@@ -4,6 +4,7 @@
   import DOMPurify from 'dompurify'
   import Notice from './Notice.svelte'
   import { GetReportBacklog, OpenURL, EventsOn, OnReconnect } from './api.js'
+  import { emitGuideEvent } from './guide'
 
   // Whether Terraform deployed an AI agent to write the reports.
   export let aiReports = true
@@ -51,6 +52,12 @@
       .slice(0, MAX_REPORTS)
   }
 
+  function openReport(r) {
+    selected = r
+    // The guided tour waits for this.
+    emitGuideEvent('report-opened', { id: r.id })
+  }
+
   function formatTime(ms) {
     return new Date(ms).toLocaleString()
   }
@@ -89,7 +96,7 @@
 <svelte:window on:keydown={onKeydown} />
 
 <div class="reports" class:split={selected}>
-  <section class="list-pane">
+  <section class="list-pane" data-tour="report-list">
     <h2 class="label">AI anomaly reports</h2>
 
     {#if monitorError}
@@ -110,8 +117,9 @@
             <button
               type="button"
               class="item"
+              data-tour="report-item"
               aria-current={selected?.id === r.id ? 'true' : undefined}
-              on:click={() => (selected = r)}
+              on:click={() => openReport(r)}
             >
               <span class="api mono">{r.api_id}</span>
               <div class="item-bottom">
@@ -346,5 +354,25 @@
   .markdown :global(hr) {
     border: 0;
     border-top: 1px solid var(--border);
+  }
+
+  /* No room for the list beside a report: the list sits above it, and the view scrolls. */
+  @media (max-width: 48rem) {
+    .reports.split {
+      flex-direction: column;
+      overflow-y: auto;
+    }
+
+    .reports.split .list-pane {
+      flex: none;
+      max-height: 12rem;
+      border-right: 0;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .detail-pane {
+      flex: none;
+      padding: 0.8rem 1rem 2rem;
+    }
   }
 </style>

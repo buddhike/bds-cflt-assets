@@ -5,3 +5,23 @@
  */
 html, body { height: 100%; }
 #app { height: 100vh; }
+
+/* The app fills the window and scrolls inside its panels, never as a page. */
+.app { height: 100%; display: flex; flex-direction: column; overflow: hidden; }
+.app > .topbar, .app > .banner { flex: none; }
+.app > .topbar { position: static; }
+.banner { margin: 8px 16px 0; }
+
+/* Workspace: the rail on the left, the page in the rest. */
+.workspace { flex: 1; min-height: 0; display: flex; }
+.rail { flex: none; }
+.main { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+
+/* Pages: the main area shows one. The rest stay mounted, hidden. */
+.main-page { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.main-page[hidden] { display: none; }
+.main-page-scroll { flex: 1; min-height: 0; overflow: auto; }
+
+/* The Console's views, as a tab strip at the top of the content area. */
+.view-tabs { flex: none; display: flex; min-height: 2.5rem; padding: 0 .5rem; background: var(--surface); border-bottom: 1px solid var(--border); }
+.view-tabs .tabs { flex: none; }

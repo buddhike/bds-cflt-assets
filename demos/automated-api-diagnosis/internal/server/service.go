@@ -11,6 +11,7 @@ import (
 
 	"apidiag/internal/health"
 	"apidiag/internal/reports"
+	"apidiag/internal/simstate"
 	"apidiag/internal/simulator"
 )
 
@@ -43,6 +44,8 @@ type Deps struct {
 	RunHealth func(ctx context.Context, onEvent func(health.HealthEvent), onErr func(error)) error
 	// RunReports is RunHealth for the AI report topic.
 	RunReports func(ctx context.Context, onReport func(reports.Report), onErr func(error)) error
+	// State records whether a simulation is running, where every start can see it.
+	State simstate.Store
 }
 
 // Service is the demo behind the web UI: the simulator, the two Kafka readers that feed
@@ -59,6 +62,26 @@ type Service struct {
 	engine    *simulator.Engine
 	closeSink func()
 
+	// linkWarned holds the reasons a link was left out of the Resources page that have been logged.
+	linkWarned sync.Map
+
+	// now is the clock of the access gate. Tests replace it.
+	now      func() time.Time
+	verifier *linkVerifier // nil while links are the legacy kind
+
+	// simMu serialises the simulation's life cycle: a start, a stop and the reset at start-up.
+	// They call DynamoDB, which s.mu must not be held across, because the readers take s.mu
+	// for every event. owned and stateReady belong to it.
+	simMu sync.Mutex
+	state simstate.Store
+	// owned is whether the table may record a simulation this task claimed. It is true while this
+	// task runs one, and stays true if the engine stopped but the release failed, or a claim ended
+	// in an error and could not be given back, so a later stop retries the release. A later start
+	// claims again whatever it says: see claim.
+	owned bool
+	// stateReady is whether the stale state of a previous task has been reset.
+	stateReady bool
+
 	mu      sync.Mutex
 	current []simulator.APIConfig
 	health  []health.HealthEvent
@@ -73,9 +96,8 @@ type Service struct {
 
 // New builds the service. Nothing runs until Start.
 func New(cfg Config, log *slog.Logger, deps Deps) (*Service, error) {
-	sink, closeSink, err := deps.NewSink()
-	if err != nil {
-		return nil, fmt.Errorf("creating the Kafka producer: %w", err)
+	if deps.State == nil {
+		return nil, errors.New("no store for the simulation's state")
 	}
 	s := &Service{
 		cfg:        cfg,
@@ -83,10 +105,28 @@ func New(cfg Config, log *slog.Logger, deps Deps) (*Service, error) {
 		deps:       deps,
 		hub:        newHub(),
 		RetryEvery: 10 * time.Second,
-		closeSink:  closeSink,
+		now:        time.Now,
+		state:      deps.State,
 		current:    simulator.DefaultAPIs(),
 		lastError:  map[string]*atomic.Int64{"simulator": {}, "health": {}, "reports": {}},
 	}
+	if cfg.Signed() {
+		key, err := ParseAccessPublicKey(cfg.AccessPublicKey)
+		if err != nil {
+			return nil, fmt.Errorf("the access public key: %w", err)
+		}
+		// LoadConfig checks this too, but a Config can be built another way, and a verifier with no
+		// audience would accept a link signed for none.
+		if !validAudience(cfg.LaunchpadAud) {
+			return nil, errors.New("the audience of signed links must be <demo id>/<instance id>")
+		}
+		s.verifier = &linkVerifier{key: key, aud: cfg.LaunchpadAud, now: func() time.Time { return s.now() }}
+	}
+	sink, closeSink, err := deps.NewSink()
+	if err != nil {
+		return nil, fmt.Errorf("creating the Kafka producer: %w", err)
+	}
+	s.closeSink = closeSink
 	s.engine = simulator.NewEngine(sink,
 		func(api string, err error) {
 			if s.throttled("simulator") {
@@ -112,8 +152,9 @@ func (s *Service) throttled(kind string) bool {
 	return !last.CompareAndSwap(prev, now)
 }
 
-// Start begins reading the monitor and report topics, and starts the simulation if the
-// configuration says so. It returns at once.
+// Start begins reading the monitor and report topics. It starts no simulation: nothing runs
+// until a person asks. It records the simulation as stopped first, which waits for DynamoDB
+// for at most the store's timeout.
 func (s *Service) Start(ctx context.Context) {
 	s.mu.Lock()
 	if s.started {
@@ -131,11 +172,14 @@ func (s *Service) Start(ctx context.Context) {
 		return s.deps.RunReports(ctx, s.addReport, func(err error) { s.readerError("reports", err) })
 	})
 
-	if s.cfg.AutoStart {
-		if err := s.StartSimulation(nil); err != nil {
-			s.log.Error("Could not start the simulation", "error", err)
-		}
+	// Nothing runs in a task that has just started, so a simulation the table records as
+	// running is a leftover of a task that ended without saying so. A billed cluster must not
+	// stay "taken" by it, nor have the load resume that nobody asked for.
+	s.simMu.Lock()
+	if err := s.ensureStateReset(); err != nil {
+		s.log.Error("Could not reset the simulation's state. The next start tries again", "error", err)
 	}
+	s.simMu.Unlock()
 }
 
 // supervise runs a reader until ctx ends, starting it again if it stops.
@@ -201,6 +245,17 @@ func (s *Service) Close(grace time.Duration) {
 		cancel()
 	}
 	s.hub.close()
+	// Say the simulation is over, so the next task does not have to guess. Best effort: a
+	// task that ends without this is reset by its successor.
+	s.simMu.Lock()
+	if s.owned {
+		if err := s.state.Release(context.Background()); err != nil {
+			s.log.Warn("Could not record the simulation as stopped", "error", err)
+		} else {
+			s.owned = false
+		}
+	}
+	s.simMu.Unlock()
 	done := make(chan struct{})
 	go func() { s.wg.Wait(); close(done) }()
 	select {
@@ -315,34 +370,158 @@ func apply(current []simulator.APIConfig, edits []simulator.APIConfig) ([]simula
 // ErrClosed is what a change asked of a service that is shutting down gets.
 var ErrClosed = errors.New("the demo is shutting down")
 
-// The three calls below hold s.mu while they call the engine, so the settings the page
-// shows and the ones the engine runs cannot disagree. The engine's lock is a leaf: its
-// callbacks publish events and never take s.mu.
+// ErrState marks a start or stop that could not be recorded: DynamoDB did not answer. A start
+// then fails, because without the table the service cannot tell whether a simulation is
+// already running.
+var ErrState = errors.New("The demo's state table could not be reached")
 
-// StartSimulation applies edits, if any, and starts producing. It does nothing more
-// if the simulation is already running, so two tabs clicking Start agree.
-func (s *Service) StartSimulation(edits []simulator.APIConfig) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return ErrClosed
+// StartResult says what a start did. A start that lost to a simulation that is running
+// already is not an error: Started is false, Running is true, and nothing was changed.
+type StartResult struct {
+	Started bool `json:"started"`
+	Running bool `json:"running"`
+}
+
+// The start and the stop hold simMu from the first look at the table to the last, so a start
+// cannot meet a stop half done. They do not hold s.mu across DynamoDB: the readers take it for
+// every event. Where they call the engine they hold s.mu, so the settings the page shows and
+// the ones the engine runs cannot disagree. The engine's lock is a leaf: its callbacks publish
+// events and never take s.mu.
+
+// ensureStateReset records the simulation as stopped, once, before anything claims it. The
+// caller holds simMu.
+func (s *Service) ensureStateReset() error {
+	if s.stateReady {
+		return nil
 	}
-	next, err := apply(s.current, edits)
+	was, err := s.state.Reset(context.Background())
 	if err != nil {
 		return err
 	}
-	s.current = next
-	snapshot := cloneAll(next)
-
-	if s.engine.IsRunning() {
-		for _, c := range snapshot {
-			s.engine.UpdateConfig(c)
-		}
-		return nil
+	if was {
+		s.log.Warn("The state table recorded a simulation as running that this task did not start: recorded it as stopped")
 	}
-	s.engine.Start(snapshot)
-	s.hub.publish("simulator:state", map[string]bool{"running": true})
+	s.stateReady = true
 	return nil
+}
+
+// StartSimulation starts producing, if no simulation runs. It claims the right to start in
+// the state table first, and applies edits, if any, only when it wins. A start that loses,
+// because a simulation is running, changes nothing: the person who started it keeps their
+// settings, and edits to a running simulation go through UpdateAPI.
+func (s *Service) StartSimulation(edits []simulator.APIConfig) (StartResult, error) {
+	s.simMu.Lock()
+	defer s.simMu.Unlock()
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return StartResult{}, ErrClosed
+	}
+	if s.engine.IsRunning() {
+		s.mu.Unlock()
+		// The table would say the same: only this task writes to it while it runs.
+		return StartResult{Running: true}, nil
+	}
+	// Refuse a bad edit before the table is touched, so a mistake does not claim anything.
+	_, err := apply(s.current, edits)
+	s.mu.Unlock()
+	if err != nil {
+		return StartResult{}, err
+	}
+
+	if err := s.ensureStateReset(); err != nil {
+		return StartResult{}, s.stateFailure("reset", err)
+	}
+	claimed, err := s.claim()
+	if err != nil {
+		return StartResult{}, err
+	}
+	if !claimed {
+		// Someone else holds it, and made it theirs after this task's release. Say so, and change
+		// nothing.
+		return StartResult{Running: true}, nil
+	}
+
+	s.mu.Lock()
+	// Edits that arrived while the table was asked are in s.current, so merge into that.
+	next, err := apply(s.current, edits)
+	if !s.closed && err == nil {
+		s.current = next
+		s.engine.Start(cloneAll(next))
+		s.hub.publish("simulator:state", map[string]bool{"running": true})
+		s.mu.Unlock()
+		return StartResult{Started: true, Running: true}, nil
+	}
+	closed := s.closed
+	s.mu.Unlock()
+	// Release at once: the claim must not outlive a start that did not happen.
+	s.releaseAfterFailedStart()
+	if closed {
+		return StartResult{}, ErrClosed
+	}
+	return StartResult{}, err
+}
+
+// claim takes the claim. The caller holds simMu and this task's engine is not running, so this task
+// is the only one that can hold the claim, and a claim the table says is held is a leftover of its
+// own: a write that landed whose answer was lost (a reset connection, the deadline, an SDK retry that
+// met its own first write), or a release that failed. So a lost claim is released and made once more,
+// with a warning, and not answered as a loss: that would make every later start a loser, and every
+// stop a noop, until the task restarted. If the second claim is lost too, someone else did make it,
+// and it is a loss.
+//
+// Any error from the table means the write may have landed. The claim is then given back at once,
+// and if that fails too, owned stays true as a maybe, so that a stop releases it.
+func (s *Service) claim() (claimed bool, err error) {
+	ctx := context.Background()
+	for attempt := 0; attempt < 2; attempt++ {
+		ok, err := s.state.Claim(ctx)
+		if err != nil {
+			s.giveBackMaybeClaim()
+			return false, s.stateFailure("claim", err)
+		}
+		if ok {
+			s.owned = true
+			return true, nil
+		}
+		if attempt == 0 {
+			s.log.Warn("The state table says a simulation is running, and this task runs none: treating the claim as a leftover of its own, releasing it and claiming again")
+			if err := s.state.Release(ctx); err != nil {
+				s.owned = true // the table may still say running, so a stop retries the release
+				return false, s.stateFailure("release", err)
+			}
+			s.owned = false
+		}
+	}
+	return false, nil
+}
+
+// giveBackMaybeClaim releases a claim that may or may not have been written. The caller holds simMu.
+func (s *Service) giveBackMaybeClaim() {
+	if err := s.state.Release(context.Background()); err != nil {
+		s.owned = true
+		s.log.Error("Could not give back a claim that may have been written. A stop retries it", "error", err)
+		return
+	}
+	s.owned = false
+}
+
+// releaseAfterFailedStart gives the claim back. The caller holds simMu.
+func (s *Service) releaseAfterFailedStart() {
+	if err := s.state.Release(context.Background()); err != nil {
+		// Stays owned: a later stop retries, and a later start reclaims it (see claim).
+		s.log.Error("Could not give back the claim of a start that failed", "error", err)
+		return
+	}
+	s.owned = false
+}
+
+// stateFailure logs what went wrong and returns what the person is told: not the AWS error,
+// which names the account's resources.
+func (s *Service) stateFailure(what string, err error) error {
+	s.log.Error("The simulation's state could not be recorded", "step", what, "error", err)
+	return fmt.Errorf("%w, so the demo cannot tell whether a simulation is already running. Try again in a moment", ErrState)
 }
 
 // UpdateAPI changes one API. The change is kept whether or not the simulation is
@@ -366,11 +545,31 @@ func (s *Service) UpdateAPI(edit simulator.APIConfig) (running bool, err error) 
 	return false, nil
 }
 
-// StopSimulation stops producing. It is safe to call when nothing is running.
-func (s *Service) StopSimulation() {
+// StopSimulation stops producing and records the simulation as stopped. It is safe to call
+// when nothing is running, and then does nothing. It reports whether it changed anything: the
+// engine was running, or a release that failed earlier is now done.
+//
+// The engine stops first, whatever the table says: the cluster is billed. If the table cannot
+// be written, the simulation is stopped but the table is not, so the error says to try again,
+// and the next stop retries the write.
+func (s *Service) StopSimulation() (changed bool, err error) {
+	s.simMu.Lock()
+	defer s.simMu.Unlock()
+
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	changed = s.engine.IsRunning()
 	s.stopLocked()
+	s.mu.Unlock()
+
+	if s.owned {
+		if err := s.state.Release(context.Background()); err != nil {
+			s.log.Error("The simulation stopped but its state could not be recorded", "error", err)
+			return changed, fmt.Errorf("%w: the simulation has stopped, but the table that records it could not be updated. Stop it again in a moment", ErrState)
+		}
+		s.owned = false
+		changed = true
+	}
+	return changed, nil
 }
 
 func (s *Service) stopLocked() {

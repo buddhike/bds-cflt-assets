@@ -42,6 +42,9 @@ mock_provider "aws" {
   mock_resource "aws_iam_role" {
     defaults = { arn = "arn:aws:iam::123456789012:role/demo" }
   }
+  mock_resource "aws_dynamodb_table" {
+    defaults = { arn = "arn:aws:dynamodb:us-east-1:123456789012:table/demo-state" }
+  }
 }
 
 mock_provider "confluent" {
@@ -116,6 +119,20 @@ mock_provider "http" {
 
 mock_provider "local" {}
 
+# These two have values of their own in every run, so a test can tell them from the resources
+# they must not be mixed up with: the mocks give every random_password and every role the same
+# value. (A run's own override_resource would not do: the runs share state, and a resource made
+# by an earlier run is not made again.)
+override_resource {
+  target = random_password.control_token
+  values = { result = "controlcontrolcontrolcontrolcontrol" }
+}
+
+override_resource {
+  target = aws_iam_role.task
+  values = { arn = "arn:aws:iam::123456789012:role/demo-task" }
+}
+
 variables {
   aws_region                 = "us-east-1"
   launchpad_tags             = { "launchpad:managed" = "true", "launchpad:demo" = "automated-api-diagnosis" }
@@ -141,13 +158,14 @@ run "task_definition" {
     error_message = "the image comes from the registry and tag variables"
   }
 
+  # The access public key is the one name that ends in "key" and is not a secret: it is a public key.
   assert {
-    condition     = length([for e in jsondecode(aws_ecs_task_definition.demo.container_definitions)[0].environment : e if can(regex("(?i)secret|password|token|key$", e.name))]) == 0
+    condition     = length([for e in jsondecode(aws_ecs_task_definition.demo.container_definitions)[0].environment : e if can(regex("(?i)secret|password|token|key$", e.name)) && e.name != "APIDIAG_ACCESS_PUBLIC_KEY"]) == 0
     error_message = "a secret is in a plain environment variable; it must come from Secrets Manager"
   }
 
   assert {
-    condition     = length(jsondecode(aws_ecs_task_definition.demo.container_definitions)[0].secrets) == 5 && alltrue([for s in jsondecode(aws_ecs_task_definition.demo.container_definitions)[0].secrets : startswith(s.valueFrom, "arn:aws:secretsmanager:")])
+    condition     = length(jsondecode(aws_ecs_task_definition.demo.container_definitions)[0].secrets) == 6 && alltrue([for s in jsondecode(aws_ecs_task_definition.demo.container_definitions)[0].secrets : startswith(s.valueFrom, "arn:aws:secretsmanager:")])
     error_message = "every container secret is a Secrets Manager reference"
   }
 
@@ -161,14 +179,212 @@ run "task_definition" {
     error_message = "there must never be two tasks at once: two simulators would double the traffic"
   }
 
+  # No signing key: what an older Launchpad leaves, and exactly the link this demo always had.
   assert {
     condition     = startswith(nonsensitive(output.launchpad_url), "https://d111111abcdef8.cloudfront.net/?access=") && length(nonsensitive(random_password.access_token.result)) >= 24
     error_message = "launchpad_url must be an HTTPS address on CloudFront, with an access token"
   }
 
   assert {
+    condition     = { for e in jsondecode(aws_ecs_task_definition.demo.container_definitions)[0].environment : e.name => e.value }["APIDIAG_ACCESS_PUBLIC_KEY"] == ""
+    error_message = "with no signing key the app is told none, which keeps the link that carries the token"
+  }
+
+  assert {
+    condition     = random_password.access_token.keepers == null
+    error_message = "a legacy instance has no keepers: adding them to a password that exists would replace it, and rotate every legacy token on its first update"
+  }
+
+  assert {
     condition     = aws_lb.demo.internal && aws_cloudfront_distribution.demo.default_cache_behavior[0].viewer_protocol_policy == "redirect-to-https"
     error_message = "the load balancer must be internal and viewers must be sent to HTTPS"
+  }
+}
+
+# A Launchpad that signs links passes its public key. The address then carries no token, and the
+# app is given the key and the audience <demo id>/<instance id> to verify links against.
+run "signed_links" {
+  command = apply
+
+  variables {
+    launchpad_access_public_key = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEGki3yJR4hjLadhpnXs8fNyGrt/GetNZUaR+WVkNVpBugNgaLlSKF1lcuUckO1fveCGvOJ7sa30WCabFjTiZNyQ=="
+    launchpad_instance_id       = "3f9a1c"
+  }
+
+  assert {
+    condition     = nonsensitive(output.launchpad_url) == "https://d111111abcdef8.cloudfront.net/"
+    error_message = "with a signing key launchpad_url is the bare address: Launchpad adds the signed link, and the access token is in no URL"
+  }
+
+  assert {
+    condition     = !strcontains(nonsensitive(output.launchpad_url), nonsensitive(random_password.access_token.result)) && !strcontains(nonsensitive(output.launchpad_url), "access")
+    error_message = "the access token must not be in launchpad_url"
+  }
+
+  assert {
+    condition     = { for e in jsondecode(aws_ecs_task_definition.demo.container_definitions)[0].environment : e.name => e.value }["APIDIAG_ACCESS_PUBLIC_KEY"] == var.launchpad_access_public_key
+    error_message = "the app must be given the key that verifies the links"
+  }
+
+  assert {
+    condition     = { for e in jsondecode(aws_ecs_task_definition.demo.container_definitions)[0].environment : e.name => e.value }["APIDIAG_LAUNCHPAD_AUD"] == "automated-api-diagnosis/3f9a1c"
+    error_message = "the audience of a link is <demo id>/<instance id>"
+  }
+
+  # The run before this one was legacy. Moving to signed links gives the token keepers, so Terraform
+  # replaces it: the legacy URL's token must not stay good as the cookie's key.
+  assert {
+    condition     = random_password.access_token.keepers["signed"] == "true"
+    error_message = "the access token is tied to the link mode, and must change when an instance moves to signed links"
+  }
+}
+
+# And back: a key that is withdrawn takes the keepers away, which replaces the token again.
+run "back_to_legacy_links" {
+  command = apply
+
+  assert {
+    condition     = random_password.access_token.keepers == null && startswith(nonsensitive(output.launchpad_url), "https://d111111abcdef8.cloudfront.net/?access=")
+    error_message = "with the key gone the instance is legacy again: no keepers, and the link carries the token"
+  }
+}
+
+# A key that is not base64 fails at plan time, not in a task that crash-loops on it.
+run "a_key_that_is_not_base64_is_refused" {
+  command = plan
+
+  variables {
+    launchpad_access_public_key = "this is not base64!"
+  }
+
+  expect_failures = [var.launchpad_access_public_key]
+}
+
+run "a_key_of_the_wrong_length_is_refused" {
+  command = plan
+
+  variables {
+    launchpad_access_public_key = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEGki3yJR4hjLadhpnXs8fNyGrt/GetNZUaR+WVkNVpBugNgaLlSKF1lcuUckO1fveCGvOJ7sa30WCabFjTiZNyQ="
+  }
+
+  expect_failures = [var.launchpad_access_public_key]
+}
+
+# Launchpad's control hook: its own token, an https URL, and the output is sensitive.
+run "control_hook" {
+  command = apply
+
+  assert {
+    condition     = jsondecode(nonsensitive(output.launchpad_control)).url == "https://d111111abcdef8.cloudfront.net/control" && startswith(jsondecode(nonsensitive(output.launchpad_control)).url, "https://")
+    error_message = "launchpad_control must hold the https URL of POST /control"
+  }
+
+  assert {
+    condition     = jsondecode(nonsensitive(output.launchpad_control)).token == "controlcontrolcontrolcontrolcontrol" && jsondecode(nonsensitive(output.launchpad_control)).token != nonsensitive(random_password.access_token.result)
+    error_message = "the control hook's token is the demo's own control_token, never the access token"
+  }
+
+  assert {
+    condition     = toset(keys(jsondecode(nonsensitive(output.launchpad_control)))) == toset(["token", "url"])
+    error_message = "launchpad_control is {url, token} and nothing else"
+  }
+
+  assert {
+    condition     = !strcontains(nonsensitive(output.launchpad_url), "controlcontrol")
+    error_message = "the control token must not be in launchpad_url"
+  }
+
+  # The server gets it as a container secret, and the secret holds both tokens apart.
+  assert {
+    condition     = { for s in jsondecode(aws_ecs_task_definition.demo.container_definitions)[0].secrets : s.name => s.valueFrom }["APIDIAG_CONTROL_TOKEN"] != { for s in jsondecode(aws_ecs_task_definition.demo.container_definitions)[0].secrets : s.name => s.valueFrom }["APIDIAG_ACCESS_TOKEN"] && endswith({ for s in jsondecode(aws_ecs_task_definition.demo.container_definitions)[0].secrets : s.name => s.valueFrom }["APIDIAG_CONTROL_TOKEN"], ":CONTROL_TOKEN::")
+    error_message = "APIDIAG_CONTROL_TOKEN comes from the secret's CONTROL_TOKEN, not from the access token"
+  }
+
+  assert {
+    condition     = jsondecode(nonsensitive(aws_secretsmanager_secret_version.demo.secret_string)).CONTROL_TOKEN == "controlcontrolcontrolcontrolcontrol" && jsondecode(nonsensitive(aws_secretsmanager_secret_version.demo.secret_string)).CONTROL_TOKEN != jsondecode(nonsensitive(aws_secretsmanager_secret_version.demo.secret_string)).ACCESS_TOKEN
+    error_message = "the secret holds the control token next to, and different from, the access token"
+  }
+
+  assert {
+    condition     = alltrue([for e in jsondecode(aws_ecs_task_definition.demo.container_definitions)[0].environment : !strcontains(e.value, "controlcontrolcontrol")])
+    error_message = "the control token is in a plain environment variable"
+  }
+}
+
+# The state table, and the task role that reaches it and nothing else.
+run "state_table_and_task_role" {
+  command = apply
+
+  assert {
+    condition     = aws_dynamodb_table.state.name == "automated-api-diagnosis-ab12cd-state" && aws_dynamodb_table.state.billing_mode == "PAY_PER_REQUEST" && aws_dynamodb_table.state.hash_key == "id"
+    error_message = "the table is on demand, keyed by id, and named with the instance's suffix"
+  }
+
+  assert {
+    condition     = aws_dynamodb_table.state.deletion_protection_enabled == false
+    error_message = "the table must be destroyable with the demo"
+  }
+
+  assert {
+    condition     = { for e in jsondecode(aws_ecs_task_definition.demo.container_definitions)[0].environment : e.name => e.value }["APIDIAG_STATE_TABLE"] == aws_dynamodb_table.state.name
+    error_message = "the app is told the table's name"
+  }
+
+  assert {
+    condition     = aws_ecs_task_definition.demo.task_role_arn == "arn:aws:iam::123456789012:role/demo-task" && aws_ecs_task_definition.demo.task_role_arn != aws_ecs_task_definition.demo.execution_role_arn
+    error_message = "the task has its own role, not the execution role"
+  }
+
+  assert {
+    condition     = aws_iam_role_policy.task_state.role == aws_iam_role.task.id && length(jsondecode(aws_iam_role_policy.task_state.policy).Statement) == 1
+    error_message = "the task role has one statement"
+  }
+
+  assert {
+    condition     = jsondecode(aws_iam_role_policy.task_state.policy).Statement[0].Effect == "Allow" && toset(jsondecode(aws_iam_role_policy.task_state.policy).Statement[0].Action) == toset(["dynamodb:UpdateItem"])
+    error_message = "the task role allows UpdateItem, the only call the code makes, and no other action"
+  }
+
+  assert {
+    condition     = jsondecode(aws_iam_role_policy.task_state.policy).Statement[0].Resource == aws_dynamodb_table.state.arn
+    error_message = "the task role is limited to the one table's ARN"
+  }
+
+  assert {
+    condition     = toset(jsondecode(aws_iam_role_policy.task_state.policy).Statement[0].Condition["ForAllValues:StringEquals"]["dynamodb:LeadingKeys"]) == toset(["simulation"]) && length(keys(jsondecode(aws_iam_role_policy.task_state.policy).Statement[0].Condition)) == 1 && length(keys(jsondecode(aws_iam_role_policy.task_state.policy).Statement[0].Condition["ForAllValues:StringEquals"])) == 1
+    error_message = "the task role may touch only the item whose key is simulation"
+  }
+}
+
+# The Resources page's names come from the Terraform resources, not from a pattern the server knows.
+run "resource_names_for_the_resources_page" {
+  command = apply
+
+  assert {
+    condition     = { for e in jsondecode(aws_ecs_task_definition.demo.container_definitions)[0].environment : e.name => e.value }["APIDIAG_FLINK_COMPUTE_POOL_ID"] == confluent_flink_compute_pool.demo.id
+    error_message = "the app is told the compute pool's id"
+  }
+
+  assert {
+    condition = jsondecode({ for e in jsondecode(aws_ecs_task_definition.demo.container_definitions)[0].environment : e.name => e.value }["APIDIAG_RESOURCE_NAMES"]) == {
+      alter_watermark         = confluent_flink_statement.alter_watermark.statement_name
+      create_unhealthy_events = confluent_flink_statement.create_unhealthy_events.statement_name
+      detect_anomalies        = confluent_flink_statement.detect_anomalies.statement_name
+      create_anomalies        = confluent_flink_statement.create_anomalies.statement_name
+      create_anomaly_reports  = confluent_flink_statement.create_anomaly_reports.statement_name
+      emit_after_gap          = confluent_flink_statement.emit_after_gap.statement_name
+      ai_model                = confluent_flink_statement.ai_model.statement_name
+      ai_agent                = confluent_flink_statement.ai_agent.statement_name
+      ai_reports              = confluent_flink_statement.ai_reports.statement_name
+      bedrock_connection      = confluent_flink_connection.bedrock.display_name
+      emit_after_gap_artifact = confluent_flink_artifact.emit_after_gap.display_name
+    }
+    error_message = "the app's names are the names of the Terraform resources"
+  }
+
+  assert {
+    condition     = jsondecode({ for e in jsondecode(aws_ecs_task_definition.demo.container_definitions)[0].environment : e.name => e.value }["APIDIAG_RESOURCE_NAMES"]).detect_anomalies == "automated-api-diagnosis-ab12cd-detect-anomalies"
+    error_message = "a statement's name is the one Flink knows it by"
   }
 }
 

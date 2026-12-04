@@ -16,15 +16,20 @@ Terraform deploys everything, including the Flink statements.
 
 ## Using it
 
+The rail on the left has **Console** and **Resources**. **Narrate**, in the top bar, walks you through the demo.
+
 | Area | What it does |
 |---|---|
-| Simulator | One tile per API. Sliders set rates and latency. *Gateway error* toggles a gateway failure. *Depends on* sets a dependency. |
-| Service health | Right of the tiles. A tile turns red when Flink flags the API. Flink needs about five minutes of normal traffic first. |
-| AI reports | One report per anomaly, if an AI agent is deployed. |
+| Console, Simulator | One tile per API. Sliders set rates and latency. *Gateway error* toggles a gateway failure. *Depends on* sets a dependency. |
+| Console, Service health | Right of the tiles. A tile turns red when Flink flags the API. Flink needs about five minutes of normal traffic first. |
+| Console, AI reports | A tab next to Simulator. One report per anomaly, if an AI agent is deployed. |
+| Resources | What the demo created in Confluent Cloud, each with a link into the console: the environment, cluster, topics, Flink statements and the AI agent's objects. |
 
 - A failing dependency fails its dependents 90% of the time.
-- *Start/Stop simulation* and *Reset all to defaults* are at the top.
-- The simulation starts by itself.
+- *Start/Stop simulation* and *Reset all to defaults* are at the top of the Simulator.
+- **Nothing starts by itself.** Press *Start simulation*, then wait about five minutes for the detector's baseline (30 ten-second windows) before you break an API.
+- If someone else has started it already, your Start is ignored: it changes nothing, and the page shows the settings that are running. Launchpad can also stop the simulation from its list.
+- The links on Resources have not been opened against a live Confluent Cloud console yet, and say so. See [docs/specs/launchpad.md](docs/specs/launchpad.md#resources).
 
 ## The AI agent
 

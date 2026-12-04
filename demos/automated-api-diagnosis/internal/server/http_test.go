@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -70,7 +72,7 @@ func TestHealthzNeedsNoToken(t *testing.T) {
 
 func TestNothingElseIsServedWithoutTheToken(t *testing.T) {
 	_, ts, _ := newServer(t)
-	for _, p := range []string{"/", "/index.html", "/assets/app.js", "/api/state", "/api/apis", "/api/events", "/api/health/backlog", "/api/reports/backlog"} {
+	for _, p := range []string{"/", "/index.html", "/assets/app.js", "/control", "/api/state", "/api/apis", "/api/events", "/api/health/backlog", "/api/reports/backlog", "/api/resources"} {
 		res, err := http.Get(ts.URL + p)
 		if err != nil {
 			t.Fatal(err)
@@ -180,11 +182,14 @@ func TestStartStopAndUpdateOverHTTP(t *testing.T) {
 	c := signedIn(t, ts, svc.cfg.AccessToken)
 	h := []string{CSRFHeader, "1", "Content-Type", "application/json"}
 
-	if res := do(t, c, "POST", ts.URL+"/api/simulation/start", "", h...); res.StatusCode != 200 || !svc.State().Running {
-		t.Fatalf("start with no body: %d running=%v", res.StatusCode, svc.State().Running)
+	res := do(t, c, "POST", ts.URL+"/api/simulation/start", "", h...)
+	var started StartResult
+	_ = json.NewDecoder(res.Body).Decode(&started)
+	if res.StatusCode != 200 || !svc.State().Running || started != (StartResult{Started: true, Running: true}) {
+		t.Fatalf("start with no body: %d running=%v %+v", res.StatusCode, svc.State().Running, started)
 	}
 	name := simulator.DefaultAPIs()[2].Name
-	res := do(t, c, "POST", ts.URL+"/api/apis/update", `{"name":"`+name+`","rate":3,"latencyMs":50,"gatewayError":true}`, h...)
+	res = do(t, c, "POST", ts.URL+"/api/apis/update", `{"name":"`+name+`","rate":3,"latencyMs":50,"gatewayError":true}`, h...)
 	var out struct{ Running bool }
 	_ = json.NewDecoder(res.Body).Decode(&out)
 	if res.StatusCode != 200 || !out.Running || !svc.APIs().Current[2].GatewayError {
@@ -234,4 +239,60 @@ func TestEventStreamCarriesEvents(t *testing.T) {
 		}
 	}
 	t.Fatalf("the stream ended without the event: %v", sc.Err())
+}
+
+// A second Start, from another tab, is answered 200 with started false, and its settings are
+// not applied: the first person's tuning stays.
+func TestASecondStartIsAnsweredNotAnError(t *testing.T) {
+	svc, ts, _ := newServer(t)
+	c := signedIn(t, ts, svc.cfg.AccessToken)
+	h := []string{CSRFHeader, "1", "Content-Type", "application/json"}
+	name := simulator.DefaultAPIs()[0].Name
+
+	body := func(rate int) string {
+		return `{"apis":[{"name":"` + name + `","rate":` + strconv.Itoa(rate) + `,"latencyMs":20}]}`
+	}
+	var first, second StartResult
+	res := do(t, c, "POST", ts.URL+"/api/simulation/start", body(3), h...)
+	_ = json.NewDecoder(res.Body).Decode(&first)
+	res2 := do(t, c, "POST", ts.URL+"/api/simulation/start", body(11), h...)
+	_ = json.NewDecoder(res2.Body).Decode(&second)
+
+	if res.StatusCode != 200 || res2.StatusCode != 200 {
+		t.Fatalf("statuses %d and %d, want 200 and 200", res.StatusCode, res2.StatusCode)
+	}
+	if first != (StartResult{Started: true, Running: true}) || second != (StartResult{Started: false, Running: true}) {
+		t.Fatalf("answers %+v and %+v", first, second)
+	}
+	if got := svc.APIs().Current[0].Rate; got != 3 {
+		t.Errorf("the rate is %v: the second start's 11 was applied", got)
+	}
+}
+
+func TestAStartWithNoStateTableAnswers503AndSaysWhy(t *testing.T) {
+	svc, ts, f := newServer(t)
+	c := signedIn(t, ts, svc.cfg.AccessToken)
+	f.state.FailWith(errors.New("no route to dynamodb"))
+	res := do(t, c, "POST", ts.URL+"/api/simulation/start", "", CSRFHeader, "1")
+	var out struct{ Error string }
+	_ = json.NewDecoder(res.Body).Decode(&out)
+	if res.StatusCode != http.StatusServiceUnavailable || !strings.Contains(out.Error, "state table") || strings.Contains(out.Error, "no route") {
+		t.Fatalf("%d %q", res.StatusCode, out.Error)
+	}
+	if svc.State().Running {
+		t.Error("it started")
+	}
+}
+
+func TestResourcesAreServedBehindTheGate(t *testing.T) {
+	svc, ts, _ := newServer(t)
+	c := signedIn(t, ts, svc.cfg.AccessToken)
+	res := do(t, c, "GET", ts.URL+"/api/resources", "")
+	var got []Resource
+	if err := json.NewDecoder(res.Body).Decode(&got); err != nil || res.StatusCode != 200 || len(got) == 0 {
+		t.Fatalf("%d %v %d resources", res.StatusCode, err, len(got))
+	}
+	if got[0].Group == "" || got[0].Name == "" || got[0].Kind == "" || !strings.HasPrefix(got[0].URL, "https://confluent.cloud/") || got[0].Verified {
+		t.Errorf("first resource: %+v", got[0])
+	}
 }

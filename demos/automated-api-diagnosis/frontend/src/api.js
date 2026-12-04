@@ -41,9 +41,12 @@ export async function IsSimulationRunning() {
   return (await http('GET', '/api/state')).running
 }
 
-export async function StartSimulation(apis) {
-  await http('POST', '/api/simulation/start', { apis })
-}
+/**
+ * Starts the simulation with these settings. Resolves to {started, running}. When someone
+ * else's simulation is running already, started is false: nothing was changed, and these
+ * settings were not applied.
+ */
+export const StartSimulation = (apis) => http('POST', '/api/simulation/start', { apis })
 
 export async function StopSimulation() {
   await http('POST', '/api/simulation/stop')
@@ -53,6 +56,13 @@ export async function StopSimulation() {
 export async function UpdateAPIConfig(cfg) {
   return (await http('POST', '/api/apis/update', cfg)).running
 }
+
+/**
+ * What the demo made in Confluent Cloud: [{group, name, kind, url, description, verified}]. The
+ * links are built by the server. A link whose verified is false has not been opened against a
+ * live console, and the page says so.
+ */
+export const GetResources = () => http('GET', '/api/resources')
 
 /** What the monitor has seen so far: the Flink job emits a row only when an API changes state. */
 export const GetHealthBacklog = () => http('GET', '/api/health/backlog')
@@ -100,6 +110,9 @@ export function EventsOn(name, callback) {
   listeners.get(name).add(callback)
   return () => listeners.get(name)?.delete(callback)
 }
+
+/** Calls fn when the server ends this session. A signed link lasts a day. Returns an unsubscribe function. */
+export const OnSessionExpired = (fn) => EventsOn('session:expired', fn)
 
 /** Ends every subscription to the named events. */
 export function EventsOff(...names) {
