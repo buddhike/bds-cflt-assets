@@ -31,6 +31,21 @@ type scnFake struct {
 	resent   int
 	fail     atomic.Bool
 	explode  atomic.Bool // the same-day reminder panics
+	slow     atomic.Bool // booking waits for its context to end
+	inflight atomic.Int32
+	overlap  atomic.Int32 // the most writers seen at once
+}
+
+// writer marks a write in flight, and counts the most there were at once.
+func (s *scnFake) writer() func() {
+	n := s.inflight.Add(1)
+	for {
+		m := s.overlap.Load()
+		if n <= m || s.overlap.CompareAndSwap(m, n) {
+			break
+		}
+	}
+	return func() { s.inflight.Add(-1) }
 }
 
 func (s *scnFake) Load(context.Context, time.Time) (sim.Snapshot, error) {
@@ -46,7 +61,12 @@ func (s *scnFake) Load(context.Context, time.Time) (sim.Snapshot, error) {
 	return snap, nil
 }
 
-func (s *scnFake) InsertAppointment(context.Context, sim.Appointment) (int64, error) {
+func (s *scnFake) InsertAppointment(ctx context.Context, _ sim.Appointment) (int64, error) {
+	defer s.writer()()
+	if s.slow.Load() {
+		<-ctx.Done()
+		return 0, ctx.Err()
+	}
 	if s.fail.Load() {
 		return 0, errors.New("mysql is gone")
 	}
@@ -75,6 +95,7 @@ func (s *scnFake) ConfirmAppointment(context.Context, int64, time.Time, time.Tim
 }
 
 func (s *scnFake) ResendReminder(context.Context, int64, time.Time, time.Time) error {
+	defer s.writer()()
 	if s.explode.Load() {
 		panic("store exploded: patient Jane Quotedname")
 	}
@@ -1327,5 +1348,147 @@ func TestAHalfCommittedDayIsNotJudged(t *testing.T) {
 	rep, err = r.p.CheckAnomaly(context.Background())
 	if err != nil || rep.Status != "ok" || rep.Flagged != 1 {
 		t.Fatalf("a day that is 95%% there: %+v, %v", rep, err)
+	}
+}
+
+// The booking's own time limit is a failure of the database (ErrScenarioDatabase, logged with its cause in the
+// process log), not a stop.
+func TestTheBookingsTimeLimitIsADatabaseFailureNotAStop(t *testing.T) {
+	r := newScnRig(t, nil)
+	old := scenarioBookTimeout
+	scenarioBookTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { scenarioBookTimeout = old })
+	r.store.slow.Store(true)
+	_, err := r.p.StartScenario(context.Background(), false, 6)
+	if !errors.Is(err, ErrScenarioDatabase) {
+		t.Fatalf("a booking out of time: %v, want ErrScenarioDatabase", err)
+	}
+	if !strings.Contains(r.priv.String(), "deadline") {
+		t.Errorf("the cause is not in the process log: %s", r.priv.String())
+	}
+	if strings.Contains(r.logs.String(), "deadline") {
+		t.Error("the cause reached the log panel")
+	}
+	if rec, _ := r.state.ScenarioRecord(context.Background()); rec.Status != simstate.ScenarioStopped {
+		t.Fatalf("the claim = %+v, want given back", rec)
+	}
+}
+
+// After a panic in the check loop the scenario is ended only once the run has stopped writing, so a start
+// admitted at once never has a second writer beside the old run.
+func TestAfterALoopPanicNoSecondWriterIsPossible(t *testing.T) {
+	r := newScnRig(t, nil)
+	AnomalyEvery = 5 * time.Millisecond
+	r.result.Store(func() (query.Result, error) { panic("duckdb exploded") })
+	if _, err := r.p.StartScenario(context.Background(), false, sim.MaxScenarioSpeed); err != nil {
+		t.Fatal(err)
+	}
+	r.p.mu.Lock()
+	sr := r.p.scn
+	r.p.mu.Unlock()
+	r.wall.add(5 * time.Minute)
+	for deadline := time.Now().Add(10 * time.Second); r.p.ScenarioState().Status == ScenarioPlaying; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the scenario never ended")
+		}
+	}
+	// The moment it reads as ended, the run is no longer playing: it is in its end handler, past its last write.
+	if r.p.scn.run.Stats().Running {
+		t.Fatal("the scenario is ended while its run still plays")
+	}
+	st, err := r.p.StartScenario(context.Background(), false, 6)
+	if err != nil {
+		t.Fatalf("the start right after: %v", err)
+	}
+	_ = st
+	select {
+	case <-sr.run.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the old run never finished")
+	}
+	if got := r.store.overlap.Load(); got != 1 {
+		t.Fatalf("%d writers at once, want one", got)
+	}
+	if !sr.failedNow(r.p) {
+		t.Fatal("the loop's panic was not recorded as a failure")
+	}
+}
+
+func (sr *scnRun) failedNow(p *Pipeline) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return sr.failed
+}
+
+// A stop that comes while a run that ended on its own is still writing its end does not say the state is
+// recorded: it waits for it within its budget, and says not.
+func TestAStopDuringTheEndHandlersWriteWaitsForIt(t *testing.T) {
+	r := newScnRig(t, nil)
+	if _, err := r.p.StartScenario(context.Background(), false, 6); err != nil {
+		t.Fatal(err)
+	}
+	r.p.mu.Lock()
+	sr := r.p.scn
+	r.p.mu.Unlock()
+	gate := make(chan struct{})
+	r.state.scnGate.Store(&gate)
+	go sr.run.Stop() // the end handler marks the run ended and blocks on its write
+	for deadline := time.Now().Add(5 * time.Second); !sr.failedOrEnded(r.p); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the run never ended")
+		}
+	}
+	was, err := r.p.stopScenario(150 * time.Millisecond)
+	if was || !errors.Is(err, ErrStateNotRecorded) {
+		t.Fatalf("a stop during the end's write = %v, %v, want false and ErrStateNotRecorded", was, err)
+	}
+	close(gate)
+	<-sr.endOnce
+	if was, err := r.p.stopScenario(150 * time.Millisecond); was || err != nil {
+		t.Fatalf("a stop after it was recorded = %v, %v", was, err)
+	}
+	// A zero budget does not turn a recorded stop into a failure.
+	if was, err := r.p.stopScenario(0); was || err != nil {
+		t.Fatalf("a stop with no budget after it was recorded = %v, %v", was, err)
+	}
+}
+
+func (sr *scnRun) failedOrEnded(p *Pipeline) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return sr.ended
+}
+
+// A start that loses its write to the end of a run that has just ended is not told "already running": it reads
+// the record again and goes on.
+func TestAStartRacingTheEndOfTheLastRunIsNotToldItIsRunning(t *testing.T) {
+	r := newScnRig(t, nil)
+	if _, err := r.p.StartScenario(context.Background(), false, 6); err != nil {
+		t.Fatal(err)
+	}
+	r.p.mu.Lock()
+	sr := r.p.scn
+	r.p.mu.Unlock()
+	gate := make(chan struct{})
+	r.state.scnGate.Store(&gate)
+	go sr.run.Stop() // ended, with the record still running: the write is held
+	for deadline := time.Now().Add(5 * time.Second); !sr.failedOrEnded(r.p); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the run never ended")
+		}
+	}
+	var once sync.Once
+	r.stageHook(func(stage string) {
+		if stage == "claim-read" {
+			// The start has read the record as running; now let the end's write land first.
+			once.Do(func() { close(gate); <-sr.endOnce })
+		}
+	})
+	st, err := r.p.StartScenario(context.Background(), false, 6)
+	if err != nil {
+		t.Fatalf("the start = %v, want it to carry on after the end", err)
+	}
+	if st.Day != "2026-12-15" {
+		t.Fatalf("day = %s, want the Tuesday after the one that just ended", st.Day)
 	}
 }

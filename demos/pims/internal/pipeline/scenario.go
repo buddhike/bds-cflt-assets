@@ -118,19 +118,21 @@ type ScenarioEvent struct {
 type scnRun struct {
 	run *sim.ScenarioRun
 	// Guarded by Pipeline.mu.
-	rec      simstate.ScenarioRecord
-	failMu   sync.Mutex // serialises the failure toggle: store, run and rec change together
-	ended    bool
-	finished bool
-	failed   bool
-	endOnce  chan struct{} // closed once the end has been handled
-	recErr   error
-	loop     context.CancelFunc
-	loopDone chan struct{}
-	report   *anomaly.Report
-	reportAt time.Time
-	flight   *checkFlight
-	first    *firstFlag
+	rec simstate.ScenarioRecord
+	// loopPanicked says the check loop died of a panic: the run's end is then a failure.
+	loopPanicked bool
+	failMu       sync.Mutex // serialises the failure toggle: store, run and rec change together
+	ended        bool
+	finished     bool
+	failed       bool
+	endOnce      chan struct{} // closed once the end has been handled
+	recErr       error
+	loop         context.CancelFunc
+	loopDone     chan struct{}
+	report       *anomaly.Report
+	reportAt     time.Time
+	flight       *checkFlight
+	first        *firstFlag
 }
 
 type checkFlight struct {
@@ -305,31 +307,45 @@ func (p *Pipeline) StartScenario(ctx context.Context, fail bool, speed float64) 
 	if !irec.Usable(gen) || irec.Status != simstate.InitDone {
 		return ScenarioState{}, ErrScenarioNoHistory
 	}
-	srec, err := scnStore.ScenarioRecord(cctx)
-	if err != nil {
-		return ScenarioState{}, p.scenarioStateDown(cctx)
-	}
-	// A record that says running with no run here is stale (a task that ended, or a reply that was
-	// lost): starts are serialised by simMu, so it is taken over, as the simulator's is.
-	from, err := time.Parse(time.DateOnly, irec.Start)
+	from0, err := time.Parse(time.DateOnly, irec.Start)
 	if err != nil {
 		return ScenarioState{}, ErrScenarioNoHistory
 	}
-	if prev, err := time.Parse(time.DateOnly, srec.Day); err == nil && srec.Usable(gen) && !prev.Before(from) {
-		from = prev.AddDate(0, 0, 1)
-	}
-	day := firstTuesday(from)
 	speed = min(max(speedOrDefault(speed), sim.MinScenarioSpeed), sim.MaxScenarioSpeed)
-	next := simstate.ScenarioRecord{Status: simstate.ScenarioRunning, Generation: gen, Run: newRunID(), Day: day.Format(time.DateOnly), Fail: fail, Speed: speed}
-	won, err := scnStore.SetScenario(cctx, srec, next)
-	switch {
-	case cctx.Err() != nil:
-		p.releaseScenario(scnStore, next)
-		return ScenarioState{}, ErrStartCancelled
-	case err != nil:
-		return ScenarioState{}, p.scenarioStateDown(cctx)
-	case !won:
-		return ScenarioState{}, ErrScenarioRunning
+	// A record that says running with no run here is stale (a task that ended, or a reply that was
+	// lost): starts are serialised by simMu, so it is taken over, as the simulator's is. The record can
+	// also be that of a run that has just ended and is writing its end: losing the write to that is not
+	// another run, so the record is read once more before the answer is "already running".
+	var (
+		day  time.Time
+		next simstate.ScenarioRecord
+	)
+	for attempt := 0; ; attempt++ {
+		srec, err := scnStore.ScenarioRecord(cctx)
+		if err != nil {
+			return ScenarioState{}, p.scenarioStateDown(cctx)
+		}
+		p.scenarioStage("claim-read")
+		from := from0
+		if prev, err := time.Parse(time.DateOnly, srec.Day); err == nil && srec.Usable(gen) && !prev.Before(from) {
+			from = prev.AddDate(0, 0, 1)
+		}
+		day = firstTuesday(from)
+		next = simstate.ScenarioRecord{Status: simstate.ScenarioRunning, Generation: gen, Run: newRunID(), Day: day.Format(time.DateOnly), Fail: fail, Speed: speed}
+		won, err := scnStore.SetScenario(cctx, srec, next)
+		if cctx.Err() != nil {
+			p.releaseScenario(scnStore, next)
+			return ScenarioState{}, ErrStartCancelled
+		}
+		if err != nil {
+			return ScenarioState{}, p.scenarioStateDown(cctx)
+		}
+		if won {
+			break
+		}
+		if attempt == 1 {
+			return ScenarioState{}, ErrScenarioRunning
+		}
 	}
 
 	// The check loop's context exists before the run does, so a run that ends at once can cancel it.
@@ -450,6 +466,9 @@ func (p *Pipeline) scenarioEnded(sr *scnRun, store simstate.ScenarioStore, finis
 		p.mu.Unlock()
 		return
 	}
+	if err == nil && sr.loopPanicked {
+		err = sim.ErrScenarioPanicked
+	}
 	sr.ended, sr.finished, sr.failed = true, finished, err != nil
 	rec, loop := sr.rec, sr.loop
 	p.mu.Unlock()
@@ -481,34 +500,50 @@ func (p *Pipeline) scenarioEnded(sr *scnRun, store simstate.ScenarioStore, finis
 func (p *Pipeline) stopScenario(wait time.Duration) (was bool, err error) {
 	p.mu.Lock()
 	sr := p.scn
-	if sr == nil || sr.ended || sr.run == nil {
+	if sr == nil || sr.run == nil {
 		p.mu.Unlock()
 		return false, nil
 	}
+	ended := sr.ended
 	p.mu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), wait)
-	defer cancel()
-	go sr.run.Stop() // cancels the run and waits for its end handler, which records the stop and cancels the loop
-	select {
-	case <-sr.endOnce:
-	case <-ctx.Done():
+	// A run that ended on its own may still be writing its end to the state table: a stop that comes then
+	// is no stop of anything, but it must not say the state is recorded before it is.
+	if !ended {
+		go sr.run.Stop() // cancels the run and waits for its end handler, which records the stop and cancels the loop
 	}
-	// The loop ends with the query it is in; it only matters that it was told to, so it gets what is left.
-	select {
-	case <-sr.loopDone:
-	case <-ctx.Done():
+	recorded := func() bool {
+		select {
+		case <-sr.endOnce:
+			return true
+		default:
+			return false
+		}
 	}
-	select {
-	case <-sr.endOnce:
-	default:
-		return true, ErrStateNotRecorded
+	// Looked at before the clock is: a stop that has worked is not a failure because its budget was spent.
+	if !recorded() {
+		ctx, cancel := context.WithTimeout(context.Background(), wait)
+		defer cancel()
+		select {
+		case <-sr.endOnce:
+		case <-ctx.Done():
+		}
+		if !ended {
+			// The loop ends with the query it is in; it only matters that it was told to, so it gets what is left.
+			select {
+			case <-sr.loopDone:
+			case <-ctx.Done():
+			}
+		}
+	}
+	if !recorded() {
+		return !ended, ErrStateNotRecorded
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if sr.recErr != nil {
-		return true, ErrStateNotRecorded
+		return !ended, ErrStateNotRecorded
 	}
-	return true, nil
+	return !ended, nil
 }
 
 // SetScenarioFail turns the demo practice's failure at 08:00 on or off, for everyone. It is recorded
@@ -554,6 +589,9 @@ func (p *Pipeline) SetScenarioFail(ctx context.Context, fail bool) (ScenarioStat
 	p.mu.Unlock()
 	p.scenarioStage("fail-recorded")
 	if err := sr.run.SetFail(fail); err != nil {
+		// If the put-back itself fails the record keeps a toggle the run did not take. That is harmless: the
+		// clock is past 08:00, where the run locks the toggle and plays from its own copy, so the record's
+		// Fail only informs (and the end handler writes the record as the process knows it).
 		// The clock passed 08:00 between the look and the change: put the record back, to what it was
 		// when this call began (nothing else wrote it meanwhile), whatever became of the caller's context.
 		bctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
@@ -583,10 +621,12 @@ func (p *Pipeline) anomalyLoop(ctx context.Context, sr *scnRun) {
 		}
 		p.private().Error("The scenario's check loop panicked", "panic", fmt.Sprint(v), "stack", string(debug.Stack()))
 		p.log.Error("The scenario's check failed", "reason", "internal error")
-		if store, ok := p.scenarioStore(); ok {
-			p.scenarioEnded(sr, store, false, sim.ErrScenarioPanicked)
-		}
-		go sr.run.Stop() // the run is still playing: end it, and it finds the end already handled
+		// End the run first and wait for it: its end handler (not this goroutine) marks the scenario ended,
+		// as failed, once the run has stopped writing, so nothing is admitted while it still does.
+		p.mu.Lock()
+		sr.loopPanicked = true
+		p.mu.Unlock()
+		sr.run.Stop()
 	}()
 	every := AnomalyEvery
 	t := time.NewTimer(every)
