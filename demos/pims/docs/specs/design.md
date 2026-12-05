@@ -527,6 +527,24 @@ The claim lives in the instance's DynamoDB item, in attributes of its own (`init
 * **Fail closed.** If DynamoDB cannot be reached the press answers `503` with a fixed sentence, and
   nothing is written.
 
+### The page
+
+`frontend/src/components/AnomalyPanel.tsx`, the last page of the rail (after Simulate; Console and Resources stay first).
+
+* **It only reads.** Opening or reloading it shows `scenario` and `anomaly` from `/api/state` and the `scenario` and
+  `anomaly:result` events, and starts nothing. Only Start Tuesday starts a run; a `409` "already running" shows the live
+  run with a note that the press was not applied. Every viewer sees the same run.
+* **Controls.** Start Tuesday with the toggle "The reminder service fails at 08:00" (on by default; after the start the toggle
+  is the run's, changed with `/api/scenario/fail` until `locked`), Stop, and Start disabled with the server's `reason` when
+  it is not `available`. Check now (while a run plays) and Show the query, which puts the report's `sql` in the DuckDB page's
+  editor with `pims:set-query` and opens it. A busy `409` or a `502` is told in a sentence and the loop carries on.
+* **Clock.** The scenario clock is carried on between events from when each `scenario` event arrived, at `speed`, never past 17:00.
+* **What it shows.** For the demo practice (id 1): a bar for each half hour from the first to three hours past the as-of time,
+  today's as-of rate against the baseline tick, flagged blocks in the danger colour and in words; the alert card (`alert.message`
+  and the patient table, with a note when the list is cut) in an `aria-live` region; and the contrast lane, with the live check's
+  first flag, the hourly refresh's and the gap, and the note on Tableflow's lag. Idle, waiting, error and finished runs say
+  what is happening and what comes next.
+
 ### API and events
 
 | Route or event | Behaviour |
@@ -554,7 +572,7 @@ The claim lives in the instance's DynamoDB item, in attributes of its own (`init
 
 ## Normal day
 
-The "Normal day?" page (its UI comes later; this is the backend) shows how a change in the data is
+The "Normal day?" page shows how a change in the data is
 found *as it happens*, from the practice's own history. A **scenario** plays one Tuesday of the clinic
 group on a clock of its own, and a **check** compares that Tuesday's confirmation rate with the same
 weekday's history, every few seconds, by one SQL query over the Iceberg tables.
