@@ -98,7 +98,8 @@ There are two roles.
 |---|---|---|
 | Who | The owner, `SuperUserEmail` | Anyone the admin approved, on an allowed domain |
 | Signs in with | A code texted to the number in the sign-in secret | A code emailed to the approved address |
-| Sees and opens demos | Yes | Yes |
+| Sees and opens demos | Every instance | Published instances only |
+| Publishes and unpublishes an instance | Yes | No |
 | Launches, updates, tears down, stops simulations | Yes | No |
 | Saves the Confluent Cloud key | Yes | No |
 | Sees the log of a run, the error of a failed one, and who launched it | Yes | No |
@@ -126,15 +127,19 @@ There are two roles.
 4. The admin can deny later. Access is checked on every request, so a deny works at once. So does taking a domain out of the allowed list: its members are signed out on their next request.
 5. A request that nobody decides is dropped after 30 days. Ask again to make a new one.
 6. **Approvals** shows the 200 newest requests, the waiting ones first, and says when there are more. Decide some, and the rest appear.
-7. A user sees whether each demo is there and running, and can open it. A user does not see a failed run's error, who launched a demo, or the address of a demo that has an old link, which **Open** still takes them to.
+7. A user sees whether each published demo is there and running, and can open it. A demo with no published instance reads **Not available yet**. A user does not see a failed run's error, who launched a demo, or the address of a demo that has an old link, which **Open** still takes them to.
 
 **The rest.**
 
 1. The admin saves their Confluent Cloud API key under **Confluent Cloud key** if the demo needs one.
-2. The admin **Launches** a demo. When it is running, anyone signed in can **Open** it. **Tear down** deletes everything it created.
+2. The admin **Launches** a demo. A new instance is **Admin only**: only the admin sees and opens it. When it is running, the admin presses **Publish**, and then anyone signed in can **Open** it. **Unpublish** hides it again. **Tear down** deletes everything it created.
    - **Open** goes to a link that expires 24 hours after you click it. Click again for a new one. A demo launched before this release keeps its old link, which does not expire, until an update brings it to a version that supports expiring links.
    - A link that has been opened keeps working for its 24 hours, and so does the demo's session cookie, after the admin denies the person who opened it. The deny stops them being given new links at once.
    - A demo can run more than once. **Launch another** adds an instance, with an optional name to tell it from the others.
+   - Publishing needs a running instance. An update keeps an instance published. A tear down hides it from users at once.
+   - A demo that needs setup, such as loading data, may have its own **Initialise** button. The admin presses it in the demo, once, before publishing.
+   - A user who already holds an open link keeps access for up to 24 hours after an unpublish.
+   - An instance that was running before this release is unpublished. Publish it to show it to users again.
    - Each instance has its own address, log, **Update** and **Tear down**. Tearing one down leaves the others as they are.
    - A demo can have 5 instances. Each one builds its own network and, for most demos, its own Confluent Cloud environment, so the AWS and Confluent Cloud limits on those apply.
    - **Stop simulations** sends a running demo the command to stop every simulation. It works for a demo that offers a control hook. A demo launched before this release gets the hook on its next update.

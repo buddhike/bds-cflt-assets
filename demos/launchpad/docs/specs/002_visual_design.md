@@ -201,9 +201,9 @@ meanings:
 
 | Meaning | Pill | Example words |
 |---|---|---|
-| Nothing yet | `.pill` (neutral) | Not deployed |
+| Nothing yet | `.pill` (neutral) | Not deployed, Not available yet (a user), Admin only |
 | In progress | `.pill.busy` (pulses) | Launching…, Updating…, Tearing down…, Setting up |
-| Good | `.pill.ok` | Running, Live, Healthy, Done |
+| Good | `.pill.ok` | Running, Live, Healthy, Done, Published |
 | Needs attention | `.pill.warn` | Update available, Degraded, Needs your key |
 | Failed | `.pill.danger` | Launch failed, Update failed, Tear down failed, Unhealthy |
 
@@ -435,9 +435,11 @@ Launchpad uses comfortable density.
   status, name, one-line description, tags and ref, and a Launch action.
 * A demo that is deployed shows its instances as `.list-row.sub` rows beneath it:
   name, who launched it, status, and the actions as icon buttons with tooltips (Open,
-  Update, Show log, Stop simulations, Tear down, Retry). Launch opens an inline "name this
+  Publish or Unpublish (eye and eye-off), Update, Show log, Stop simulations, Tear down, Retry).
+  An "Admin only" or "Published" pill tells the admin who sees the instance. Launch opens an inline "name this
   instance" row under the demo. Tear down confirms inline in the row. A person who may
-  only open a demo sees Open and nothing else.
+  only open a demo sees Open and nothing else, and sees published instances only. A demo with none
+  reads "Not available yet".
 * A status line that reports a result of an action (for example what Stop simulations
   did) is a `role="status"` line under the list, not a dialog.
 * Other lists of things with actions (a person's access requests) use the same list.

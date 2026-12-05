@@ -110,7 +110,7 @@ The table holds these items:
 | `SESSION#<sha256 token>` | `SESSION` | `email`, `ttl` |
 | `CATALOG` | `DEMO#<id>` | `name`, `description`, `path`, `ref`, `version`, `latest`, `needsConfluent` |
 | `CATALOG` | `META` | `refreshedAt`, `ref` |
-| `DEMO#<id>` | `STATE` | The `default` instance of the demo. `status`, `runId`, `ref`, `version`, `prevRef`, `prevVersion`, `prevPath`, `prevNeedsConfluent`, `launchedBy`, `credsOwner`, `url`, `error`, `logTail`, `resumes`, `updatedAt`, `label`, `createdAt`, `accessLinks`, `controlCipher` |
+| `DEMO#<id>` | `STATE` | The `default` instance of the demo. `status`, `runId`, `ref`, `version`, `prevRef`, `prevVersion`, `prevPath`, `prevNeedsConfluent`, `launchedBy`, `credsOwner`, `url`, `error`, `logTail`, `resumes`, `updatedAt`, `label`, `createdAt`, `accessLinks`, `controlCipher`, `publishedAt` (optional) |
 | `DEMO#<id>` | `STATE#<instance>` | Any other instance of the demo. The same attributes |
 
 * Time to live (`ttl`) is enabled on the table, so OTPs and sessions expire.
@@ -124,13 +124,14 @@ The table holds these items:
 * `label` and `createdAt` are absent on items written before instances existed.
   A reader treats a missing `label` as empty and a missing `createdAt` as 0.
 
-The attributes that came with the email sign in, access links and the control
-hook are all optional. An item written by an older release loads as before:
+The attributes that came with the email sign in, access links, the control
+hook and publishing are all optional. An item written by an older release loads as before:
 
 | Attribute | Meaning | When it is missing |
 |---|---|---|
 | `accessLinks` | `signed` when the demo checks signed links. See [Access links](#access-links) | The instance is **legacy**: its `url` carries the access token |
 | `controlCipher` | The demo's `launchpad_control` output, KMS ciphertext (binary, like `ciphertext` on `CREDS`). Never returned by the API. See [Control hook](#control-hook) | The instance has no control hook |
+| `publishedAt` | When an admin published the instance, in Unix seconds. See [Publish](#publish) | The instance is unpublished: only the admin sees it |
 
 The `ACCESS` items:
 
@@ -419,6 +420,8 @@ The routes, and who may call each:
 | `POST /api/demos/{id}/instances/{instance}/launch` | admin | retry a failed launch of that instance |
 | `POST /api/demos/{id}/instances/{instance}/update` | admin | as `update`, for that instance |
 | `POST /api/demos/{id}/instances/{instance}/teardown` | admin | as `teardown`, for that instance |
+| `POST /api/demos/{id}/instances/{instance}/publish` | admin | show a `running` instance to members. See [Publish](#publish) |
+| `POST /api/demos/{id}/instances/{instance}/unpublish` | admin | hide an instance from members, in any status |
 | `POST /api/demos/{id}/instances/{instance}/control` | admin | send a command to the running demo. See [Control hook](#control-hook). `default` is named as `instances/default` |
 
 The routes without an instance act on `default`. They keep a page that was
@@ -451,6 +454,9 @@ Besides the stored fields, a state carries these flags:
 * `canControl`: the user may send the instance a command. It is true when the
   user is the admin, the status is `running` or `update_failed`, and a control
   hook is stored (`controlCipher`). It is false for every other user.
+* `published`: members can see and open the instance. It is true when `publishedAt` is set.
+* `canPublish`: the admin may publish the instance. It is true when the user is the admin,
+  the status is `running` and `published` is false. It is false for every other user.
 * `updateAvailable`: the demo is `running` or `update_failed`, follows the
   interface, and its `version` is behind the catalog's. The page uses it to offer
   an update.
@@ -471,8 +477,11 @@ instance and the answer of an action, for a `user`:
   the legacy address, so an older demo keeps its old link working. For a `signed` instance,
   `url` is as it is, with no token in it.
 * `logTail` is absent, as above, and the three flags are false.
+* Only published instances are there. An unpublished instance is missing from `instances`
+  and from the list, and `state` is `null` if `default` is unpublished. A route that names
+  an unpublished instance answers `404`, as if it were not deployed. See [Publish](#publish).
 
-The admin's answers are unchanged.
+The admin's answers carry every instance, with `published` and `canPublish`.
 
 ## Demo lifecycle
 
@@ -510,12 +519,40 @@ The statuses, what each means and what the user can do:
 |---|---|---|
 | absent | Nothing is deployed. The demo is in the catalog only | The admin can launch |
 | `launching` | A runner is applying Terraform | Wait. The page shows the log tail |
-| `running` | Applied. `url` holds `launchpad_url` | Anyone signed in can open it. The admin can also update it to a newer version, stop its simulations (see [Control hook](#control-hook)) or tear it down |
+| `running` | Applied. `url` holds `launchpad_url` | The admin can open it and publish it (see [Publish](#publish)). Once it is published, anyone signed in can open it. The admin can also update it to a newer version, stop its simulations (see [Control hook](#control-hook)) or tear it down |
 | `launch_failed` | The apply failed or could not start. `error` says why | The admin can retry the launch, or tear down what was partly created |
 | `updating` | A runner is applying a newer commit to a demo that was running. `url` still holds the old address | Wait. The page shows the log tail |
 | `update_failed` | The apply of the newer commit failed or could not start. `error` says why. The demo is partly updated and may not work | The admin can retry the update, stop its simulations, or tear down |
 | `tearing_down` | A runner is destroying | Wait |
 | `teardown_failed` | The destroy failed. Resources may remain | The admin can retry the teardown |
+
+### Publish
+
+An instance goes from not launched, to launched, to published. Launched means the instance exists and only the
+admin sees it, so the admin can prepare it. Published means members see and open it.
+
+* Published is the optional `publishedAt` attribute on the `STATE` item, in Unix seconds. It is not a status: the
+  statuses drive the update, teardown and open rules, and a new one would change them. An item without it is unpublished.
+* `POST .../publish` is for the admin and works from `running` only. The write is conditional on `status=running`
+  and the `runId` that was read. Otherwise the answer is `409 not_publishable`. It changes nothing if the instance
+  is already published, and it leaves `updatedAt` alone.
+* `POST .../unpublish` is for the admin and works in any status, and any number of times.
+* An update keeps the flag, and so do a failed update and a retry. A teardown request clears it, so members stop
+  seeing the instance at once. A launch creates the item, so a new instance starts unpublished.
+* The demos cannot tell the admin from a member, because an access link carries no role. The gate is Launchpad's
+  alone: it hides the instance and refuses `/open`. A member who holds a signed link or a cookie keeps access for
+  up to 24 hours after an unpublish.
+* Each call counts `DemoPublished` or `DemoUnpublished`.
+
+#### Initialise step
+
+A demo may need setup before people use it, such as loading data. The convention, which Launchpad does not enforce:
+
+* The demo has a button for the admin, pressed in the demo after launch and before publish.
+* It runs once. The demo keeps that fact in its own persisted state, so a restart or a second click does not repeat it.
+* It never starts by itself. A person presses it.
+* Because the demos cannot tell the admin from a member, an admin who publishes first lets a member press it. The
+  once-only state stops a second load, not who presses it.
 
 ### Instances
 
@@ -750,6 +787,7 @@ they need no `X-Launchpad` header.
 | Condition | Answer |
 |---|---|
 | The instance is not deployed | `404` |
+| The instance is not published and the caller is a `user` | `404`. No link is signed and `DemoOpened` is not counted |
 | The status is not `running`, `updating` or `update_failed`, or `url` is empty or not `https` | `409 not_openable` |
 | `accessLinks` is `signed` | `303` to the stored `url` with a new signed link in its query: `?access=<token>` |
 | `accessLinks` is missing (legacy) | `303` to the stored `url`. It carries the access token, which does not expire |
@@ -778,6 +816,7 @@ raw token, and it makes a new access token when it moves from legacy to signed m
 2. It sets `status=tearing_down` with a fresh `runId`.
    * The `ref` is **not** changed, so the destroy uses the code that was last
      applied.
+   * `publishedAt` is removed, so members stop seeing the instance.
    * A demo that needs Confluent Cloud is destroyed with the key of the person
      who launched it, or else the key of the person tearing it down.
 3. Before it destroys anything, the runner asks a demo that wants it to shut
@@ -791,6 +830,7 @@ Transitions are conditional writes, so two clicks cannot start two runs:
 
 * launch: from absent or `launch_failed` to `launching`
 * update: from `running` or `update_failed` to `updating`
+* publish: from `running`, with the same `runId`. Unpublish needs only that the item exists
 * teardown: from `running`, `launch_failed`, `update_failed` or
   `teardown_failed` to `tearing_down`
 * the runner moves `launching` to `running` or `launch_failed`, `updating` to
@@ -1323,6 +1363,7 @@ demos that are already deployed:
 | 2026-12-03 | Access request limits and what a `user` sees: a pending request expires after 30 days and at most 500 are pending (`429 too_many_requests`); `GET /api/admin/requests` holds at most 200 and has `truncated`; a `user`'s state has `error`, `launchedBy` and a legacy `url` blank; the budget of 60 sign-in emails an hour (`LIMIT#email`, `EmailSuppressed`); a member's domain is checked on every request; the control hook's token is at least 16 characters, and an output Terraform cannot read keeps the stored hook; the gate's rules for a link (line breaks, the cap in whole seconds, link first, the cookie's cap) and a new access token when a demo moves from legacy to signed | Yes. Only the admin has used Launchpad until now, so no `user` sees a change, and the admin's answers are the same. `truncated` is a new field. A demo that follows the rules for links is compatible with one that does not: the golden vector is unchanged. A running demo is updated and destroyed as before |
 | 2026-12-03 | Standards for every demo: a rail with Console and Resources, Narrate, no autostart, a table per instance with a task role limited to it, and separate shutdown and control tokens. The standard "no AWS permissions for the app" becomes "a task role limited to one table" | Yes for the interface. `demoif` does not test them, and a running demo is updated and destroyed as before. A demo meets them when its own agent next changes it. An operator who narrowed `DemoDeployPolicyArn` adds DynamoDB and IAM rights for demos that do |
 | 2026-12-03 | Roles and routes: the role `user`; email sign in (`/api/auth/email/*`); `GET /api/admin/requests` and `POST /api/admin/requests/{email}/approve` and `deny`; the items `ACCESS`, `OTP#email:<address>` and `LIMIT#approval-sms`; the state flags `canTearDown` and `canControl`. Launch, new instance, retry launch, update, teardown, credentials, refresh and the log tail become admin only | Yes. A demo sees none of it. No route or field the page uses was removed, so an open tab keeps working. Only the owner ever signed in, and the owner is the admin, so nobody loses a right. Items written by an older release load as before |
+| 2026-12-05 | Publish step: the optional state attribute `publishedAt`, and the routes `POST /api/demos/{id}/instances/{instance}/publish` and `.../unpublish` (admin). A `user` sees only published instances, and `/open` answers `404` for an unpublished one. States carry `published` and `canPublish`. A teardown request clears `publishedAt`. The initialise step convention for demos | Yes for demos: nothing in the interface changed, and no demo needs a change. **Behaviour change:** an instance running before this release has no `publishedAt`, so it is unpublished, and members stop seeing it until the admin publishes it. Updates and teardowns of running demos work as before. A page opened before the release keeps working: the new fields are additions, and an older page ignores them |
 
 ## Observability
 

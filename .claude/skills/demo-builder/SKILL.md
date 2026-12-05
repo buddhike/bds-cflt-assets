@@ -134,6 +134,23 @@ So:
 * After shutdown the app must not start work again.
 * Never delete anything Terraform owns from the app (PIMS returns `ErrManaged` in server mode). The app undoes only what it did itself, and Terraform must not manage those resources (PIMS's `contract_test.go` checks that no `confluent_tableflow_topic` is in `tf/`).
 
+### Control hook
+
+A demo can also offer a control hook (`launchpad_control`) that lets the admin stop its simulations without a teardown. It is optional. The request, answers and commands are in `demos/launchpad/docs/specs/001_design.md` ("Control hook").
+
+### Lifecycle: launched, then published
+
+An instance is `launched` when it exists, and `published` when the admin has pressed Publish in Launchpad. Until then only the admin sees and opens it. Members see only published instances. Publishing is an optional `publishedAt` on the instance, not a status. It needs a running instance, an update keeps it, and a teardown request clears it. Launchpad is the only gate: a demo cannot tell an admin from a member, because an access link carries no role. See "Publish" in `001_design.md`.
+
+### Initialise step: only if the demo needs setup
+
+If a demo has to prepare itself, such as loading data, follow this convention. Launchpad does not check it.
+
+* A button in the demo's own UI, pressed by the admin after launch and before publish.
+* It runs once. Keep that fact in the demo's own persisted state, such as its DynamoDB item, so a restart or a second click does not repeat it.
+* It never starts by itself. A person presses it. This keeps the "no autostart" standard.
+* The demo cannot tell who presses it. If the admin publishes first, a member could press it, and the once-only state stops only a repeat.
+
 ## 6. Build order for a new demo
 
 1. **Design first.** Write `docs/specs/launchpad.md`: diagram of what runs where, setup order, what undoes what at shutdown, the env contract, access, image, regions, known limits. Both existing demos have exactly these sections.
