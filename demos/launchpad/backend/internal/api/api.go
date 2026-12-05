@@ -125,6 +125,8 @@ var routes = []route{
 	newRoute("POST", "/demos/{id}/instances/{instance}/update", admin, update),
 	newRoute("POST", "/demos/{id}/instances/{instance}/teardown", admin, teardown),
 	newRoute("POST", "/demos/{id}/instances/{instance}/control", admin, sendControl),
+	newRoute("POST", "/demos/{id}/instances/{instance}/publish", admin, publish),
+	newRoute("POST", "/demos/{id}/instances/{instance}/unpublish", admin, unpublish),
 }
 
 // RouteInfo says who may call a route. Tests walk the table to check every route.
@@ -457,6 +459,10 @@ type stateView struct {
 	// CanControl is whether the user may send the instance a command: the admin, for an instance that is running or
 	// whose update failed, and that has a stored control hook. The hook itself is never shown.
 	CanControl bool `json:"canControl"`
+	// Published is whether members can see and open the instance. An admin sees every instance, so it
+	// says which ones members see. CanPublish is whether the admin may publish it now: it is running and not yet published.
+	Published  bool `json:"published"`
+	CanPublish bool `json:"canPublish"`
 	// UpdateAvailable is whether a running instance, or one whose update failed, is behind the catalog.
 	UpdateAvailable bool `json:"updateAvailable"`
 }
@@ -490,6 +496,8 @@ func newStateView(user *users.User, demo *catalog.Demo, state *runs.Public, with
 		CanTearDown: isAdmin,
 	}
 	view.CanUpdate = view.CanTearDown
+	view.Published = state.Published
+	view.CanPublish = isAdmin && state.Status == runs.Running && !state.Published
 	view.CanControl = isAdmin && state.HasControl && (state.Status == runs.Running || state.Status == runs.UpdateFailed)
 	view.UpdateAvailable = (state.Status == runs.Running || state.Status == runs.UpdateFailed) && demo.Valid && runs.Behind(state.Version, state.Ref, demo)
 	// The log holds Terraform's output, which only the admin may read.
@@ -527,6 +535,20 @@ func newDemoView(user *users.User, demo catalog.Demo, instances []*runs.Public, 
 	return view
 }
 
+// visible is the instances this user may see. A member sees only the published ones.
+func visible(user *users.User, list []*runs.Public) []*runs.Public {
+	if user.Role == users.Admin {
+		return list
+	}
+	var out []*runs.Public
+	for _, p := range list {
+		if p.Published {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // pick is the instance of a list with this id, or nil.
 func pick(list []*runs.Public, instance string) *runs.Public {
 	for _, p := range list {
@@ -552,7 +574,8 @@ func demoList(ctx context.Context, svc *services.Services, user *users.User, for
 	}
 	views := make([]demoView, len(demos))
 	for i, d := range demos {
-		views[i] = newDemoView(user, d, instances[d.ID], pick(instances[d.ID], runs.Default), false)
+		shown := visible(user, instances[d.ID])
+		views[i] = newDemoView(user, d, shown, pick(shown, runs.Default), false)
 	}
 	return Response{Status: 200, Body: map[string][]demoView{"demos": views}}, nil
 }
@@ -597,11 +620,13 @@ func demoResponse(ctx context.Context, svc *services.Services, user *users.User,
 	if err != nil {
 		return Response{}, err
 	}
-	state := pick(all[demo.ID], t.ID())
+	// To a member, an unpublished instance is as good as not deployed.
+	shown := visible(user, all[demo.ID])
+	state := pick(shown, t.ID())
 	if state == nil && named {
 		return Response{}, apperr.NotFound("The demo is not deployed")
 	}
-	return Response{Status: 200, Body: newDemoView(user, *demo, all[demo.ID], state, true)}, nil
+	return Response{Status: 200, Body: newDemoView(user, *demo, shown, state, true)}, nil
 }
 
 func getDemo(ctx context.Context, svc *services.Services, _ *Request, params map[string]string, user *users.User) (Response, error) {
@@ -665,6 +690,27 @@ func update(ctx context.Context, svc *services.Services, _ *Request, params map[
 	return demoResponse(ctx, svc, user, t, false)
 }
 
+// publish shows an instance to members.
+func publish(ctx context.Context, svc *services.Services, _ *Request, params map[string]string, user *users.User) (Response, error) {
+	return setPublished(ctx, svc, params, user, true)
+}
+
+// unpublish hides an instance from members.
+func unpublish(ctx context.Context, svc *services.Services, _ *Request, params map[string]string, user *users.User) (Response, error) {
+	return setPublished(ctx, svc, params, user, false)
+}
+
+func setPublished(ctx context.Context, svc *services.Services, params map[string]string, user *users.User, publish bool) (Response, error) {
+	t, err := targetOf(params)
+	if err != nil {
+		return Response{}, err
+	}
+	if _, err := runs.SetPublished(ctx, svc, t, user, publish); err != nil {
+		return Response{}, err
+	}
+	return demoResponse(ctx, svc, user, t, false)
+}
+
 // --- opening a demo ------------------------------------------------------
 
 // openable is whether a demo can be opened: it is up, or being updated, or its update failed, and its address is https.
@@ -685,7 +731,7 @@ func openable(state *runs.State) (*url.URL, bool) {
 // hours, each time. For a legacy one it goes to the address as it was stored, which carries the access
 // token and never expires. The link and the Location are never logged, and the answer is not cached or
 // passed on in a Referer.
-func openDemo(ctx context.Context, svc *services.Services, _ *Request, params map[string]string, _ *users.User) (Response, error) {
+func openDemo(ctx context.Context, svc *services.Services, _ *Request, params map[string]string, user *users.User) (Response, error) {
 	t, err := targetOf(params)
 	if err != nil {
 		return Response{}, err
@@ -694,7 +740,8 @@ func openDemo(ctx context.Context, svc *services.Services, _ *Request, params ma
 	if err != nil {
 		return Response{}, err
 	}
-	if state == nil {
+	// To a member, an unpublished instance is as good as not deployed. This comes before any link is made.
+	if state == nil || (user.Role != users.Admin && !state.Published()) {
 		return Response{}, apperr.NotFound("The demo is not deployed")
 	}
 	u, ok := openable(state)

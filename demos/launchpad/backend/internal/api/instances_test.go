@@ -52,6 +52,7 @@ func (a *app) running(demo, instance string) {
 	if ok, err := runs.Finish(ctx, a.Services, target, run.RunID, runs.Running, runs.Outcome{URL: "http://x"}); !ok || err != nil {
 		a.t.Fatalf("%v, %v", ok, err)
 	}
+	a.publish(target)
 }
 
 func TestInstancesAreLaunchedAndListedBesideTheDefault(t *testing.T) {

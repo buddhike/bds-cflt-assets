@@ -59,6 +59,7 @@ func TestTheRoutesAndWhoMayCallEachAreTheDesigns(t *testing.T) {
 		"GET /demos/{id}/instances/{instance} session", "GET /demos/{id}/instances/{instance}/open session",
 		"POST /demos/{id}/instances/{instance}/launch admin", "POST /demos/{id}/instances/{instance}/update admin",
 		"POST /demos/{id}/instances/{instance}/teardown admin", "POST /demos/{id}/instances/{instance}/control admin",
+		"POST /demos/{id}/instances/{instance}/publish admin", "POST /demos/{id}/instances/{instance}/unpublish admin",
 	}
 	var got []string
 	for _, r := range api.Routes() {
@@ -151,6 +152,7 @@ func TestAUserCanListViewAndSeeWhoTheyAre(t *testing.T) {
 	admin := a.token()
 	user := a.userToken(ana)
 	a.call("POST", "/demos/plain/launch", nil, admin)
+	a.publish(runs.DefaultOf("plain"))
 	for _, path := range []string{"/demos", "/demos/plain", "/demos/plain/instances/default"} {
 		if r := a.call("GET", path, nil, user); r.Status != 200 {
 			t.Errorf("%s: %d %v", path, r.Status, r.body)
@@ -175,6 +177,7 @@ func TestTheLogTailAndTheAdminFlagsAreTheAdminsOnly(t *testing.T) {
 	if ok, err := runs.Finish(ctx, a.Services, runs.DefaultOf("plain"), run.RunID, runs.Running, runs.Outcome{URL: "https://x.example/", Tail: &text}); !ok || err != nil {
 		t.Fatal(ok, err)
 	}
+	a.publish(runs.DefaultOf("plain"))
 	stateOf := func(r reply) map[string]any {
 		t.Helper()
 		m, _ := r.body["state"].(map[string]any)

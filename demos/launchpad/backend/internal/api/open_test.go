@@ -12,6 +12,7 @@ import (
 
 	"launchpad/internal/accesslink"
 	"launchpad/internal/api"
+	"launchpad/internal/db"
 	"launchpad/internal/runs"
 	"launchpad/internal/testenv"
 )
@@ -41,7 +42,21 @@ func (a *app) deployed(instance, status, link string, applied *runs.ApplyResult)
 			a.t.Fatal(ok, err)
 		}
 	}
+	a.publish(t)
 	return t
+}
+
+// publish makes an instance visible to members whatever its status, which is how the tests that are not about
+// publishing keep their instances in view.
+func (a *app) publish(t runs.Target) {
+	a.t.Helper()
+	sk := "STATE"
+	if !t.IsDefault() {
+		sk += "#" + t.Instance
+	}
+	if _, err := a.DB.Update(ctx, "DEMO#"+t.Demo, sk, db.Update{Set: map[string]any{"publishedAt": a.Now()}}, db.Equal("sk", sk)); err != nil {
+		a.t.Fatal(err)
+	}
 }
 
 func (a *app) open(path, token string) (reply, map[string]string) {
