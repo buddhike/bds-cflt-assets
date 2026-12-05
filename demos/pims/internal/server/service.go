@@ -223,18 +223,18 @@ func (s *Service) publishSimStats(ctx context.Context) {
 				s.hub.publish(eventSim, st)
 				last = st
 			}
-			// The scenario's clock moves every second while it plays; a browser may also carry it on
-			// by itself from serverTime and speed, so this is for the ones that do not.
-			if st := s.pipe.ScenarioState(); st.Running || lastScn.Running {
-				cmp, prev := st, lastScn
-				cmp.ServerTime, prev.ServerTime = time.Time{}, time.Time{}
-				if !reflect.DeepEqual(cmp, prev) {
-					s.hub.publish(pipeline.EventScenario, st)
-				}
-				lastScn = st
-			} else {
-				lastScn = st
+			// The scenario's state is sent whenever it differs from the last one sent. While it plays its clock
+			// moves every second (a browser may also carry it on by itself from serverTime and speed, so this is
+			// for the ones that do not); when it does not, whether Start Tuesday is available (and why not)
+			// follows the simulator and the history load, which other browsers would otherwise not hear of.
+			// ServerTime is not part of the comparison: it moves with every look.
+			st := s.pipe.ScenarioState()
+			cmp, prev := st, lastScn
+			cmp.ServerTime, prev.ServerTime = time.Time{}, time.Time{}
+			if !reflect.DeepEqual(cmp, prev) {
+				s.hub.publish(pipeline.EventScenario, st)
 			}
+			lastScn = st
 		}
 	}
 }

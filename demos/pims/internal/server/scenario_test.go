@@ -342,3 +342,72 @@ func TestShutdownStopsTheScenarioToo(t *testing.T) {
 		t.Fatalf("the scenario survived the shutdown: %+v", st)
 	}
 }
+
+// scenarioEvents reads an event stream and sends each `scenario` event's state.
+func scenarioEvents(t *testing.T, r *scnRig, c *http.Client) <-chan pipeline.ScenarioState {
+	t.Helper()
+	req, _ := http.NewRequest("GET", r.srv.URL+"/api/events", nil)
+	res, err := c.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { res.Body.Close() })
+	out := make(chan pipeline.ScenarioState, 1000)
+	go func() {
+		defer close(out)
+		sc := bufio.NewScanner(res.Body)
+		sc.Buffer(make([]byte, 0, 1<<16), 1<<20)
+		isScenario := false
+		for sc.Scan() {
+			line := sc.Text()
+			switch {
+			case strings.HasPrefix(line, "event: "):
+				isScenario = line == "event: scenario"
+			case isScenario && strings.HasPrefix(line, "data: "):
+				var st pipeline.ScenarioState
+				if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &st) == nil {
+					out <- st
+				}
+			}
+		}
+	}()
+	return out
+}
+
+func waitScenarioEvent(t *testing.T, ch <-chan pipeline.ScenarioState, what string, ok func(pipeline.ScenarioState) bool) {
+	t.Helper()
+	deadline := time.After(10 * time.Second)
+	for {
+		select {
+		case st, open := <-ch:
+			if !open {
+				t.Fatalf("the stream ended before %s", what)
+			}
+			if ok(st) {
+				return
+			}
+		case <-deadline:
+			t.Fatalf("no scenario event for %s", what)
+		}
+	}
+}
+
+// Whether Start Tuesday is available follows the simulator, and another browser hears of it: the
+// scenario's state is republished when only Available and Reason change.
+func TestAnotherBrowserHearsThatTheSimulatorStartedAndStopped(t *testing.T) {
+	r, a := scenarioRig(t)
+	b := r.signedIn(t)
+	events := scenarioEvents(t, r, b)
+	waitScenarioEvent(t, events, "the first state", func(st pipeline.ScenarioState) bool { return st.Available })
+
+	if res, body := do(t, a, "POST", r.srv.URL+"/api/simulation/start", `{"rate":1}`, post); res.StatusCode != http.StatusOK {
+		t.Fatalf("start the simulator: %d %s", res.StatusCode, body)
+	}
+	waitScenarioEvent(t, events, "the simulator starting", func(st pipeline.ScenarioState) bool {
+		return !st.Available && st.Status == pipeline.ScenarioIdle && strings.Contains(st.Reason, "stop the simulation")
+	})
+	if res, body := do(t, a, "POST", r.srv.URL+"/api/simulation/stop", "", post); res.StatusCode != http.StatusOK {
+		t.Fatalf("stop the simulator: %d %s", res.StatusCode, body)
+	}
+	waitScenarioEvent(t, events, "the simulator stopping", func(st pipeline.ScenarioState) bool { return st.Available && st.Reason == "" })
+}
