@@ -683,6 +683,25 @@ func TestWorkersStopBeforeTheirShareIsReassigned(t *testing.T) {
 
 // Start a catalogue load, finish it, start it again: the catalogue is loaded once (the Initialise
 // step), so the second is refused and the finished load, its records and its epoch stay as they are.
+// A loaded catalogue says it is loaded once even while the table is not Active.
+func TestLoadedCatalogueSaysLoadedOnceWhenTheTableIsNotActive(t *testing.T) {
+	s, _, _, _ := newSvc(t)
+	s.setTable(lightning.PhaseActive, "", "")
+	s.Heartbeat(hb("p1", "producer"))
+	if err := s.StartSeed(); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := s.Heartbeat(hb("p1", "producer"))
+	h := hb("p1", "producer")
+	h.SeedEpoch, h.SeedDone, h.SeedRecords = epoch0+1, p.SeedShards, map[int]int64{0: 5}
+	s.Heartbeat(h)
+	s.setTable(lightning.PhaseProvisioning, "", "")
+	err := s.StartSeed()
+	if !errors.Is(err, ErrConflict) || !strings.Contains(err.Error(), "loaded once") {
+		t.Fatalf("%v, want ErrConflict saying it is loaded once", err)
+	}
+}
+
 func TestFinishedCatalogueLoadIsNotStartedAgain(t *testing.T) {
 	s, _, _, _ := newSvc(t)
 	s.setTable(lightning.PhaseActive, "", "")

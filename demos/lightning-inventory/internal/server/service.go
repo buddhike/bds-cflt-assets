@@ -224,9 +224,9 @@ func New(o Options) *Service {
 
 		sizeChanges: newTokenBucket(MaxSizeChangesPerSec, sizeChangeBurst, o.Now()),
 	}
-	// Control's state is in memory, so a restarted control would count its loads from 0 again
-	// and could reuse an epoch a producer already holds, which that producer would take for the
-	// same load. Counting from the start time makes a restart's epochs new ones.
+	// The epoch is the last one handed out; the load takes the next. It starts at the start time,
+	// not 0, so that a control restarted before the catalogue item was kept never reuses an epoch
+	// a producer holds (it would take it for the same load). A kept item's epoch replaces this.
 	svc.seed.epoch = int(o.Now().Unix())
 	// The catalogue is the full one until the operator chooses a smaller one.
 	svc.cat.size = catalog.FullSize
@@ -660,15 +660,15 @@ func (s *Service) StartSeed() error {
 	defer s.saveMu.Unlock()
 	s.mu.Lock()
 	switch {
-	case s.table.phase != lightning.PhaseActive:
-		s.mu.Unlock()
-		return fmt.Errorf("%w: load the catalogue when the Lightning Table is active", ErrConflict)
 	case s.seed.active && !s.seedFinishedLocked():
 		s.mu.Unlock()
 		return fmt.Errorf("%w: the catalogue is already loading", ErrConflict)
 	case s.seed.active:
 		s.mu.Unlock()
 		return fmt.Errorf("%w: the catalogue is already loaded; it is loaded once", ErrConflict)
+	case s.table.phase != lightning.PhaseActive:
+		s.mu.Unlock()
+		return fmt.Errorf("%w: load the catalogue when the Lightning Table is active", ErrConflict)
 	case len(s.aliveLocked("producer", s.o.Now())) == 0:
 		s.mu.Unlock()
 		return fmt.Errorf("%w: no producer task is running", ErrConflict)
@@ -677,6 +677,8 @@ func (s *Service) StartSeed() error {
 	rec.SizeLocked, rec.Active, rec.Epoch = true, true, s.seed.epoch+1
 	rec.ShardsDone, rec.Loaded, rec.Errors, rec.Started = nil, 0, 0, s.o.Now()
 	s.mu.Unlock()
+	// If Save times out but was applied, a retry reuses this epoch and rewrites empty progress,
+	// and a restart restores 'loading'.
 	if err := s.save(rec); err != nil {
 		return err
 	}
