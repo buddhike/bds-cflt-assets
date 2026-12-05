@@ -672,7 +672,8 @@ weekday's history, every few seconds, by one SQL query over the Iceberg tables.
   block held at least `MinBlock` = 6 appointments; a baseline needs at least 5 such days). A block is
   *watched* if it starts after the as-of time and less than 90 minutes after it (earlier ones cannot be
   saved, later ones are not yet a worry), and *flagged* if it is watched, holds at least 6 appointments,
-  has a baseline, and its rate is below **0.6 of the baseline**. Then the patients of flagged blocks not
+  has a baseline, and its rate is below **0.6 of the baseline** (a row `CONFIRMED` with no `confirmed_at`
+  is not confirmed as of any time: it is counted and listed, not dropped by a NULL). Then the patients of flagged blocks not
   confirmed as of that time: name, phone, scheduled time, provider. Timestamps are cast to `TIMESTAMP`
   (Tableflow picks `TIMESTAMP` or `TIMESTAMPTZ`), it returns the blocks (with no baseline and no flag) on
   thin data, and an empty day gives no rows (`waiting`). It ran against DuckDB 1.5.2 with both types

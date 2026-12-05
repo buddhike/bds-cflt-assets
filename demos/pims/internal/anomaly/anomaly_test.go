@@ -2,7 +2,9 @@ package anomaly
 
 import (
 	"errors"
+	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -13,7 +15,8 @@ import (
 var day = time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)
 
 func TestSQLHasNoClockOfItsOwn(t *testing.T) {
-	sql := SQL(Params{Day: day, AsOf: day.Add(8*time.Hour + 12*time.Minute)})
+	asOf := day.Add(8*time.Hour + 12*time.Minute)
+	sql := SQL(Params{Day: day, AsOf: asOf})
 	for _, banned := range []string{"now()", "current_date", "current_timestamp", "today()", "CURRENT_TIME"} {
 		if strings.Contains(strings.ToLower(sql), banned) {
 			t.Errorf("the SQL uses %s: business times are the scenario's clock", banned)
@@ -22,8 +25,19 @@ func TestSQLHasNoClockOfItsOwn(t *testing.T) {
 	if strings.Contains(sql, "@") {
 		t.Errorf("a placeholder was left in the SQL: %s", regexp.MustCompile(`@\w+`).FindString(sql))
 	}
-	// The as-of time, the day and the start of the baseline are literals.
-	for _, want := range []string{"to_seconds(29520)", "DATE '2026-12-08'", "TIMESTAMP '2026-06-09 00:00:00'", "TIMESTAMP '2026-12-09 00:00:00'", "< 0.6 * baseline", "n >= 6"} {
+	// The as-of time, the day, the start of the baseline and every rule are literals made from the exported
+	// constants and the day, not copies of their values.
+	for _, want := range []string{
+		fmt.Sprintf("to_seconds(%d)", int(asOf.Sub(day).Seconds())),
+		"DATE '" + day.Format(time.DateOnly) + "'",
+		"TIMESTAMP '" + day.AddDate(0, 0, -7*Weeks).Format(time.DateOnly) + " 00:00:00'",
+		"TIMESTAMP '" + day.AddDate(0, 0, 1).Format(time.DateOnly) + " 00:00:00'",
+		"< " + strconv.FormatFloat(Threshold, 'f', -1, 64) + " * baseline",
+		fmt.Sprintf("n >= %d", MinBlock),
+		fmt.Sprintf("days >= %d", MinBaselineDays),
+		fmt.Sprintf("@ASOF + %d", int(Horizon.Seconds())),
+	} {
+		want = strings.ReplaceAll(want, "@ASOF", fmt.Sprint(int(asOf.Sub(day).Seconds())))
 		if !strings.Contains(sql, want) {
 			t.Errorf("the SQL lacks %q", want)
 		}

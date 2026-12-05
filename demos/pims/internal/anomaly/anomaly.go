@@ -84,14 +84,14 @@ WITH appt AS (
          CAST(a.confirmed_at AS TIMESTAMP) AS conf,
          a.confirmation_status AS cs
   FROM {appointments} a
-  WHERE a.confirmation_status <> 'CANCELLED_BY_PATIENT'
+  WHERE a.confirmation_status IS DISTINCT FROM 'CANCELLED_BY_PATIENT'
     AND CAST(a.scheduled_at AS TIMESTAMP) >= TIMESTAMP '@FROM 00:00:00'
     AND CAST(a.scheduled_at AS TIMESTAMP) <  TIMESTAMP '@TO 00:00:00'
 ),
 seen AS (
   SELECT *, CAST(sched AS DATE) AS d,
          hour(sched) * 60 + (minute(sched) // 30) * 30 AS tod,
-         (cs = 'CONFIRMED' AND conf <= CAST(CAST(sched AS DATE) AS TIMESTAMP) + to_seconds(@ASOF)) AS ok
+         coalesce(cs = 'CONFIRMED' AND conf <= CAST(CAST(sched AS DATE) AS TIMESTAMP) + to_seconds(@ASOF), false) AS ok
   FROM appt
   WHERE dayofweek(CAST(sched AS DATE)) = dayofweek(DATE '@DAY')
 ),
