@@ -311,10 +311,10 @@ func sleep(ctx context.Context, d time.Duration) bool {
 }
 
 // nextShard is a shard control leases to this task and has not finished in the current load.
-// A plan with a different, non-zero SeedEpoch is another load of the catalogue: what this task
-// had finished and counted belongs to the old one, so it is forgotten, and the shards are
-// loaded again. Any different epoch counts, not only a larger one: control's epochs restart
-// from its start time when it is restarted. Epoch 0 is no load at all (or a plan gone stale),
+// A plan with a different, non-zero SeedEpoch is another load of the catalogue (the demo loads it
+// once, so this happens only when control's record of the load was deleted by hand): what this
+// task had finished and counted belongs to the old one, so it is forgotten, and the shards are
+// loaded again. Any different epoch counts, not only a larger one. Epoch 0 is no load at all (or a plan gone stale),
 // and changes nothing.
 func (p *Producer) nextShard() (shard, epoch int, ok bool) {
 	pl := p.Ctl.Plan()

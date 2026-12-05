@@ -26,8 +26,8 @@ type Record struct {
 	// SizeLocked says the size can no longer change: keys of it may be in the table.
 	SizeLocked bool
 
-	// Active says a load of the catalogue was started, and Epoch is that load's epoch: the last
-	// one handed out, so the next load is Epoch+1. Both are zero until a load starts. A producer
+	// Active says the catalogue's one load was started, and Epoch is that load's epoch. A load
+	// that has started is never started again. Both are zero until the load starts. A producer
 	// follows the epoch of the plan it is given, so a restarted control must carry on from this
 	// one, not from a number of its own.
 	Active bool

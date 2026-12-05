@@ -147,8 +147,9 @@ type Plan struct {
 	SKUs      int `json:"skus,omitempty"`
 	Locations int `json:"locations,omitempty"`
 
-	// SeedEpoch counts the catalogue loads the operator has started (1 for the first). A
-	// producer that sees a new one forgets which shards it had finished.
+	// SeedEpoch identifies the catalogue's load (0 is none). The catalogue loads once, so a
+	// producer sees a new one only if control's record of the load was lost and the load was
+	// started again; it then forgets which shards it had finished.
 	SeedEpoch int `json:"seed_epoch,omitempty"`
 
 	// SeedShards are the shards this producer is to load, and SeedRate its share of

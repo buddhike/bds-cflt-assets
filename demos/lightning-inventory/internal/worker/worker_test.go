@@ -737,8 +737,9 @@ func TestAbandonedShardIsNotDoneAndNotCounted(t *testing.T) {
 	}
 }
 
-// A second load of the catalogue must produce the records again: the shards a producer
-// finished in the first belong to it, and a new epoch makes it forget them.
+// A plan with a new epoch must make the producer produce the records again: the shards it
+// finished under the old epoch belong to it. This covers the producer only. Control loads the
+// catalogue once, so a new epoch is reachable only after the catalogue item is deleted by hand.
 func TestSecondCatalogueLoadProducesAgain(t *testing.T) {
 	cat, _ := catalog.New(1)
 	codec, _ := NewCodec(1)
