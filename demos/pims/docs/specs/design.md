@@ -461,22 +461,26 @@ The generator keeps the simulator's domain rules, and tests check each:
   `appointments` or `visits` (the seed's), the history ends the day before the earliest such row, so
   it never meets one. The history starts five years before that.
 * Ids start above 1,000,000 (`PatientIDBase`, `AppointmentIDBase`, `VisitIDBase`), and medical record
-  numbers are `M` and nine digits from 1,000,001, above the seed's and the console's. The simulator
-  carries on after the highest.
+  numbers are `M` and nine digits from 1,000,001, above the seed's and the console's. A simulator that
+  finds a number in the history's range (below 2,000,000, `sim.HistoryMRNEnd`) numbers from 2,000,000, so
+  it can never take one a half-loaded history still has to write.
 * Rows are `INSERT IGNORE` on their id, 1,000 to a statement, a month at a time: patients, then
   appointments, then visits. A month written twice adds nothing.
 * The console stays usable during the load, and its rows take auto-increment ids. Before the first
   row, and again on a resume, the loader runs `ALTER TABLE ... AUTO_INCREMENT` on `patients`,
   `appointments` and `visits`, so the next generated id comes after the last one the history uses. Without
   it a console booking could take the id of a row still to be written, and `INSERT IGNORE` would drop
-  that row without a word. The statement writes no row and never lowers a counter. It is DDL, so Debezium
+  that row without a word. The statement writes no row. MySQL 8.x sets the counter to the number asked
+  for, or to `MAX(id)+1` if that is higher (it compares with the rows, not the live counter); that is
+  safe here because the history's ids sit above everything else. Each batch has 30 seconds and each
+  `ALTER` 10 (and `lock_wait_timeout`, as it waits for a metadata lock). It is DDL, so Debezium
   records it in the schema history topic. It needs the `ALTER` privilege, which the `pims` user has on its
   own database. Verified on MariaDB, not on MySQL 8.4 with Debezium.
 
 ### The claim, and resuming
 
 The claim lives in the instance's DynamoDB item, in attributes of its own (`init_status`,
-`init_gen`, `init_start`, `init_seed`, `init_months`, `init_rows`, `init_elapsed_ms`). It uses the
+`init_gen`, `init_run`, `init_start`, `init_seed`, `init_months`, `init_rows`, `init_elapsed_ms`). It uses the
 `GetItem` and `UpdateItem` the task role already has. The role is not widened.
 
 | `init_status` | Meaning | A press |
@@ -492,6 +496,17 @@ The claim lives in the instance's DynamoDB item, in attributes of its own (`init
 * **The generation scopes the claim.** `init_gen` is the ECS task id, as Debezium's generation is.
   MySQL's data dies with its task, so a record of an earlier task counts as none, and a new task can
   initialise.
+* **The run owns the claim.** Every press that starts a load gives it a new name (`init_run`), and every
+  write the load makes (checkpoints, the final record) is conditional on it, so a load that was
+  superseded cannot overwrite a newer one's claim. The process keeps a load installed until its final
+  write is made, and a panic in the load ends it as a failure.
+* **No simulation beside an unfinished history.** While the claim is usable here and not `done`
+  (`loading`, `stopped` or failed), a simulation start answers `409` ("finish the history first"). Press
+  Initialise to carry on; after `done` the simulator starts.
+* **The end is counted.** `INSERT IGNORE` hides a clash, so when the last month is written the loader
+  counts each table's rows in the history's id range against the plan. A shortfall fails the load (the
+  fixed message; the counts go to the process log) and resets the claim to month 0, so another press
+  rewrites everything, which is a no-op for the rows that are there.
 * **Checkpoints.** After each month is written the record gets `init_months`, `init_rows` and the elapsed
   time. A resume generates the finished months again without writing them (it takes about a second),
   and writes from the next. At most the month in flight is written twice, and `INSERT IGNORE` makes that
