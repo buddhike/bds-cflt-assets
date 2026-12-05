@@ -10,6 +10,14 @@ import (
 	"pims/internal/sim"
 )
 
+// Time limits of one statement (variables for tests). A batch of a thousand rows takes milliseconds,
+// so the limit only ends one that is stuck on a lock or a dead connection; the ALTER waits for a
+// metadata lock, so its limit is short.
+var (
+	StatementTimeout = 30 * time.Second
+	ReserveTimeout   = 10 * time.Second
+)
+
 // MySQL is a Sink that writes multi-row INSERT IGNORE statements. A row whose id (or any
 // unique key) is already there is skipped, which is what makes a load that is written twice
 // harmless: every row the generator makes has its own fixed id, and none shares a unique key
@@ -49,22 +57,42 @@ func (s *MySQL) insert(ctx context.Context, table string, columns []string, n in
 		b.WriteString(one)
 		args = fill(i, args)
 	}
-	if _, err := s.db.ExecContext(ctx, b.String(), args...); err != nil {
+	sctx, cancel := context.WithTimeout(ctx, StatementTimeout)
+	defer cancel()
+	if _, err := s.db.ExecContext(sctx, b.String(), args...); err != nil {
 		return fmt.Errorf("write %s: %w", table, err)
 	}
 	return nil
 }
 
-// ReserveIDs implements Sink with ALTER TABLE ... AUTO_INCREMENT, which MySQL ignores when the
-// counter is already higher. It writes no row. The statements are DDL, so Debezium records them in the
-// schema history topic and no row topic sees them.
+// ReserveIDs implements Sink with ALTER TABLE ... AUTO_INCREMENT. In MySQL 8.x the statement
+// sets the counter to the number asked for, unless that is not above the table's highest id, when
+// it sets it to MAX(id)+1: it compares with the rows, not with the live counter, so it can in
+// principle lower a counter that deleted rows had left high. That cannot hurt here: the number
+// asked for is above every id of the history, the history's ids sit above everything else (the
+// base is a million), and a later call, on a resume, finds MAX(id)+1 at or above the number asked
+// for if anyone wrote since. It writes no row. The statements are DDL, so Debezium records them in
+// the schema history topic and no row topic sees them.
 func (s *MySQL) ReserveIDs(ctx context.Context, patients, appointments, visits int64) error {
+	// One connection, so the session's lock wait applies to the ALTER: it needs the table's metadata
+	// lock, and waits behind any transaction that has the table open, for as long as MySQL lets it.
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("reserve the ids: %w", err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("SET SESSION lock_wait_timeout = %d", int(ReserveTimeout/time.Second))); err != nil {
+		return fmt.Errorf("reserve the ids: %w", err)
+	}
 	for _, t := range []struct {
 		table string
 		next  int64
 	}{{"patients", patients}, {"appointments", appointments}, {"visits", visits}} {
+		sctx, cancel := context.WithTimeout(ctx, ReserveTimeout)
 		// The number is a count the generator made, not input, and DDL takes no placeholders.
-		if _, err := s.db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s AUTO_INCREMENT = %d", t.table, t.next)); err != nil {
+		_, err := conn.ExecContext(sctx, fmt.Sprintf("ALTER TABLE %s AUTO_INCREMENT = %d", t.table, t.next))
+		cancel()
+		if err != nil {
 			return fmt.Errorf("reserve the ids of %s: %w", t.table, err)
 		}
 	}

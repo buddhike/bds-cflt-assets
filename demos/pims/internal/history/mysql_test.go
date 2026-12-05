@@ -115,3 +115,65 @@ func TestMySQLSinkWritesTheWholeHistoryOnceAndOnlyOnce(t *testing.T) {
 		t.Errorf("%d appointments at another practice than their patient's (%v)", check.Int64, err)
 	}
 }
+
+// TestMySQLSinkGivesUpOnAStatementThatIsStuck holds a table lock from another connection, as a long
+// transaction would, and checks that neither a batch nor the ALTER waits for ever.
+func TestMySQLSinkGivesUpOnAStatementThatIsStuck(t *testing.T) {
+	pw := os.Getenv("PIMS_TEST_MYSQL_ROOT_PASSWORD")
+	if pw == "" {
+		t.Skip("set PIMS_TEST_MYSQL_ROOT_PASSWORD to run")
+	}
+	port := 33306
+	if p := os.Getenv("PIMS_TEST_MYSQL_PORT"); p != "" {
+		var err error
+		if port, err = strconv.Atoi(p); err != nil {
+			t.Fatalf("PIMS_TEST_MYSQL_PORT=%q is not a port", p)
+		}
+	}
+	ctx := context.Background()
+	log := slog.New(slog.DiscardHandler)
+	db, err := schema.Open(ctx, schema.Conn{Host: "127.0.0.1", Port: port, User: "root", Password: pw}, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := schema.Install(ctx, db, "dbz", log); err != nil {
+		t.Fatal(err)
+	}
+	oldS, oldR := StatementTimeout, ReserveTimeout
+	StatementTimeout, ReserveTimeout = 500*time.Millisecond, 1*time.Second
+	t.Cleanup(func() { StatementTimeout, ReserveTimeout = oldS, oldR })
+
+	holder, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := holder.ExecContext(ctx, `LOCK TABLES patients WRITE`); err != nil {
+		t.Fatal(err)
+	}
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			_, _ = holder.ExecContext(ctx, `UNLOCK TABLES`)
+			_ = holder.Close()
+		}
+	}
+	t.Cleanup(release)
+
+	sink := NewMySQL(db)
+	began := time.Now()
+	err = sink.WritePatients(ctx, []Patient{{ID: PatientIDBase + 900001, PracticeID: 1, MRN: "M009000001", FirstName: "A", LastName: "B", DateOfBirth: time.Date(1990, 1, 1, 0, 0, 0, 0, time.UTC), Sex: "F"}})
+	if err == nil || time.Since(began) > 10*time.Second {
+		t.Fatalf("a batch behind a lock: err = %v after %s, want it to give up", err, time.Since(began))
+	}
+	began = time.Now()
+	err = sink.ReserveIDs(ctx, PatientIDBase+2, AppointmentIDBase+2, VisitIDBase+2)
+	if err == nil || time.Since(began) > 10*time.Second {
+		t.Fatalf("the ALTER behind a lock: err = %v after %s, want it to give up", err, time.Since(began))
+	}
+	release()
+	if err := sink.ReserveIDs(ctx, PatientIDBase+2, AppointmentIDBase+2, VisitIDBase+2); err != nil {
+		t.Fatalf("without the lock: %v", err)
+	}
+}

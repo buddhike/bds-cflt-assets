@@ -104,7 +104,10 @@ func Run(ctx context.Context, o Options) (Plan, error) {
 		return pl, err
 	}
 	// After the practices and before any row: from here on a row written by someone else cannot take
-	// an id the history will use. A resumed load does it again, which changes nothing.
+	// an id the history will use. The statement sets each counter to the number asked for, or to the
+	// table's highest id plus one if that is higher (MySQL 8.x compares with the rows, not with the live
+	// counter). It is safe because the history's ids sit above everything else in the tables. A resumed
+	// load does it again, and the counters end where they were, or higher if rows came since.
 	if err := o.Sink.ReserveIDs(ctx, PatientIDBase+pl.Patients+1, AppointmentIDBase+pl.Appointments+1, VisitIDBase+pl.Visits+1); err != nil {
 		return pl, err
 	}

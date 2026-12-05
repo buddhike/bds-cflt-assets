@@ -82,7 +82,8 @@ type Sink interface {
 	WriteVisits(ctx context.Context, rows []Visit) error
 	// ReserveIDs makes the next generated id of each table (the console's and the simulator's) come after the
 	// last id the history uses, so a row someone writes while it loads never takes the id of a row it
-	// has still to write: INSERT IGNORE would drop that row without a word. It never lowers a counter.
+	// has still to write: INSERT IGNORE would drop that row without a word. A counter ends at the larger of
+	// the number asked for and the table's highest id plus one (MySQL 8.x compares with the rows).
 	ReserveIDs(ctx context.Context, patients, appointments, visits int64) error
 	// CountRows says how many rows each table holds in the history's id range: the first n ids after
 	// the history's base, n being what the plan has for the table. INSERT IGNORE turns a clash or a
