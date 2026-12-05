@@ -1,0 +1,83 @@
+package history
+
+import (
+	"context"
+	"time"
+)
+
+// Row types. A zero time is NULL.
+
+// Patient is a registered patient.
+type Patient struct {
+	ID          int64
+	PracticeID  int64
+	MRN         string
+	FirstName   string
+	LastName    string
+	DateOfBirth time.Time
+	Sex         string
+	Phone       string
+	Email       string
+	Address     string
+	City        string
+	State       string
+	Postcode    string
+}
+
+// Appointment is a booked appointment with its final outcome: the history holds no appointment
+// that is still to come.
+type Appointment struct {
+	ID              int64
+	PatientID       int64
+	PracticeID      int64
+	Provider        string
+	Department      string
+	ScheduledAt     time.Time
+	DurationMinutes int
+	Reason          string
+	Type            string
+	Status          string
+	ReminderSentAt  time.Time
+	Confirmation    string
+	ConfirmedAt     time.Time
+}
+
+// Visit is a patient seen. AppointmentID is zero for a walk-in or an emergency.
+type Visit struct {
+	ID            int64
+	PatientID     int64
+	PracticeID    int64
+	AppointmentID int64
+	Type          string
+	Provider      string
+	Department    string
+	Reason        string
+	CheckIn       time.Time
+	CheckOut      time.Time
+	Diagnosis     string
+}
+
+// Month is the rows of one calendar month, patients first: an appointment names a patient
+// registered by then, and a visit an appointment of the same month.
+type Month struct {
+	// Label is the month, like 2022-03.
+	Label        string
+	Patients     []Patient
+	Appointments []Appointment
+	Visits       []Visit
+}
+
+// Rows is how many rows the month holds.
+func (m Month) Rows() int { return len(m.Patients) + len(m.Appointments) + len(m.Visits) }
+
+// Sink is where the rows go. Every write is idempotent: a row whose id is there is left alone.
+type Sink interface {
+	// EnsurePractices writes the practices of the roster that are missing.
+	EnsurePractices(ctx context.Context) error
+	WritePatients(ctx context.Context, rows []Patient) error
+	WriteAppointments(ctx context.Context, rows []Appointment) error
+	WriteVisits(ctx context.Context, rows []Visit) error
+	// Earliest is the earliest business time already in the appointments and visits: zero when
+	// they are empty. The history must end before it, so it never meets a row of the seed.
+	Earliest(ctx context.Context) (time.Time, error)
+}

@@ -133,3 +133,18 @@ func (f *Faker) Slot(now time.Time, d time.Duration) time.Time {
 	slots := max(int(((closeHour-openHour)*time.Hour-d)/slot), 0)
 	return day.Add(openHour*time.Hour + time.Duration(f.g.rng.IntN(slots+1))*slot)
 }
+
+// ReasonsFor returns the reasons patients give for an appointment in department, or nil.
+// The history that init loads draws from the same lists as the simulator.
+func ReasonsFor(department string) []string { return slices.Clone(appointmentReasons[department]) }
+
+// WalkInReasons returns what walk-in patients come for.
+func WalkInReasons() []string { return slices.Clone(walkInReasons) }
+
+// EmergencyReasons returns what emergency patients come for.
+func EmergencyReasons() []string { return slices.Clone(emergencyReasons) }
+
+// EmergencyDesk is the provider who sees emergency walk-ins, at every practice.
+func EmergencyDesk() Provider {
+	return Provider{Name: emergencyProvider.Name, Department: emergencyProvider.Department}
+}
