@@ -127,6 +127,17 @@ func (s *MySQLStore) SendReminder(ctx context.Context, id int64, scheduledAt, at
 	return requireRow(res, "appointment", id)
 }
 
+// ResendReminder implements ScenarioStore: the same-day reminder replaces the time of the one before it,
+// on an appointment that is still scheduled, still unanswered and still where the scenario knows it.
+func (s *MySQLStore) ResendReminder(ctx context.Context, id int64, scheduledAt, at time.Time) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE appointments SET reminder_sent_at = ? WHERE id = ? AND status = ? AND confirmation_status = ? AND scheduled_at = ?`,
+		at, id, StatusScheduled, ConfirmationPending, scheduledAt)
+	if err != nil {
+		return classify(err)
+	}
+	return requireRow(res, "appointment", id)
+}
+
 // ConfirmAppointment implements Store.
 func (s *MySQLStore) ConfirmAppointment(ctx context.Context, id int64, scheduledAt, at time.Time) error {
 	res, err := s.db.ExecContext(ctx, `UPDATE appointments SET confirmation_status = ?, confirmed_at = ? WHERE id = ? AND status = ? AND confirmation_status = ? AND scheduled_at = ?`,

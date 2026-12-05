@@ -57,6 +57,7 @@ type Memory struct {
 	mu      sync.Mutex
 	running bool
 	init    InitRecord
+	scn     ScenarioRecord
 	// Err, when set, is what every call returns: a store that cannot be reached.
 	Err error
 }

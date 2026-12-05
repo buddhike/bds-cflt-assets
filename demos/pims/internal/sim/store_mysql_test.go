@@ -273,3 +273,118 @@ func TestPracticesAndConfirmationAgainstMySQL(t *testing.T) {
 		t.Errorf("Load: appointment %+v", found)
 	}
 }
+
+// TestScenarioPlaysOnMySQL needs a real MySQL. It plays the "Normal day?" scenario through the real
+// store and reads the day back in SQL, as the page's check reads it from Iceberg: as of 07:30 the demo
+// practice's nine o'clock block is at its first share, and once the 08:00 batch has been answered it
+// is at 78%. With the failure on it stays where it was.
+func TestScenarioPlaysOnMySQL(t *testing.T) {
+	pw := os.Getenv("PIMS_TEST_MYSQL_ROOT_PASSWORD")
+	if pw == "" {
+		t.Skip("set PIMS_TEST_MYSQL_ROOT_PASSWORD to run")
+	}
+	port := 33306
+	if p := os.Getenv("PIMS_TEST_MYSQL_PORT"); p != "" {
+		var err error
+		if port, err = strconv.Atoi(p); err != nil {
+			t.Fatalf("PIMS_TEST_MYSQL_PORT=%q is not a port", p)
+		}
+	}
+	ctx := context.Background()
+	log := slog.New(slog.DiscardHandler)
+	db, err := schema.Open(ctx, schema.Conn{Host: "127.0.0.1", Port: port, User: "root", Password: pw}, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := schema.Install(ctx, db, "dbz", log); err != nil {
+		t.Fatal(err)
+	}
+	store := NewMySQLStore(db)
+	for _, pr := range practices {
+		if _, err := store.EnsurePractice(ctx, pr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A Tuesday far from every other test's rows.
+	day := time.Date(2041, 3, 5, 0, 0, 0, 0, time.UTC)
+	if day.Weekday() != time.Tuesday {
+		t.Fatalf("%s is a %s", day, day.Weekday())
+	}
+	clean := func() {
+		if _, err := db.ExecContext(ctx, `DELETE FROM appointments WHERE appointment_date = ?`, day.Format(time.DateOnly)); err != nil {
+			t.Errorf("clean up appointments: %v", err)
+		}
+	}
+	clean()
+	t.Cleanup(func() {
+		clean()
+		if _, err := db.ExecContext(ctx, `DELETE FROM patients WHERE mrn LIKE 'SCN%'`); err != nil {
+			t.Errorf("clean up patients: %v", err)
+		}
+	})
+	stamp := time.Now().UnixNano() % 1e9
+	for _, pr := range practices {
+		n := 60
+		if pr.ID == DefaultPracticeID {
+			n = 200
+		}
+		for i := range n {
+			_, err := store.InsertPatient(ctx, Patient{PracticeID: pr.ID, MRN: "SCN" + strconv.FormatInt(stamp%1e5, 10) + strconv.FormatInt(pr.ID, 10) + strconv.Itoa(i),
+				FirstName: "Scn", LastName: "Patient", DateOfBirth: time.Date(1980, 1, 1, 0, 0, 0, 0, time.UTC), Sex: "F"})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	asOf := func(clock string, block string) (n, confirmed int) {
+		t.Helper()
+		err := db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(confirmation_status = 'CONFIRMED' AND confirmed_at <= TIMESTAMP(appointment_date, ?)), 0)
+			FROM appointments WHERE appointment_date = ? AND practice_id = ? AND scheduled_at >= TIMESTAMP(appointment_date, ?) AND scheduled_at < TIMESTAMP(appointment_date, ?) + INTERVAL 30 MINUTE`,
+			clock, day.Format(time.DateOnly), DefaultPracticeID, block, block).Scan(&n, &confirmed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	for _, fail := range []bool{false, true} {
+		clean()
+		w := &wallClock{t: time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)}
+		r, err := StartScenario(ctx, store, log, ScenarioConfig{Day: day, Fail: fail, Seed: 5, Now: w.now, Tick: time.Millisecond, Speed: MaxScenarioSpeed})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The 09:00 block has 14 appointments, 4 of them confirmed before the day, with reminders two days before.
+		if n, c := asOf("07:30:00", "09:00:00"); n != 14 || c != 4 {
+			t.Fatalf("fail=%v at 07:30 the block is %d of %d confirmed, want 4 of 14", fail, c, n)
+		}
+		var noReminder int
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM appointments WHERE appointment_date = ? AND (reminder_sent_at IS NULL OR reminder_sent_at >= ?)`, day.Format(time.DateOnly), day).Scan(&noReminder); err != nil || noReminder != 0 {
+			t.Fatalf("%d appointments with no reminder from before the day (%v)", noReminder, err)
+		}
+		playTo(t, r, w, 8*time.Hour+40*time.Minute)
+		r.Stop()
+		n, c := asOf("08:40:00", "09:00:00")
+		switch {
+		case fail && c != 4, !fail && (c < 10 || c > 11):
+			t.Errorf("fail=%v: at 08:40 the 09:00 block is %d of %d confirmed", fail, c, n)
+		}
+		var resent int
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM appointments WHERE appointment_date = ? AND practice_id = ? AND reminder_sent_at >= ?`, day.Format(time.DateOnly), DefaultPracticeID, day).Scan(&resent); err != nil {
+			t.Fatal(err)
+		}
+		if fail && resent != 0 || !fail && resent == 0 {
+			t.Errorf("fail=%v: %d demo reminders sent on the day", fail, resent)
+		}
+		// Everything written has the scenario's clock: nothing is from the wall clock of 2026.
+		var wallTimes int
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM appointments WHERE appointment_date = ? AND (YEAR(confirmed_at) = 2026 OR YEAR(reminder_sent_at) = 2026)`, day.Format(time.DateOnly)).Scan(&wallTimes); err != nil || wallTimes != 0 {
+			t.Fatalf("%d times from the wall clock (%v)", wallTimes, err)
+		}
+		// The second pass books the day again, on a clean day, and ResendReminder only touches a pending one.
+		if err := store.ResendReminder(ctx, 1<<40, day, day); !errors.Is(err, ErrConflict) {
+			t.Errorf("ResendReminder of nothing: %v, want ErrConflict", err)
+		}
+	}
+}

@@ -1,0 +1,400 @@
+package sim
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// scnStore is a fake the scenario can write through: patients for every practice and the same-day
+// reminder.
+type scnStore struct {
+	*fakeStore
+	snap Snapshot
+}
+
+func (s *scnStore) Load(context.Context, time.Time) (Snapshot, error) { return s.snap, nil }
+
+func (s *scnStore) ResendReminder(_ context.Context, id int64, scheduledAt, at time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.call(); err != nil {
+		return err
+	}
+	a, err := s.scheduled(id)
+	if err != nil {
+		return err
+	}
+	if a.Confirmation != ConfirmationPending || !a.ScheduledAt.Equal(scheduledAt) {
+		s.conflicts++
+		return ErrConflict
+	}
+	a.ReminderSentAt = at
+	return nil
+}
+
+func newScnStore(perPractice int) *scnStore {
+	s := &scnStore{fakeStore: newFakeStore(), snap: Snapshot{PatientPractices: map[int64]int64{}}}
+	for _, pr := range practices {
+		_, _ = s.EnsurePractice(context.Background(), pr)
+		for range perPractice {
+			id := s.id()
+			s.snap.Patients = append(s.snap.Patients, id)
+			s.snap.PatientPractices[id] = pr.ID
+		}
+	}
+	return s
+}
+
+// A Tuesday in the future of the test's wall clock, whatever it is.
+var scnDay = time.Date(2031, 3, 4, 0, 0, 0, 0, time.UTC)
+
+func TestPlanIsDeterministicAndKeepsTheRules(t *testing.T) {
+	store := newScnStore(400)
+	a, err := planScenario(store.snap, scnDay, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := planScenario(store.snap, scnDay, 7)
+	if len(a) != len(b) {
+		t.Fatalf("two plans of one seed: %d and %d appointments", len(a), len(b))
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			t.Fatalf("appointment %d differs between two plans of one seed", i)
+		}
+	}
+	if other, _ := planScenario(store.snap, scnDay, 8); len(other) == len(a) && other[0] == a[0] && other[len(other)-1] == a[len(a)-1] {
+		t.Error("another seed gave the same day")
+	}
+	patientDay, slots := map[int64]bool{}, map[string]bool{}
+	type blk struct {
+		practice int64
+		start    time.Time
+	}
+	n, early, yes := map[blk]int{}, map[blk]int{}, map[blk]int{}
+	for _, p := range a {
+		if p.ScheduledAt.Before(scnDay.Add(8*time.Hour)) || !p.ScheduledAt.Before(scnDay.Add(17*time.Hour)) || p.ScheduledAt.Weekday() != time.Tuesday {
+			t.Fatalf("appointment at %s is outside the Tuesday's clinic hours", p.ScheduledAt)
+		}
+		if patientDay[p.PatientID] {
+			t.Fatalf("patient %d has two appointments that day", p.PatientID)
+		}
+		patientDay[p.PatientID] = true
+		k := p.Provider + p.ScheduledAt.String()
+		if slots[k] {
+			t.Fatalf("%s is double booked at %s", p.Provider, p.ScheduledAt)
+		}
+		slots[k] = true
+		if pr, _ := practiceByID(p.PracticeID); pr.ID == 0 || providerPractice(p.Provider) != p.PracticeID || store.snap.PatientPractices[p.PatientID] != p.PracticeID {
+			t.Fatalf("appointment %+v: the patient, provider and practice do not agree", p)
+		}
+		if p.Type == TypeUrgent {
+			t.Fatal("an urgent appointment is not reminded, so it is not in the day")
+		}
+		if want := scnDay.Add(-48*time.Hour + 9*time.Hour); p.first.Before(want) || !p.first.Before(want.Add(15*time.Minute)) {
+			t.Fatalf("first reminder at %s", p.first)
+		}
+		bk := blk{p.PracticeID, p.ScheduledAt.Truncate(30 * time.Minute)}
+		n[bk]++
+		if !p.early.IsZero() {
+			early[bk]++
+			yes[bk]++
+			if !p.early.After(p.first) || !p.early.Before(scnDay) {
+				t.Fatalf("an answer before the day at %s (reminded %s)", p.early, p.first)
+			}
+			if !p.batchAt.IsZero() || !p.answerAt.IsZero() {
+				t.Fatal("an appointment answered before the day is reminded again")
+			}
+		}
+		if !p.batchAt.IsZero() {
+			batch := scnDay.Add(SameDayBatch(p.PracticeID))
+			if !InSameDayBatch(p.PracticeID, p.ScheduledAt) || p.batchAt.Before(batch) || !p.batchAt.Before(batch.Add(2*time.Minute)) {
+				t.Fatalf("same-day reminder at %s for %s at practice %d", p.batchAt, p.ScheduledAt, p.PracticeID)
+			}
+		}
+		if !p.answerAt.IsZero() {
+			yes[bk]++
+			if d := p.answerAt.Sub(p.batchAt); d < time.Minute || d > 45*time.Minute || !p.answerAt.Before(p.ScheduledAt) {
+				t.Fatalf("batch answer %s after a reminder at %s for %s", d, p.batchAt, p.ScheduledAt)
+			}
+		}
+	}
+	// The demo practice's nine o'clock blocks: 14 each, 4 answered before the day (31%), 11 in all (79%).
+	for _, h := range []time.Duration{9 * time.Hour, 9*time.Hour + 30*time.Minute} {
+		k := blk{DefaultPracticeID, scnDay.Add(h)}
+		if n[k] != 14 || early[k] != 4 || yes[k] != 11 {
+			t.Errorf("demo block %s: %d appointments, %d answered before the day, %d confirmed; want 14, 4, 11", scnDay.Add(h).Format("15:04"), n[k], early[k], yes[k])
+		}
+	}
+	// 08:00 and 08:30 are too early for the batch: those who confirm did so before the day.
+	for _, h := range []time.Duration{8 * time.Hour, 8*time.Hour + 30*time.Minute} {
+		k := blk{DefaultPracticeID, scnDay.Add(h)}
+		if n[k] == 0 || early[k] != yes[k] || yes[k] == 0 {
+			t.Errorf("demo block %s: %d appointments, %d early, %d confirmed", scnDay.Add(h).Format("15:04"), n[k], early[k], yes[k])
+		}
+	}
+	others := 0
+	for k := range n {
+		if k.practice != DefaultPracticeID {
+			others++
+		}
+	}
+	if others < 7*8 {
+		t.Errorf("%d blocks at the other practices, want a background of 8 for each of seven", others)
+	}
+}
+
+func providerPractice(name string) int64 {
+	p, ok := LookupProvider(name)
+	if !ok {
+		return 0
+	}
+	return p.PracticeID
+}
+
+func TestPlanNeedsRoomAtTheDemoPractice(t *testing.T) {
+	store := newScnStore(400)
+	// Every demo patient already has an appointment that day.
+	for _, id := range store.snap.Patients {
+		if store.snap.PatientPractices[id] == DefaultPracticeID {
+			store.snap.Booked = append(store.snap.Booked, Appointment{PatientID: id, Provider: "Dr Nobody", ScheduledAt: scnDay.Add(15 * time.Hour)})
+		}
+	}
+	if _, err := planScenario(store.snap, scnDay, 7); !errors.Is(err, ErrScenarioNoRoom) {
+		t.Fatalf("a day with no free patients: %v, want ErrScenarioNoRoom", err)
+	}
+}
+
+// wallClock is the scenario's wall clock, moved by the test.
+type wallClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (w *wallClock) now() time.Time { w.mu.Lock(); defer w.mu.Unlock(); return w.t }
+func (w *wallClock) add(d time.Duration) {
+	w.mu.Lock()
+	w.t = w.t.Add(d)
+	w.mu.Unlock()
+}
+
+// playTo moves the wall clock until the scenario clock reads at, and waits until the run has written
+// everything due by then.
+func playTo(t *testing.T, r *ScenarioRun, w *wallClock, at time.Duration) {
+	t.Helper()
+	want := r.Day().Add(at)
+	for r.ClockAt(w.now()).Before(want) {
+		w.add(10 * time.Second)
+	}
+	// The run looks every millisecond; it is caught up once nothing is due.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		r.mu.Lock()
+		caught := r.next >= len(r.events) || r.events[r.next].at.After(want)
+		r.mu.Unlock()
+		if caught {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the run did not catch up to %s", want)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func startScn(t *testing.T, store *scnStore, cfg ScenarioConfig) (*ScenarioRun, *wallClock) {
+	t.Helper()
+	w := &wallClock{t: time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)} // the wall clock is nothing like the scenario's
+	cfg.Day, cfg.Seed, cfg.Now, cfg.Tick = scnDay, 7, w.now, time.Millisecond
+	if cfg.Speed == 0 {
+		cfg.Speed = MaxScenarioSpeed
+	}
+	r, err := StartScenario(context.Background(), store, slog.New(slog.DiscardHandler), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(r.Stop)
+	return r, w
+}
+
+// confirmedBy counts the demo practice's appointments in a half hour that were confirmed by a time.
+func (s *scnStore) confirmedBy(practice int64, start time.Time, by time.Time) (n, confirmed int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, a := range s.appointments {
+		if a.PracticeID == practice && a.ScheduledAt.Truncate(30*time.Minute).Equal(start) {
+			n++
+			if a.Confirmation == ConfirmationConfirmed && !a.ConfirmedAt.After(by) {
+				confirmed++
+			}
+		}
+	}
+	return
+}
+
+func TestScenarioWithoutTheFailureConfirmsAfterTheBatch(t *testing.T) {
+	store := newScnStore(400)
+	r, w := startScn(t, store, ScenarioConfig{})
+	if st := r.Stats(); !st.Running || !st.Clock.Equal(scnDay.Add(7*time.Hour+30*time.Minute)) || st.Locked || st.Appointments == 0 {
+		t.Fatalf("at the start: %+v", st)
+	}
+	block := scnDay.Add(9 * time.Hour)
+	// Before the start nothing is in the database but the day's appointments and the answers before the day.
+	if n, c := store.confirmedBy(DefaultPracticeID, block, scnDay.Add(8*time.Hour+30*time.Minute)); n != 14 || c != 4 {
+		t.Fatalf("at 07:30 the 09:00 block is %d of %d confirmed, want 4 of 14", c, n)
+	}
+	playTo(t, r, w, 8*time.Hour+30*time.Minute)
+	if n, c := store.confirmedBy(DefaultPracticeID, block, scnDay.Add(9*time.Hour)); n != 14 || c < 10 || c > 11 {
+		t.Errorf("after the batch the 09:00 block is %d of %d confirmed, want 11 of 14 (or 10 if one is late)", c, n)
+	}
+	st := r.Stats()
+	if st.Suppressed != 0 || st.Reminders == 0 || st.Confirmations == 0 || st.Errors != 0 {
+		t.Errorf("stats = %+v", st)
+	}
+	// The same-day reminder's time is the batch's, on the scenario's clock.
+	store.mu.Lock()
+	for _, a := range store.appointments {
+		if a.PracticeID == DefaultPracticeID && a.ScheduledAt.Equal(block) && a.ReminderSentAt.Hour() == 8 {
+			if a.ReminderSentAt.Year() != 2031 || a.ReminderSentAt.Minute() > 2 {
+				t.Errorf("a reminder at %s", a.ReminderSentAt)
+			}
+		}
+		if a.ConfirmedAt.Year() == 2026 {
+			t.Errorf("appointment %d has a wall clock time: %s", a.ID, a.ConfirmedAt)
+		}
+	}
+	store.mu.Unlock()
+}
+
+func TestScenarioFailureKeepsTheDemoPracticeAtItsFirstShare(t *testing.T) {
+	store := newScnStore(400)
+	r, w := startScn(t, store, ScenarioConfig{Fail: true})
+	playTo(t, r, w, 9*time.Hour)
+	for _, h := range []time.Duration{9 * time.Hour, 9*time.Hour + 30*time.Minute} {
+		if n, c := store.confirmedBy(DefaultPracticeID, scnDay.Add(h), scnDay.Add(11*time.Hour)); n != 14 || c != 4 {
+			t.Errorf("with the failure the %s block is %d of %d confirmed, want 4 of 14", scnDay.Add(h).Format("15:04"), c, n)
+		}
+	}
+	// The others went on as ever.
+	if n, c := store.confirmedBy(2, scnDay.Add(10*time.Hour), scnDay.Add(11*time.Hour)); n == 0 || c < n/2 {
+		t.Errorf("practice 2's 10:00 block is %d of %d confirmed: the failure is the demo practice's alone", c, n)
+	}
+	if st := r.Stats(); st.Suppressed == 0 || !st.Fail || !st.Locked {
+		t.Errorf("stats = %+v", st)
+	}
+}
+
+func TestFailureCanChangeUntilEight(t *testing.T) {
+	store := newScnStore(400)
+	r, w := startScn(t, store, ScenarioConfig{})
+	playTo(t, r, w, 7*time.Hour+50*time.Minute)
+	if err := r.SetFail(true); err != nil {
+		t.Fatalf("at 07:50: %v", err)
+	}
+	if err := r.SetFail(false); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.SetFail(true); err != nil {
+		t.Fatal(err)
+	}
+	playTo(t, r, w, 8*time.Hour+10*time.Minute)
+	if err := r.SetFail(false); !errors.Is(err, ErrScenarioTooLate) {
+		t.Fatalf("after 08:00: %v, want ErrScenarioTooLate", err)
+	}
+	if st := r.Stats(); !st.Fail || !st.Locked {
+		t.Errorf("a refused change moved the toggle: %+v", st)
+	}
+	if n, c := store.confirmedBy(DefaultPracticeID, scnDay.Add(9*time.Hour), scnDay.Add(12*time.Hour)); c != 4 {
+		t.Errorf("turned on at 07:50, the 09:00 block is %d of %d confirmed, want 4", c, n)
+	}
+}
+
+func TestScenarioStopAndEnd(t *testing.T) {
+	store := newScnStore(400)
+	var ended atomic.Int32
+	var finished atomic.Bool
+	r, w := startScn(t, store, ScenarioConfig{OnEnd: func(f bool, err error) {
+		ended.Add(1)
+		finished.Store(f)
+		if err != nil {
+			t.Errorf("OnEnd err = %v", err)
+		}
+	}})
+	playTo(t, r, w, 8*time.Hour+5*time.Minute)
+	r.Stop()
+	r.Stop() // safe twice
+	if ended.Load() != 1 || finished.Load() {
+		t.Fatalf("a stop called OnEnd %d times, finished=%v", ended.Load(), finished.Load())
+	}
+	st := r.Stats()
+	if st.Running || !st.Locked {
+		t.Fatalf("after a stop: %+v", st)
+	}
+	frozen := st.Clock
+	w.add(time.Hour)
+	if got := r.Stats().Clock; !got.Equal(frozen) {
+		t.Errorf("the clock moved after the stop: %s then %s", frozen, got)
+	}
+	if err := r.SetFail(true); !errors.Is(err, ErrScenarioTooLate) {
+		t.Errorf("a stopped run took the toggle: %v", err)
+	}
+
+	// A day that runs out ends by itself.
+	r2, w2 := startScn(t, newScnStore(400), ScenarioConfig{OnEnd: func(f bool, err error) { finished.Store(f) }})
+	finished.Store(false)
+	playTo(t, r2, w2, 17*time.Hour)
+	select {
+	case <-r2.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the run did not end at closing time")
+	}
+	if !finished.Load() || r2.Stats().Running || !r2.Stats().Clock.Equal(scnDay.Add(17*time.Hour)) {
+		t.Errorf("end of day: finished=%v stats=%+v", finished.Load(), r2.Stats())
+	}
+}
+
+func TestScenarioEndsAfterRepeatedDatabaseErrors(t *testing.T) {
+	store := newScnStore(400)
+	var got atomic.Value
+	done := make(chan struct{})
+	r, w := startScn(t, store, ScenarioConfig{OnEnd: func(f bool, err error) { got.Store(err); close(done) }})
+	store.mu.Lock()
+	store.failAfter = store.calls // from now on every write fails
+	store.mu.Unlock()
+	w.add(40 * time.Minute) // past 08:00 at speed 30 is 80 minutes; more than enough for the batch to be due
+	w.add(40 * time.Minute)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the run kept going against a database that fails")
+	}
+	if err, _ := got.Load().(error); err == nil {
+		t.Error("the run ended without saying why")
+	}
+	if st := r.Stats(); st.Errors < maxConsecutiveErrors {
+		t.Errorf("errors = %d", st.Errors)
+	}
+}
+
+func TestScenarioRefusesWhatIsNotATuesday(t *testing.T) {
+	store := newScnStore(400)
+	_, err := StartScenario(context.Background(), store, slog.New(slog.DiscardHandler), ScenarioConfig{Day: scnDay.AddDate(0, 0, 1)})
+	if err == nil {
+		t.Fatal("a Wednesday was accepted")
+	}
+}
+
+func TestScenarioStopDuringBookingGivesUp(t *testing.T) {
+	store := newScnStore(400)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := StartScenario(ctx, store, slog.New(slog.DiscardHandler), ScenarioConfig{Day: scnDay})
+	if !errors.Is(err, ErrScenarioStopped) {
+		t.Fatalf("a cancelled start: %v, want ErrScenarioStopped", err)
+	}
+}
