@@ -195,12 +195,14 @@ One image, one binary. `LIGHTNING_ROLE` is `control`, `producer` or `query`.
     * It needs no load step at start.
     * Any worker can answer "which locations does SKU N stock" without a lookup.
   * A test pins its first values so a change is noticed. Another compares the full-size catalogue with the formula it had before sizes existed.
-* **Loading** (the "Load catalogue" button, allowed when the table is ACTIVE):
+* **Loading** (the **Initialise** button, allowed when the table is ACTIVE, and only once):
+  * Initialise is the demo's step before an admin publishes the instance in Launchpad. It is a person's click and never starts by itself. Launchpad has no init hook, so the demo owns the step.
+  * `StartSeed` refuses with 409 when a load has ever started, running or finished. It reads `active` in the saved catalogue item, so a restart does not forget it, and `saveMu` makes concurrent clicks yield one load.
   * The records (about 10 million at the full size) are produced once, in 64 shards that control leases to producer tasks.
   * A catalogue with fewer than 64 SKUs has empty shards. Each loads at once, sends nothing and is reported done.
   * The rate is fixed server-side at 25,000 records/s in total (bound 50,000), so about 7 minutes.
   * This is the one place the producer exceeds 200 events/s. The 200 events/s bound applies to the live stream the operator sets. The load is fixed in code, one-shot, and the browser cannot change it.
-  * Reloading is harmless (upsert) but repeats the cost.
+  * There is no way to load again. Launch the demo again for another catalogue.
 * **Live events**: each picks a random catalogue pair and a new quantity (0..500).
 * **Queries** draw from the catalogue, so a key exists once the catalogue is loaded.
   * A fixed fraction uses a SKU that is not in the catalogue (the numbers from the catalogue's SKU count up, `SKU-1000000` and above at the full size), to measure misses.
@@ -385,7 +387,7 @@ What the panel shows, and what it never claims:
 | What the demo shows: inventory events, a Lightning Table, sub-second queries | none | |
 | The Lightning Table | `table-status` (the pill) | |
 | Choose a small catalogue (100 SKUs at 5 locations, as the README suggests) | `catalogue-size` | the event `catalogue-size-applied` (skippable) |
-| Load the catalogue | `catalogue-load` | the table to be Active (said on the card, up to 10 minutes), then `catalogue-load-started` |
+| Initialise the demo (loads the catalogue; skippable when it is already loaded, as the button is then gone) | `catalogue-load` | the table to be Active (said on the card, up to 10 minutes), then `catalogue-load-started` |
 | The load finishes (seconds for 288 positions, minutes for the full one) | `catalogue-progress` | the catalogue to be loaded, up to 15 minutes. Next carries on without it |
 | Start the inventory events | `events` | `events-started` |
 | Start the queries (a second person's Start is ignored) | `queries` | the table to be Active, then `queries-started` |
@@ -467,7 +469,8 @@ Each query task publishes every second:
    * The producer and query services wait for the table.
 6. The control task polls the table's phase (every 5 s until ACTIVE, then every 30 s) and shows it.
    * The operator waits for ACTIVE (a few minutes, unless Terraform already waited).
-   * The operator clicks **Load catalogue**, then starts the events and the queries.
+   * The admin clicks **Initialise** once, to load the catalogue, and then publishes the instance in Launchpad.
+   * Anyone who can open the demo then starts the events and the queries.
 
 ## Teardown (no hook)
 
@@ -650,8 +653,8 @@ stateDiagram-v2
 | Action | Locks the size |
 |---|---|
 | Choose a size | No |
-| Load catalogue (accepted) | Yes |
-| Load catalogue (refused: table not active, no producer) | No |
+| Initialise (accepted) | Yes |
+| Initialise (refused: table not active, no producer, or a load has already started) | No |
 | Start the live events | Yes. Stopping them does not free it |
 | Change only the events' rate, or run the queries | No. The queries only read |
 | The console's Sell and Stock | No. They only write positions already in the table |
@@ -667,7 +670,7 @@ One item in the DynamoDB table `<name>-catalogue` (`tf/catalogue.tf`), key `id` 
 |---|---|
 | `skus`, `locations` | The size |
 | `size_locked` | Whether it is fixed |
-| `active`, `epoch` | A load was started, and its epoch (0 until then) |
+| `active`, `epoch` | A load was started, and its epoch (0 until then). `active` stays true after the load finishes: it is what makes Initialise once-only |
 | `shards_done`, `loaded`, `errors`, `started` | The load's progress. `shards_done` is absent while empty |
 | `version`, `updated` | Layout (1) and the time of the write |
 
@@ -749,11 +752,11 @@ Control restores the state before it serves anything.
 
 The control service's health check grace is 120 s (`health_check_grace_period_seconds`, raised from 60). The restore, at worst 49 s, and then two good load balancer checks 15 s apart (30 s) must fit in it, or ECS stops a task that is slow but fine. `cmd/server/main_test.go` reads all three limits from `tf/` and fails if they stop fitting.
 
-* **A record that is not usable needs a person.** ECS keeps restarting the control task. Delete the item with `id = catalogue` from the table to start over. Control then starts with the full size, not fixed, no load recorded. That is wrong if the catalogue was loaded: see the limit about a catalogue loaded before the state was saved.
+* **A record that is not usable needs a person.** ECS keeps restarting the control task. Delete the item with `id = catalogue` from the table to start over. Control then starts with the full size, not fixed, no load recorded. That is wrong if the catalogue was loaded: Initialise is offered again, and see the limit about a catalogue loaded before the state was saved.
 * After a restore the shards that were saved done are not leased again.
 * A shard a producer finished but control had not yet saved has no owner after a restore, so the first report of it is ignored. The shard is leased again. If its owner is the producer that finished it, that producer reports it again and it is counted once. If it goes to another producer, that one loads it again, which is harmless.
 * Up to a second of progress, and what is reported during shutdown, is lost at a stop. The producers load those shards again.
-* The next load is the saved epoch plus one. Before this change control counted epochs from its start time, because a restart lost them.
+* The restored epoch is kept, and a restored load that has started is never started again (Initialise is refused). Before epochs were saved, control counted them from its start time, because a restart lost them.
 
 ## AWS permissions of the tasks (a deliberate exception)
 
@@ -836,7 +839,8 @@ Launchpad's standards for every demo, and where this demo meets each:
 |---|---|
 | Left rail with Console and Resources | `App.svelte`: **Console** (the inventory console drawer), **Resources**, then **Metrics**, one drawer at a time |
 | Narrate | The `.guide-launch` button in the top bar, `frontend/src/tour.js` on `libs/guide`. Starts on a click only |
-| No autostart | Nothing starts by itself. The page says the table needs a few minutes to be Active, and that a load of the catalogue takes seconds to minutes |
+| No autostart | Nothing starts by itself, including Initialise: it is a person's click. The page says the table needs a few minutes to be Active, and that a load of the catalogue takes seconds to minutes |
+| Initialise step | **Initialise** loads the catalogue once, before an admin publishes the instance. It is refused (409) after a load has started, and the state is in the catalogue item, so it survives a restart |
 | Simulation state in a table | The `simulation` item of the catalogue's table ("Which loads run"). A demo that already has such a table may keep it as an item |
 | One start | The claim, above. A loser gets `200 {started: false, running: true}` and none of its settings is applied |
 | Restored as stopped | A task resets the table when it starts |
@@ -869,10 +873,10 @@ Launchpad's standards for every demo, and where this demo meets each:
 * CloudWatch percentiles are exact over the rounded 5 % latency buckets. A sample appears in CloudWatch a few seconds late.
 * Scaling is CPU-driven and has a floor of one task per worker service.
 * Not verified against a live Confluent Cloud: everything in "Not documented", the Global key on a Standard cluster, and the real table behaviour. They are the first things to check on a first launch (below).
-* **Catalogue load epochs.** Each click of **Load catalogue** starts a load with a new epoch (control's counter, in the plan and in every producer report).
-  * Control's counter starts at its start time in seconds when nothing is saved. Once a load has started, the saved epoch is restored and the next load is that plus one, so a restarted control never announces an epoch an earlier one used and producers part-way through carry on.
+* **Catalogue load epochs.** The one load (**Initialise**) has an epoch (control's counter, in the plan and in every producer report).
+  * Control's counter starts at its start time in seconds when nothing is saved. The load's epoch is that plus one. Once a load has started, the saved epoch is restored, so a restarted control announces the same epoch and producers part-way through carry on.
   * A producer follows any different non-zero epoch (0 means no load).
-  * A producer that sees a new epoch forgets the shards it finished and its error count. A second load really produces the records again, and nothing of the old load is reported under the new epoch.
+  * A producer that sees a new epoch forgets the shards it finished and its error count. Only one load is started, so this matters for a producer that joins late or part-way through.
   * Control ignores a report that belongs to another epoch.
   * **Records** in the UI is the sum of the records of the shards control has accepted as done from their owner. Each shard is counted once, when it first becomes done.
   * A retried shard, a resent report (lost answer) or a shard handed to another task cannot count twice. The progress moves a shard at a time.

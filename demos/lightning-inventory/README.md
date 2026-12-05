@@ -20,7 +20,9 @@ It is a [Launchpad](../launchpad/README.md) demo. Launch it from Launchpad and o
 
 0. Press **Narrate** in the top bar for a guided tour of all this. It starts only when you press it.
 1. Wait for **Table: Active** in the top bar. Terraform creates the table during the launch. It can take a few minutes more to become active.
-2. **Catalogue**: choose its size, then **Load catalogue**.
+2. **Catalogue**: choose its size, then press **Initialise**. This loads the catalogue and runs once.
+   - An admin does this before publishing the instance in Launchpad, so members find it ready. Nothing runs until a person presses it.
+   - After it has started, the button is gone and the panel shows the progress, then **Loaded**.
    - The default and the maximum are 1,000,000 SKUs at 2,000 locations (stores), each SKU stocked at about 10 of them: some 10 million positions, loaded in about 7 minutes.
    - Set fewer SKUs or locations (for example 100 SKUs at 5 locations, 288 positions) and click **Apply**. The panel shows how many positions that makes.
    - At the default density a SKU is stocked at 1 to 19 locations (mean 10), and never at more than the catalogue has.
