@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"log/slog"
+	"math"
 	"os"
+	"sort"
 	"strconv"
 	"testing"
 	"time"
@@ -175,5 +177,119 @@ func TestMySQLSinkGivesUpOnAStatementThatIsStuck(t *testing.T) {
 	release()
 	if err := sink.ReserveIDs(ctx, PatientIDBase+2, AppointmentIDBase+2, VisitIDBase+2); err != nil {
 		t.Fatalf("without the lock: %v", err)
+	}
+}
+
+// TestDemoPracticeBaselineInMySQL measures the demo practice's Tuesday-morning confirmation rate
+// the way the page that looks for an abnormal day does, in SQL on the loaded rows, not on the
+// generator's own structs: CONFIRMED over the appointments that are not CANCELLED_BY_PATIENT, per
+// Tuesday and half hour (09:00 and 09:30, the stored clock being UTC).
+func TestDemoPracticeBaselineInMySQL(t *testing.T) {
+	pw := os.Getenv("PIMS_TEST_MYSQL_ROOT_PASSWORD")
+	if pw == "" {
+		t.Skip("set PIMS_TEST_MYSQL_ROOT_PASSWORD to run")
+	}
+	port := 33306
+	if p := os.Getenv("PIMS_TEST_MYSQL_PORT"); p != "" {
+		var err error
+		if port, err = strconv.Atoi(p); err != nil {
+			t.Fatalf("PIMS_TEST_MYSQL_PORT=%q is not a port", p)
+		}
+	}
+	ctx := context.Background()
+	log := slog.New(slog.DiscardHandler)
+	db, err := schema.Open(ctx, schema.Conn{Host: "127.0.0.1", Port: port, User: "root", Password: pw}, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := schema.Install(ctx, db, "dbz", log); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{Seed: 23, SimStart: time.Date(2013, 1, 1, 0, 0, 0, 0, time.UTC), Years: 2, TotalPatients: 5000, InitialPatients: 1500}
+	plan, err := Count(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clean := func() {
+		for _, c := range []struct {
+			table string
+			n     int64
+		}{{"visits", plan.Visits}, {"appointments", plan.Appointments}, {"patients", plan.Patients}} {
+			if _, err := db.ExecContext(ctx, `DELETE FROM `+c.table+` WHERE id > ? AND id <= ?`, PatientIDBase, PatientIDBase+c.n); err != nil {
+				t.Errorf("clean up: %v", err)
+			}
+		}
+	}
+	clean()
+	t.Cleanup(clean)
+	if _, err := Run(ctx, Options{Config: cfg, Sink: NewMySQL(db)}); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, err := db.QueryContext(ctx, `SELECT DATE_FORMAT(scheduled_at, '%Y-%m-%d'), FLOOR(MINUTE(scheduled_at) / 30), COUNT(*),
+		SUM(confirmation_status = 'CONFIRMED') / COUNT(*)
+		FROM appointments
+		WHERE id > ? AND id <= ? AND practice_id = ? AND DAYOFWEEK(scheduled_at) = 3 AND HOUR(scheduled_at) = 9
+		  AND confirmation_status != 'CANCELLED_BY_PATIENT'
+		GROUP BY 1, 2`, AppointmentIDBase, AppointmentIDBase+plan.Appointments, DemoPracticeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	type block struct {
+		n    int
+		rate float64
+	}
+	byDate := map[string][]block{}
+	for rows.Next() {
+		var date string
+		var half, n int
+		var rate float64
+		if err := rows.Scan(&date, &half, &n, &rate); err != nil {
+			t.Fatal(err)
+		}
+		byDate[date] = append(byDate[date], block{n, rate})
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	bad := map[string]bool{}
+	for _, b := range plan.BadDays {
+		if b.Kind == kindOutage && b.PracticeID == DemoPracticeID {
+			bad[b.Date.Format(time.DateOnly)] = true
+		}
+	}
+	if len(bad) == 0 {
+		t.Fatal("the plan has no bad Tuesday for the demo practice")
+	}
+	var ordinary []float64
+	var badSeen, badLow int
+	for date, blocks := range byDate {
+		for _, b := range blocks {
+			if bad[date] {
+				if b.n >= 6 { // enough appointments for a rate to mean something
+					badSeen++
+					if b.rate < 0.5 {
+						badLow++
+					}
+				}
+			} else if b.n >= 8 {
+				ordinary = append(ordinary, b.rate)
+			}
+		}
+	}
+	if badSeen == 0 || badLow != badSeen {
+		t.Errorf("the demo practice's bad Tuesday has %d measurable blocks, %d of them below 50%%: want some, all well under 78%%", badSeen, badLow)
+	}
+	if len(ordinary) < 100 {
+		t.Fatalf("only %d measurable ordinary blocks: the baseline is too thin to say anything", len(ordinary))
+	}
+	sort.Float64s(ordinary)
+	if m := ordinary[len(ordinary)/2]; math.Abs(m-DemoConfirmRate) > 0.03 {
+		t.Errorf("median ordinary block %.3f, want 0.78", m)
+	}
+	if ordinary[0] < DemoConfirmRate-0.2 {
+		t.Errorf("an ordinary block confirmed %.2f: it should be indistinguishable from the baseline", ordinary[0])
 	}
 }
