@@ -70,6 +70,12 @@ type fixture struct {
 	demoAvg   float64
 	firstDay  time.Time
 	practices int
+	// dir and typ are where the tables are and the timestamp type they use; pool and practice are the
+	// registered patients and their practices, which the scenario's day is booked from.
+	dir, typ string
+	ex       localExec
+	pool     []int64
+	practice map[int64]int64
 }
 
 var (
@@ -114,12 +120,16 @@ func newFixture(t *testing.T, typ string) *fixture {
 	}
 	appts := [][]string{}
 	pats := [][]string{}
+	var pool []int64
+	practice := map[int64]int64{}
 	for {
 		m, ok := g.Next(true)
 		if !ok {
 			break
 		}
 		for _, p := range m.Patients {
+			pool = append(pool, p.ID)
+			practice[p.ID] = p.PracticeID
 			pats = append(pats, []string{fmt.Sprint(p.ID), fmt.Sprint(p.PracticeID), p.FirstName, p.LastName, p.Phone})
 		}
 		for _, a := range m.Appointments {
@@ -150,7 +160,7 @@ COPY practices FROM '%[2]s/practices.csv' (HEADER false);
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &fixture{runner: r, firstDay: g.First()}
+	f := &fixture{runner: r, firstDay: g.First(), dir: dir, typ: typ, ex: ex, pool: pool, practice: practice}
 	for _, b := range g.BadDays() {
 		if b.Kind == "reminder outage" && b.PracticeID == history.DemoPracticeID {
 			f.badTue = b.Date

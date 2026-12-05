@@ -681,7 +681,10 @@ weekday's history, every few seconds, by one SQL query over the Iceberg tables.
   `AnomalyEvery` after a check that took long.
 * **Comparing at one time of day** is what makes the check honest: at 08:05 a normal morning has not
   yet been answered either, so only a morning whose batch never went falls below 0.6 of it. The first flag on
-  the demo day comes at about 08:05 as-of (08:23 on the clock, at speed 6, with the lag).
+  the demo day comes at about 08:05 as-of (08:23 on the clock, at speed 6, with the lag). The tests run the
+  scenario's own day through the SQL over the generator's history (six seeds, both timestamp types): with the
+  failure the first flag is as of 08:00 to 08:10, on the 9:00 and 9:30 blocks of the demo practice alone;
+  without it nothing flags at any time from 07:30 to 13:00.
 * **The report** (`anomaly.Report`, JSON):
 
 | Field | Meaning |
