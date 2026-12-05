@@ -540,8 +540,12 @@ signed-in operator can write.
 
 A patient the console registers belongs to the first practice. An appointment is at its
 provider's practice, and changing the provider moves it. A booking is a `FOLLOW_UP` and
-`PENDING`, and a cancellation writes the status and nothing else, so it leaves
-`confirmation_status` alone (the simulator's own cancellation sets it).
+`PENDING`. A cancellation sets `status` to `CANCELLED` and `confirmation_status` to
+`CANCELLED_BY_PATIENT`, the same two columns the simulator's cancellation writes. A query
+on the confirmation rate leaves out `CANCELLED_BY_PATIENT`, so a console cancellation that
+kept `PENDING` would count as an unanswered reminder and pull the rate down. Changing an
+appointment's start or provider sets it back to `PENDING` and clears `reminder_sent_at` and
+`confirmed_at`, because an answer belongs to the time and the provider it was given for.
 
 All patient data is made up. The console says so, and the fake phone numbers
 are from 555-0100 to 555-0199, which are reserved for fiction. Everything saved
@@ -575,7 +579,7 @@ the backstop.
 | No double-booked provider | No overlap with a scheduled, checked-in or completed appointment. A cancelled or no-show appointment frees the time but keeps its exact start through `uq_appointments_provider_slot`, so that start is refused with a message that says why. |
 | Clinic hours | Weekdays 08:00 to 17:00 UTC, in 15-minute slots, ending by 17:00. Length is 15, 30, 45 or 60 minutes. The provider comes from the roster, and the department follows from it. |
 | Booking window | Not in the past and at most 2 years ahead. Checked when the time changes, so an old appointment can still have its reason edited or be cancelled. |
-| What can change | Only a `SCHEDULED` appointment. After check-in the appointment follows the visit, which the simulator owns. The one status change is cancelling. A cancellation writes the status and nothing else. |
+| What can change | Only a `SCHEDULED` appointment. After check-in the appointment follows the visit, which the simulator owns. The one status change is cancelling. A cancellation sets the status and `confirmation_status` (`CANCELLED_BY_PATIENT`), as the simulator's does. |
 
 Appointment times travel as `YYYY-MM-DDTHH:MM` on the clinic clock (UTC).
 

@@ -627,8 +627,8 @@ func TestAppointmentsFollowTheirProvidersPractice(t *testing.T) {
 	if err := f.db.QueryRow(`SELECT confirmation_status FROM appointments WHERE id = ?`, a.ID).Scan(&conf); err != nil {
 		t.Fatal(err)
 	}
-	if conf != sim.ConfirmationPending {
-		t.Errorf("a console cancellation set the confirmation to %s: it writes the status and nothing else", conf)
+	if conf != sim.ConfirmationCancelledByPatient {
+		t.Errorf("a console cancellation set the confirmation to %s, want the simulator's CANCELLED_BY_PATIENT", conf)
 	}
 }
 

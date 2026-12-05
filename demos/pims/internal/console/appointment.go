@@ -372,7 +372,10 @@ func (m *MySQL) changeAppointment(ctx context.Context, id int64, b booking, canc
 	}
 
 	if cancel {
-		_, err = tx.ExecContext(ctx, `UPDATE appointments SET status = ? WHERE id = ?`, sim.StatusCancelled, id)
+		// The same two columns as the simulator's CancelAppointment, so a query on the
+		// confirmation rate counts a console cancellation like any other.
+		_, err = tx.ExecContext(ctx, `UPDATE appointments SET status = ?, confirmation_status = ? WHERE id = ?`,
+			sim.StatusCancelled, sim.ConfirmationCancelledByPatient, id)
 	} else {
 		cur.duration = time.Duration(minutes) * time.Minute
 		sameStart := b.start.Equal(cur.start)
