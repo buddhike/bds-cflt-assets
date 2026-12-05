@@ -653,3 +653,54 @@ func TestASimulationIsRefusedWhileTheHistoryIsPartWrittenAndStartsOnceItIsDone(t
 		t.Fatalf("start after the history is done = %v %v", started, err)
 	}
 }
+
+// stopInTheBackground runs a stop and returns what it answers.
+func stopInTheBackground(p *Pipeline) chan bool {
+	out := make(chan bool, 1)
+	go func() { was, _ := p.StopSimulation(); out <- was }()
+	return out
+}
+
+func TestAStopThatCameBeforeTheLoadWasInstalledStillEndsIt(t *testing.T) {
+	old := stopLockWait
+	stopLockWait = 5 * time.Second
+	t.Cleanup(func() { stopLockWait = old })
+
+	for _, stage := range []string{"locked", "claimed"} {
+		t.Run(stage, func(t *testing.T) {
+			r, _ := newInitRig(t, "g1", nil, func(s *loadSink) { s.gate = make(chan struct{}) })
+			var stopped chan bool
+			r.p.initHook = func(at string) {
+				if at != stage {
+					return
+				}
+				// The stop looks for a load while this start has none to show it, then waits for simMu.
+				stopped = stopInTheBackground(r.p)
+				time.Sleep(150 * time.Millisecond)
+			}
+			err := r.p.StartInit(context.Background())
+			if err != nil && !errors.Is(err, ErrStartCancelled) {
+				t.Fatalf("start: %v", err)
+			}
+			select {
+			case was := <-stopped:
+				if !was {
+					t.Error("the stop said it stopped nothing")
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the stop did not return")
+			}
+			// Whatever the start did, no load runs on, and the claim can be resumed.
+			if r.p.initActive() {
+				t.Fatal("a load is still running after the stop")
+			}
+			if st := r.p.InitState(); st.Status == InitLoading {
+				t.Fatalf("state = %+v", st)
+			}
+			rec, _ := r.state.InitRecord(context.Background())
+			if rec.Status == simstate.InitLoading {
+				t.Fatalf("the claim was left loading: %+v", rec)
+			}
+		})
+	}
+}

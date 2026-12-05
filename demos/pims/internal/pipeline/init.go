@@ -259,6 +259,7 @@ func (p *Pipeline) initActive() bool {
 func (p *Pipeline) StartInit(ctx context.Context) error {
 	p.simMu.Lock()
 	defer p.simMu.Unlock()
+	p.initStage("locked")
 	s, err := p.simulator()
 	if err != nil {
 		return err
@@ -338,12 +339,22 @@ func (p *Pipeline) StartInit(ctx context.Context) error {
 	}
 	runCtx, cancel := context.WithCancel(context.Background())
 	run := &initRun{cancel: cancel, done: make(chan struct{})}
+	p.initStage("claimed")
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
 		cancel()
 		p.releaseInit(next)
 		return ErrClosed
+	}
+	// A stop that came after the claim was written, and looked for a load before this one was
+	// installed, found none: it cancelled this start's context, so look at that under the same
+	// lock that installs the load, and begin nothing.
+	if cctx.Err() != nil {
+		p.mu.Unlock()
+		cancel()
+		p.releaseInit(next)
+		return ErrStartCancelled
 	}
 	p.init.rec, p.init.loaded, p.init.run = next, true, run
 	p.init.failed, p.init.stopped = false, false
@@ -354,6 +365,13 @@ func (p *Pipeline) StartInit(ctx context.Context) error {
 	p.emitInit(EventInitProgress)
 	go p.loadHistory(runCtx, run, store, sink, next)
 	return nil
+}
+
+// initStage is a test's way to stop the start at a point; nil in the running program.
+func (p *Pipeline) initStage(stage string) {
+	if p.initHook != nil {
+		p.initHook(stage)
+	}
 }
 
 // ErrInitDatabase is returned when the clinic's database did not answer before the load began.

@@ -189,6 +189,7 @@ type Pipeline struct {
 
 	// The Initialise step (init.go). All guarded by mu.
 	init       initState
+	initHook   func(stage string) // for tests: called at points of StartInit
 	onInit     func(InitEvent)
 	sink       history.Sink
 	generation string
@@ -659,6 +660,10 @@ func (p *Pipeline) StopSimulation() (bool, error) {
 		// now, and may have started the engine: stop it too.
 		was = was || s.Stats().Running
 		s.Stop()
+		// A load whose start had not installed it when the first look was made is in by now.
+		if p.stopInit(initStopWait) {
+			was = true
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
 	defer cancel()
