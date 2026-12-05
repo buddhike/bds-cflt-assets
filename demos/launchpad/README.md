@@ -136,7 +136,7 @@ There are two roles.
    - **Open** goes to a link that expires 24 hours after you click it. Click again for a new one. A demo launched before this release keeps its old link, which does not expire, until an update brings it to a version that supports expiring links.
    - A link that has been opened keeps working for its 24 hours, and so does the demo's session cookie, after the admin denies the person who opened it. The deny stops them being given new links at once.
    - A demo can run more than once. **Launch another** adds an instance, with an optional name to tell it from the others.
-   - Publishing needs a running instance. An update keeps an instance published. A tear down hides it from users at once.
+   - Publishing needs a running instance. An update keeps an instance published. A tear down request hides it from users at once. If the tear down fails, it stays hidden, because publishing needs a running instance and a failed tear down can only be retried.
    - A demo that needs setup, such as loading data, may have its own **Initialise** button. The admin presses it in the demo, once, before publishing.
    - A user who already holds an open link keeps access for up to 24 hours after an unpublish.
    - An instance that was running before this release is unpublished. Publish it to show it to users again.

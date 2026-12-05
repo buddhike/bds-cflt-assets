@@ -538,7 +538,10 @@ admin sees it, so the admin can prepare it. Published means members see and open
   is already published, and it leaves `updatedAt` alone.
 * `POST .../unpublish` is for the admin and works in any status, and any number of times.
 * An update keeps the flag, and so do a failed update and a retry. A teardown request clears it, so members stop
-  seeing the instance at once. A launch creates the item, so a new instance starts unpublished.
+  seeing the instance at once. If the teardown then fails (`teardown_failed`), the instance stays hidden from
+  members. Publish needs `running`, and from `teardown_failed` the only way forward is to retry the teardown, because
+  an update needs `running` or `update_failed`. So the instance stays hidden until the teardown succeeds and it is gone. A launch creates the item, so a new instance starts unpublished.
+* Unpublishing an instance that is not published changes nothing and counts nothing.
 * The demos cannot tell the admin from a member, because an access link carries no role. The gate is Launchpad's
   alone: it hides the instance and refuses `/open`. A member who holds a signed link or a cookie keeps access for
   up to 24 hours after an unpublish.
