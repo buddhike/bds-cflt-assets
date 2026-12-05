@@ -53,8 +53,12 @@ func (nopStore) UpdatePatientContact(context.Context, int64, sim.ContactChange) 
 func (nopStore) InsertAppointment(context.Context, sim.Appointment) (int64, error) {
 	return 1, nil
 }
-func (nopStore) SetAppointmentStatus(context.Context, int64, string) error { return nil }
-func (nopStore) CheckIn(context.Context, sim.Visit) (int64, error)         { return 1, nil }
+func (nopStore) EnsurePractice(context.Context, sim.Practice) (bool, error) { return true, nil }
+func (nopStore) CancelAppointment(context.Context, int64) error             { return nil }
+func (nopStore) SendReminder(context.Context, int64, time.Time) error       { return nil }
+func (nopStore) ConfirmAppointment(context.Context, int64, time.Time) error { return nil }
+func (nopStore) SetAppointmentStatus(context.Context, int64, string) error  { return nil }
+func (nopStore) CheckIn(context.Context, sim.Visit) (int64, error)          { return 1, nil }
 func (nopStore) CompleteVisit(context.Context, sim.Visit, time.Time, string) error {
 	return nil
 }
@@ -129,7 +133,7 @@ func TestSetupRunsStepsInOrder(t *testing.T) {
 	if p.SimStats().Running {
 		t.Fatal("the simulator must be off once setup is done")
 	}
-	if got := stepDetail(p, StepSeed); got != "1 patient, 1 appointment, 1 visit" {
+	if got := stepDetail(p, StepSeed); got != "1 practice, 1 patient, 1 appointment, 1 visit" {
 		t.Errorf("seed step detail = %q", got)
 	}
 	latencyResults.Wait() // the monitor polls immediately
@@ -141,6 +145,7 @@ type tableStore struct {
 	nopStore
 	mu                     sync.Mutex
 	patients, appts, visit int
+	practice               bool
 	// failWrites makes every write fail, as a stopped MySQL does.
 	failWrites atomic.Bool
 	// failLoad makes Load fail, so a start cannot begin.
@@ -176,6 +181,15 @@ func (t *tableStore) Load(ctx context.Context, _ time.Time) (sim.Snapshot, error
 		snap.Latest = time.Now()
 	}
 	return snap, nil
+}
+
+// EnsurePractice adds the first practice, as the seed's patient needs one.
+func (t *tableStore) EnsurePractice(context.Context, sim.Practice) (bool, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	first := !t.practice
+	t.practice = true
+	return first, nil
 }
 
 func (t *tableStore) InsertPatient(context.Context, sim.Patient) (int64, error) {

@@ -14,6 +14,25 @@ const (
 	StatusNoShow    = "NO_SHOW"
 )
 
+// Appointment types, matching the schema's CHECK constraint.
+const (
+	TypeNewPatient = "NEW_PATIENT"
+	TypeFollowUp   = "FOLLOW_UP"
+	TypeAnnual     = "ANNUAL"
+	TypeUrgent     = "URGENT"
+	TypeTelehealth = "TELEHEALTH"
+)
+
+// Confirmation statuses, matching the schema's CHECK constraint.
+const (
+	ConfirmationPending            = "PENDING"
+	ConfirmationConfirmed          = "CONFIRMED"
+	ConfirmationCancelledByPatient = "CANCELLED_BY_PATIENT"
+)
+
+// reminderLead is how far ahead of an appointment its reminder goes out.
+const reminderLead = 48 * time.Hour
+
 // Visit types, matching the schema's CHECK constraint.
 const (
 	VisitScheduled = "SCHEDULED"
@@ -23,6 +42,8 @@ const (
 
 // Patient is a new registration.
 type Patient struct {
+	// PracticeID is the practice the patient registers at; zero means DefaultPracticeID.
+	PracticeID  int64
 	MRN         string
 	FirstName   string
 	LastName    string
@@ -49,17 +70,25 @@ type ContactChange struct {
 type Appointment struct {
 	ID          int64
 	PatientID   int64
+	PracticeID  int64
 	Provider    string
 	Department  string
 	ScheduledAt time.Time
 	Duration    time.Duration
 	Reason      string
+	Type        string
+	// ReminderSentAt and ConfirmedAt are on the simulator's clock, zero until they happen.
+	ReminderSentAt time.Time
+	// Confirmation is a Confirmation* value; empty means pending.
+	Confirmation string
+	ConfirmedAt  time.Time
 }
 
 // Visit is a patient in the clinic, with or without an appointment.
 type Visit struct {
 	ID            int64
 	PatientID     int64
+	PracticeID    int64
 	AppointmentID *int64
 	Type          string
 	Provider      string
@@ -73,6 +102,11 @@ type Visit struct {
 // Snapshot is the state needed to resume a simulation from the database.
 type Snapshot struct {
 	Patients []int64
+	// PatientPractices is the practice of each patient; one missing from it is at
+	// DefaultPracticeID.
+	PatientPractices map[int64]int64
+	// Practices are the ids of the practices already in the database.
+	Practices []int64
 	// Booked holds every appointment on or after the snapshot date, in any
 	// status, so the per-day and per-slot rules stay correct on resume.
 	Booked []Appointment
@@ -93,6 +127,10 @@ type model struct {
 	now time.Time
 
 	patients []int64
+	// practiceOf is each patient's practice, when it is not DefaultPracticeID.
+	practiceOf map[int64]int64
+	// practices are the practices known to be in the database.
+	practices map[int64]bool
 	// patientDays[patient][day] is set when the patient has an appointment
 	// that day. A patient cannot have more than one appointment per day.
 	patientDays map[int64]map[string]bool
@@ -113,6 +151,8 @@ type model struct {
 func newModel(now time.Time) *model {
 	return &model{
 		now:           nextOpen(now),
+		practiceOf:    make(map[int64]int64),
+		practices:     make(map[int64]bool),
 		patientDays:   make(map[int64]map[string]bool),
 		providerSlots: make(map[string]map[time.Time]bool),
 		busy:          make(map[int64]bool),
@@ -126,6 +166,14 @@ func (m *model) restore(s Snapshot) {
 		m.now = nextOpen(s.Latest)
 	}
 	m.patients = append(m.patients[:0], s.Patients...)
+	for id, pr := range s.PatientPractices {
+		if pr != DefaultPracticeID {
+			m.practiceOf[id] = pr
+		}
+	}
+	for _, id := range s.Practices {
+		m.practices[id] = true
+	}
 	m.mrnSeq = max(m.mrnSeq, s.MaxMRN)
 	for _, a := range s.Booked {
 		m.book(a)
@@ -257,15 +305,66 @@ func (m *model) finished() int {
 	return -1
 }
 
-// future returns the index of a random appointment that has not happened
-// yet, for cancellation, or -1.
-func (m *model) future(pick func(n int) int) int {
-	start, _ := slices.BinarySearchFunc(m.scheduled, m.now, func(x Appointment, t time.Time) int {
+// patientPractice is the practice a patient is registered at.
+func (m *model) patientPractice(id int64) int64 {
+	if pr, ok := m.practiceOf[id]; ok {
+		return pr
+	}
+	return DefaultPracticeID
+}
+
+// firstFuture is the index of the first scheduled appointment after now.
+func (m *model) firstFuture() int {
+	i, _ := slices.BinarySearchFunc(m.scheduled, m.now, func(x Appointment, t time.Time) int {
 		if x.ScheduledAt.After(t) {
 			return 1
 		}
 		return -1
 	})
+	return i
+}
+
+// remindable returns the index of the earliest appointment within reminderLead that has had
+// no reminder, or -1.
+func (m *model) remindable() int {
+	for i := m.firstFuture(); i < len(m.scheduled); i++ {
+		a := m.scheduled[i]
+		if a.ScheduledAt.Sub(m.now) > reminderLead {
+			return -1
+		}
+		if a.ReminderSentAt.IsZero() {
+			return i
+		}
+	}
+	return -1
+}
+
+// confirmable returns the index of the earliest appointment whose patient has been reminded,
+// has not answered, is going to confirm (fate says so, and how far into the wait) and whose
+// wait has run out, or -1. An appointment that can no longer be confirmed, because it has begun,
+// is skipped.
+func (m *model) confirmable(fate func(id int64) (bool, float64)) int {
+	for i := m.firstFuture(); i < len(m.scheduled); i++ {
+		a := m.scheduled[i]
+		if a.ReminderSentAt.IsZero() || (a.Confirmation != "" && a.Confirmation != ConfirmationPending) {
+			continue
+		}
+		yes, fraction := fate(a.ID)
+		if !yes {
+			continue
+		}
+		window := min(maxAnswerTime, a.ScheduledAt.Sub(a.ReminderSentAt))
+		if !a.ReminderSentAt.Add(time.Duration(fraction * float64(window))).After(m.now) {
+			return i
+		}
+	}
+	return -1
+}
+
+// future returns the index of a random appointment that has not happened
+// yet, for cancellation, or -1.
+func (m *model) future(pick func(n int) int) int {
+	start := m.firstFuture()
 	if start >= len(m.scheduled) {
 		return -1
 	}

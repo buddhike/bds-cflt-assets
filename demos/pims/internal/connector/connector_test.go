@@ -38,7 +38,7 @@ func TestConfigKeepsSecretsOutOfConfig(t *testing.T) {
 			t.Fatalf("%s must reference the secret via the env provider", k)
 		}
 	}
-	if cfg["table.include.list"] != "pims.patients,pims.appointments,pims.visits" {
+	if cfg["table.include.list"] != "pims.practices,pims.patients,pims.appointments,pims.visits" {
 		t.Fatalf("table.include.list = %q", cfg["table.include.list"])
 	}
 	if cfg["time.precision.mode"] != "connect" {

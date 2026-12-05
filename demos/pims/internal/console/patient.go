@@ -141,6 +141,10 @@ func (m *MySQL) CreatePatient(ctx context.Context, in PatientInput) (Patient, er
 		return Patient{}, err
 	}
 	defer m.mrnGate.release()
+	// A patient registered by hand belongs to the first practice.
+	if err := ensurePractice(ctx, m.db, sim.DefaultPracticeID); err != nil {
+		return Patient{}, err
+	}
 	// A duplicate means another writer took the number first; draw the next.
 	for range 3 {
 		mrn, err := m.nextMRN(ctx)
@@ -148,9 +152,9 @@ func (m *MySQL) CreatePatient(ctx context.Context, in PatientInput) (Patient, er
 			return Patient{}, err
 		}
 		res, err := m.db.ExecContext(ctx, `
-			INSERT INTO patients (mrn, first_name, last_name, date_of_birth, sex, phone, email, address_line, city, state, postcode)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			mrn, in.FirstName, in.LastName, in.DateOfBirth, in.Sex,
+			INSERT INTO patients (practice_id, mrn, first_name, last_name, date_of_birth, sex, phone, email, address_line, city, state, postcode)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			sim.DefaultPracticeID, mrn, in.FirstName, in.LastName, in.DateOfBirth, in.Sex,
 			nullString(in.Phone), nullString(in.Email), nullString(in.Address), nullString(in.City), nullString(in.State), nullString(in.Postcode))
 		if isDuplicate(err) {
 			continue

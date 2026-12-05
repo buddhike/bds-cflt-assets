@@ -61,8 +61,8 @@ func TestSeedAgainstMySQL(t *testing.T) {
 		}
 	}
 
-	count := func() [3]int {
-		var n [3]int
+	count := func() [4]int {
+		var n [4]int
 		for i, tbl := range schema.Tables {
 			if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+tbl).Scan(&n[i]); err != nil {
 				t.Fatal(err)
@@ -83,16 +83,19 @@ func TestSeedAgainstMySQL(t *testing.T) {
 		if _, err := db.ExecContext(ctx, "DELETE FROM patients"); err != nil {
 			t.Fatal(err)
 		}
+		if _, err := db.ExecContext(ctx, "DELETE FROM practices"); err != nil {
+			t.Fatal(err)
+		}
 		s := New(NewMySQLStore(db), log, uint64(i+1))
 		res, err := s.Seed(ctx)
 		if err != nil {
 			t.Fatalf("seed %d: %v", i, err)
 		}
-		if res != (SeedResult{Patients: 1, Appointments: 1, Visits: 1}) || count() != [3]int{1, 1, 1} {
+		if res != (SeedResult{Practices: 1, Patients: 1, Appointments: 1, Visits: 1}) || count() != [4]int{1, 1, 1, 1} {
 			t.Fatalf("seed %d: result %+v, rows %v", i, res, count())
 		}
 		again, err := s.Seed(ctx)
-		if err != nil || again.Total() != 0 || count() != [3]int{1, 1, 1} {
+		if err != nil || again.Total() != 0 || count() != [4]int{1, 1, 1, 1} {
 			t.Fatalf("seed %d, repeated: result %+v (%v), rows %v", i, again, err, count())
 		}
 	}

@@ -49,16 +49,30 @@ const (
 	KindCheckIn  Kind = "check_in"
 	KindWalkIn   Kind = "walk_in"
 	KindComplete Kind = "complete_visit"
+	// KindRemind sends the reminder of an appointment coming up, and KindConfirm is the
+	// patient answering it.
+	KindRemind  Kind = "send_reminder"
+	KindConfirm Kind = "confirm_appointment"
 )
 
 // Store persists simulated events. Implementations must return an error
 // wrapping ErrConflict for uniqueness violations.
 type Store interface {
 	Load(ctx context.Context, from time.Time) (Snapshot, error)
+	// EnsurePractice inserts the practice unless it is there, and says whether it did.
+	EnsurePractice(ctx context.Context, p Practice) (created bool, err error)
 	InsertPatient(ctx context.Context, p Patient) (int64, error)
 	UpdatePatientContact(ctx context.Context, id int64, c ContactChange) error
 	InsertAppointment(ctx context.Context, a Appointment) (int64, error)
 	SetAppointmentStatus(ctx context.Context, id int64, status string) error
+	// CancelAppointment is the patient cancelling: the appointment becomes CANCELLED and its
+	// confirmation CANCELLED_BY_PATIENT.
+	CancelAppointment(ctx context.Context, id int64) error
+	// SendReminder records the time a reminder went out, once, on a SCHEDULED appointment.
+	SendReminder(ctx context.Context, id int64, at time.Time) error
+	// ConfirmAppointment marks a SCHEDULED, PENDING appointment CONFIRMED at the time given.
+	// Both times are the simulator's clock, never the wall clock.
+	ConfirmAppointment(ctx context.Context, id int64, at time.Time) error
 	// CheckIn inserts the visit and, when it is for an appointment, marks
 	// the appointment CHECKED_IN in the same transaction.
 	CheckIn(ctx context.Context, v Visit) (int64, error)
@@ -99,6 +113,9 @@ type Simulator struct {
 	cancel  context.CancelFunc
 	done    chan struct{}
 	started bool
+	// practicesAdded counts practices written since the last Seed began, which tells
+	// Seed how many it wrote.
+	practicesAdded int
 }
 
 // New returns a Simulator. seed makes runs reproducible.
@@ -288,6 +305,10 @@ func (s *Simulator) step(ctx context.Context) (Kind, error) {
 		err = s.walkIn(ctx, m)
 	case KindComplete:
 		err = s.completeVisit(ctx, m)
+	case KindRemind:
+		err = s.sendReminder(ctx, m)
+	case KindConfirm:
+		err = s.confirmAppointment(ctx, m)
 	}
 	return kind, err
 }
@@ -322,6 +343,12 @@ func (s *Simulator) choose(m *model) Kind {
 	if len(m.scheduled) > 0 {
 		opts = append(opts, option{KindCancel, 0.4})
 	}
+	if m.remindable() >= 0 {
+		opts = append(opts, option{KindRemind, 8})
+	}
+	if m.confirmable(s.gen.fate) >= 0 {
+		opts = append(opts, option{KindConfirm, 8})
+	}
 
 	total := 0.0
 	for _, o := range opts {
@@ -338,19 +365,57 @@ func (s *Simulator) choose(m *model) Kind {
 }
 
 func (s *Simulator) register(ctx context.Context, m *model) error {
+	return s.registerAt(ctx, m, s.gen.practice())
+}
+
+// registerAt registers a new patient at a practice, adding the practice to the database
+// first if it is not there.
+func (s *Simulator) registerAt(ctx context.Context, m *model, practice int64) error {
+	if _, err := s.ensurePractice(ctx, m, practice); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	m.mrnSeq++
 	seq := m.mrnSeq
 	s.mu.Unlock()
 	p := s.gen.patient(m.now, seq)
+	p.PracticeID = practice
 	id, err := s.store.InsertPatient(ctx, p)
 	if err != nil {
 		return fmt.Errorf("register patient: %w", err)
 	}
 	s.mu.Lock()
 	m.patients = append(m.patients, id)
+	if practice != DefaultPracticeID {
+		m.practiceOf[id] = practice
+	}
 	s.mu.Unlock()
 	return nil
+}
+
+// ensurePractice makes sure a practice is in the database before a row refers to it, and
+// says whether it had to write it.
+func (s *Simulator) ensurePractice(ctx context.Context, m *model, id int64) (bool, error) {
+	if m.practices[id] {
+		return false, nil
+	}
+	pr, ok := practiceByID(id)
+	if !ok {
+		return false, fmt.Errorf("practice %d is not on the roster", id)
+	}
+	created, err := s.store.EnsurePractice(ctx, pr)
+	if err != nil {
+		return false, fmt.Errorf("add practice %d: %w", id, err)
+	}
+	s.mu.Lock()
+	m.practices[id] = true
+	s.mu.Unlock()
+	if created {
+		s.mu.Lock()
+		s.practicesAdded++
+		s.mu.Unlock()
+	}
+	return created, nil
 }
 
 func (s *Simulator) updatePatient(ctx context.Context, m *model) error {
@@ -366,19 +431,27 @@ func (s *Simulator) updatePatient(ctx context.Context, m *model) error {
 func (s *Simulator) bookAppointment(ctx context.Context, m *model) error {
 	for range 10 {
 		pid := m.patients[s.gen.rng.IntN(len(m.patients))]
-		prov := providers[s.gen.rng.IntN(len(providers))]
+		// Patients go to their own practice.
+		prov := s.gen.providerAt(m.patientPractice(pid))
 		dur := s.gen.appointmentDuration(prov.Department)
-		at := s.candidateSlot(m.now, dur)
+		typ := s.gen.appointmentType(prov.Department)
+		at := s.candidateSlot(m.now, dur, typ)
 		if !m.canBook(pid, prov.Name, at, dur) {
 			continue
 		}
+		if _, err := s.ensurePractice(ctx, m, prov.PracticeID); err != nil {
+			return err
+		}
 		a := Appointment{
-			PatientID:   pid,
-			Provider:    prov.Name,
-			Department:  prov.Department,
-			ScheduledAt: at,
-			Duration:    dur,
-			Reason:      s.gen.pick(appointmentReasons[prov.Department]),
+			PatientID:    pid,
+			PracticeID:   prov.PracticeID,
+			Provider:     prov.Name,
+			Department:   prov.Department,
+			ScheduledAt:  at,
+			Duration:     dur,
+			Reason:       s.gen.pick(appointmentReasons[prov.Department]),
+			Type:         typ,
+			Confirmation: ConfirmationPending,
 		}
 		id, err := s.store.InsertAppointment(ctx, a)
 		if err != nil {
@@ -395,10 +468,13 @@ func (s *Simulator) bookAppointment(ctx context.Context, m *model) error {
 }
 
 // candidateSlot picks a slot between later today and two weeks out,
-// favouring the next few days as real clinics do. The slot leaves room for
-// the appointment to finish by closing time.
-func (s *Simulator) candidateSlot(now time.Time, dur time.Duration) time.Time {
+// favouring the next few days as real clinics do, and today or tomorrow for an urgent
+// one. The slot leaves room for the appointment to finish by closing time.
+func (s *Simulator) candidateSlot(now time.Time, dur time.Duration, typ string) time.Time {
 	days := min(int(s.gen.rng.ExpFloat64()*3), 14)
+	if typ == TypeUrgent {
+		days = s.gen.rng.IntN(2)
+	}
 	day := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, days)
 	slots := int(((closeHour-openHour)*time.Hour - dur) / slot)
 	return day.Add(openHour*time.Hour + time.Duration(s.gen.rng.IntN(slots+1))*slot)
@@ -422,7 +498,7 @@ func (s *Simulator) cancelAppointment(ctx context.Context, m *model) error {
 		return nil
 	}
 	a := m.scheduled[i]
-	if err := s.store.SetAppointmentStatus(ctx, a.ID, StatusCancelled); err != nil {
+	if err := s.store.CancelAppointment(ctx, a.ID); err != nil {
 		s.forget(m, a.ID, err)
 		return fmt.Errorf("cancel appointment %d: %w", a.ID, err)
 	}
@@ -430,6 +506,44 @@ func (s *Simulator) cancelAppointment(ctx context.Context, m *model) error {
 	// the unique indexes.
 	s.mu.Lock()
 	m.removeScheduled(a.ID)
+	s.mu.Unlock()
+	return nil
+}
+
+// sendReminder records the reminder of the next appointment within two days.
+func (s *Simulator) sendReminder(ctx context.Context, m *model) error {
+	i := m.remindable()
+	if i < 0 {
+		return nil
+	}
+	a := m.scheduled[i]
+	at := m.now.Truncate(time.Second)
+	if err := s.store.SendReminder(ctx, a.ID, at); err != nil {
+		s.forget(m, a.ID, err)
+		return fmt.Errorf("send reminder for appointment %d: %w", a.ID, err)
+	}
+	s.mu.Lock()
+	m.scheduled[i].ReminderSentAt = at
+	s.mu.Unlock()
+	return nil
+}
+
+// confirmAppointment is a reminded patient answering yes. About confirmRate of them do, each
+// some minutes to hours after the reminder; the rest never answer.
+func (s *Simulator) confirmAppointment(ctx context.Context, m *model) error {
+	i := m.confirmable(s.gen.fate)
+	if i < 0 {
+		return nil
+	}
+	a := m.scheduled[i]
+	at := m.now.Truncate(time.Second)
+	if err := s.store.ConfirmAppointment(ctx, a.ID, at); err != nil {
+		s.forget(m, a.ID, err)
+		return fmt.Errorf("confirm appointment %d: %w", a.ID, err)
+	}
+	s.mu.Lock()
+	m.scheduled[i].Confirmation = ConfirmationConfirmed
+	m.scheduled[i].ConfirmedAt = at
 	s.mu.Unlock()
 	return nil
 }
@@ -459,6 +573,7 @@ func (s *Simulator) checkIn(ctx context.Context, m *model) error {
 	apptID := a.ID
 	v := Visit{
 		PatientID:     a.PatientID,
+		PracticeID:    a.PracticeID,
 		AppointmentID: &apptID,
 		Type:          VisitScheduled,
 		Provider:      a.Provider,
@@ -486,7 +601,9 @@ func (s *Simulator) walkIn(ctx context.Context, m *model) error {
 	if pid < 0 {
 		return nil
 	}
-	v := Visit{PatientID: pid, Type: VisitWalkIn, Provider: providers[s.gen.rng.IntN(3)].Name, Department: "General Practice", Reason: s.gen.pick(walkInReasons)}
+	practice := m.patientPractice(pid)
+	gp := s.gen.walkInProvider(practice)
+	v := Visit{PatientID: pid, PracticeID: practice, Type: VisitWalkIn, Provider: gp.Name, Department: gp.Department, Reason: s.gen.pick(walkInReasons)}
 	if s.gen.chance(0.2) {
 		v.Type, v.Provider, v.Department, v.Reason = VisitEmergency, emergencyProvider.Name, emergencyProvider.Department, s.gen.pick(emergencyReasons)
 	}

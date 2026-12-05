@@ -30,6 +30,10 @@ func (nopStore) Load(context.Context, time.Time) (sim.Snapshot, error)          
 func (nopStore) InsertPatient(context.Context, sim.Patient) (int64, error)            { return 1, nil }
 func (nopStore) UpdatePatientContact(context.Context, int64, sim.ContactChange) error { return nil }
 func (nopStore) InsertAppointment(context.Context, sim.Appointment) (int64, error)    { return 1, nil }
+func (nopStore) EnsurePractice(context.Context, sim.Practice) (bool, error)           { return false, nil }
+func (nopStore) CancelAppointment(context.Context, int64) error                       { return nil }
+func (nopStore) SendReminder(context.Context, int64, time.Time) error                 { return nil }
+func (nopStore) ConfirmAppointment(context.Context, int64, time.Time) error           { return nil }
 func (nopStore) SetAppointmentStatus(context.Context, int64, string) error            { return nil }
 func (nopStore) CheckIn(context.Context, sim.Visit) (int64, error)                    { return 1, nil }
 func (nopStore) CompleteVisit(context.Context, sim.Visit, time.Time, string) error    { return nil }

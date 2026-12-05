@@ -35,7 +35,7 @@ func Name(generation string) string { return NamePrefix + "-" + generation }
 func historyTopic(generation string) string { return "_pims-schema-history-" + generation }
 
 // TopicPrefix is Debezium's topic.prefix. A RegexRouter then strips it so
-// the topics are named after the tables (patients, visits, appointments).
+// the topics are named after the tables (practices, patients, visits, appointments).
 const TopicPrefix = "pims"
 
 // userAgent identifies PIMS to every HTTP API it calls.

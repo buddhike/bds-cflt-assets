@@ -2,6 +2,7 @@ package sim
 
 import (
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 )
@@ -10,6 +11,29 @@ import (
 type Provider struct {
 	Name       string `json:"name"`
 	Department string `json:"department"`
+	PracticeID int64  `json:"practiceId"`
+}
+
+// Practices returns the clinic group, in id order.
+func Practices() []Practice { return slices.Clone(practices) }
+
+func practiceByID(id int64) (Practice, bool) {
+	for _, p := range practices {
+		if p.ID == id {
+			return p, true
+		}
+	}
+	return Practice{}, false
+}
+
+// LookupProvider returns the bookable provider with that name.
+func LookupProvider(name string) (Provider, bool) {
+	for _, p := range providers {
+		if p.Name == name {
+			return Provider{Name: p.Name, Department: p.Department, PracticeID: p.PracticeID}, true
+		}
+	}
+	return Provider{}, false
 }
 
 // Providers returns the clinic's bookable providers. The Emergency desk is not
@@ -17,7 +41,7 @@ type Provider struct {
 func Providers() []Provider {
 	out := make([]Provider, len(providers))
 	for i, p := range providers {
-		out[i] = Provider{Name: p.Name, Department: p.Department}
+		out[i] = Provider{Name: p.Name, Department: p.Department, PracticeID: p.PracticeID}
 	}
 	return out
 }
@@ -74,7 +98,7 @@ func (f *Faker) Provider() Provider {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	p := providers[f.g.rng.IntN(len(providers))]
-	return Provider{Name: p.Name, Department: p.Department}
+	return Provider{Name: p.Name, Department: p.Department, PracticeID: p.PracticeID}
 }
 
 // Reason picks a reason for an appointment in department.

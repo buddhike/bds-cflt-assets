@@ -320,7 +320,7 @@ func (p *Pipeline) Setup(ctx context.Context, creds config.Credentials) error {
 			if err := p.attachStore(db); err != nil {
 				return "", err
 			}
-			return "patients, appointments, visits", nil
+			return "practices, patients, appointments, visits", nil
 		}},
 		{StepConnector, func() (string, error) { return "", p.deps.StartCDC(ctx, out, secrets) }},
 		{StepSeed, func() (string, error) {
@@ -462,7 +462,11 @@ func (p *Pipeline) seed(ctx context.Context) (string, error) {
 	case res.Total() == 0:
 		return "Every table already had a record", nil
 	}
-	return fmt.Sprintf("%d patient, %d appointment, %d visit", res.Patients, res.Appointments, res.Visits), nil
+	detail := fmt.Sprintf("%d patient, %d appointment, %d visit", res.Patients, res.Appointments, res.Visits)
+	if res.Practices > 0 {
+		detail = fmt.Sprintf("%d practice, ", res.Practices) + detail
+	}
+	return detail, nil
 }
 
 // StartSimulation starts generating events at rate events per second, and reports whether

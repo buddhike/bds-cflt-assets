@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"testing"
 	"time"
 )
@@ -22,8 +23,14 @@ func (l *loadingStore) Load(context.Context, time.Time) (Snapshot, error) {
 	defer l.mu.Unlock()
 	l.loads++
 	var snap Snapshot
-	for id := range l.patients {
+	snap.PatientPractices = map[int64]int64{}
+	for id := range l.practices {
+		snap.Practices = append(snap.Practices, id)
+	}
+	slices.Sort(snap.Practices)
+	for id, p := range l.patients {
 		snap.Patients = append(snap.Patients, id)
+		snap.PatientPractices[id] = p.PracticeID
 	}
 	for _, a := range l.appointments {
 		snap.Booked = append(snap.Booked, a.Appointment)
@@ -49,11 +56,11 @@ func TestSeedWritesExactlyOneRecordToEachTable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res != (SeedResult{Patients: 1, Appointments: 1, Visits: 1}) || res.Total() != 3 {
+	if res != (SeedResult{Practices: 1, Patients: 1, Appointments: 1, Visits: 1}) || res.Total() != 4 {
 		t.Fatalf("Seed = %+v", res)
 	}
-	if len(st.patients) != 1 || len(st.appointments) != 1 || len(st.visits) != 1 {
-		t.Fatalf("tables hold %d patients, %d appointments, %d visits", len(st.patients), len(st.appointments), len(st.visits))
+	if len(st.practices) != 1 || len(st.patients) != 1 || len(st.appointments) != 1 || len(st.visits) != 1 {
+		t.Fatalf("tables hold %d practices, %d patients, %d appointments, %d visits", len(st.practices), len(st.patients), len(st.appointments), len(st.visits))
 	}
 	// The appointment and the visit are the seeded patient's, and the appointment is still ahead.
 	var pid int64
@@ -61,8 +68,11 @@ func TestSeedWritesExactlyOneRecordToEachTable(t *testing.T) {
 		pid = id
 	}
 	for _, a := range st.appointments {
-		if a.PatientID != pid || a.Status != StatusScheduled {
+		if a.PatientID != pid || a.Status != StatusScheduled || a.Confirmation != ConfirmationPending || a.Type == "" || !a.ReminderSentAt.IsZero() {
 			t.Errorf("appointment %+v", a)
+		}
+		if _, ok := st.practices[a.PracticeID]; !ok || a.PracticeID != st.patients[pid].PracticeID {
+			t.Errorf("appointment %d is at practice %d, which is not the patient's, %d", a.ID, a.PracticeID, st.patients[pid].PracticeID)
 		}
 	}
 	for _, v := range st.visits {
@@ -107,7 +117,8 @@ func TestSeedingAgainstASeededClinicWritesNothing(t *testing.T) {
 func TestSeedFillsOnlyTheTablesThatAreEmpty(t *testing.T) {
 	// The console can register a patient while setup is still going.
 	st := &loadingStore{fakeStore: newFakeStore()}
-	pid, _ := st.InsertPatient(context.Background(), Patient{MRN: "MC000000001", FirstName: "A", LastName: "B", Sex: "F"})
+	_, _ = st.EnsurePractice(context.Background(), practices[2])
+	pid, _ := st.InsertPatient(context.Background(), Patient{PracticeID: practices[2].ID, MRN: "MC000000001", FirstName: "A", LastName: "B", Sex: "F"})
 	s := New(st, discard(), 7)
 	res, err := s.Seed(context.Background())
 	if err != nil {
@@ -116,10 +127,13 @@ func TestSeedFillsOnlyTheTablesThatAreEmpty(t *testing.T) {
 	if res != (SeedResult{Appointments: 1, Visits: 1}) {
 		t.Fatalf("Seed = %+v, want an appointment and a visit only", res)
 	}
-	if len(st.patients) != 1 {
-		t.Errorf("%d patients, want the one that was there", len(st.patients))
+	if len(st.patients) != 1 || len(st.practices) != 1 {
+		t.Errorf("%d patients and %d practices, want the ones that were there", len(st.patients), len(st.practices))
 	}
 	for _, a := range st.appointments {
+		if a.PracticeID != practices[2].ID {
+			t.Errorf("the appointment is at practice %d, not the patient's, %d", a.PracticeID, practices[2].ID)
+		}
 		if a.PatientID != pid {
 			t.Errorf("the appointment is for patient %d, not the only one, %d", a.PatientID, pid)
 		}
@@ -128,11 +142,14 @@ func TestSeedFillsOnlyTheTablesThatAreEmpty(t *testing.T) {
 
 func TestSeedReportsAFailedWriteAndLeavesTheSimulatorFree(t *testing.T) {
 	st := &loadingStore{fakeStore: newFakeStore()}
-	st.failAfter = 1 // the patient goes in, the appointment does not
+	st.failAfter = 2 // the practice and the patient go in, the appointment does not
 	s := New(st, discard(), 7)
 	res, err := s.Seed(context.Background())
 	if err == nil || res.Patients != 1 || res.Appointments != 0 {
 		t.Fatalf("Seed = %+v, %v", res, err)
+	}
+	if len(st.practices) != 1 || len(st.patients) != 1 {
+		t.Fatalf("%d practices and %d patients written", len(st.practices), len(st.patients))
 	}
 	st.failAfter = 0
 	// The next try finishes what is missing, and still writes a single record to each table.
@@ -290,7 +307,7 @@ func TestSeedTriesAgainWhenARaceIsLostAsTheSimulatorDoes(t *testing.T) {
 	st := &conflictingWrites{loadingStore: &loadingStore{fakeStore: newFakeStore()}, patient: 2, appointment: 2, visit: 2}
 	s := New(st, discard(), 7)
 	res, err := s.Seed(context.Background())
-	if err != nil || res != (SeedResult{Patients: 1, Appointments: 1, Visits: 1}) {
+	if err != nil || res != (SeedResult{Practices: 1, Patients: 1, Appointments: 1, Visits: 1}) {
 		t.Fatalf("Seed = %+v, %v: a console booking the same slot must not fail the step", res, err)
 	}
 	if len(st.patients) != 1 || len(st.appointments) != 1 || len(st.visits) != 1 {
@@ -315,5 +332,27 @@ func TestSeedGivesUpOnARaceThatIsLostEveryTime(t *testing.T) {
 	}
 	if st.appointment < 1000-seedAttempts {
 		t.Errorf("%d attempts: the retry is not bounded", 1000-st.appointment)
+	}
+}
+
+// A simulation that has run has filled the practices table. A seed after it, which only finds a
+// table empty if somebody emptied it, adds no practice of its own to the full roster.
+func TestSeedAddsNoPracticeWhenTheRosterIsThere(t *testing.T) {
+	st := &loadingStore{fakeStore: newFakeStore()}
+	for _, p := range practices {
+		_, _ = st.EnsurePractice(context.Background(), p)
+	}
+	s := New(st, discard(), 7)
+	res, err := s.Seed(context.Background())
+	if err != nil || res.Practices != 0 || res.Patients != 1 {
+		t.Fatalf("Seed = %+v, %v", res, err)
+	}
+	if len(st.practices) != len(practices) {
+		t.Errorf("%d practices, want the %d of the roster", len(st.practices), len(practices))
+	}
+	for _, p := range st.patients {
+		if p.PracticeID != practices[0].ID {
+			t.Errorf("the seeded patient is at practice %d, want the first existing one", p.PracticeID)
+		}
 	}
 }

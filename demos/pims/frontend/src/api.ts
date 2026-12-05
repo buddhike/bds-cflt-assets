@@ -103,6 +103,8 @@ export interface Patient extends PatientInput {
 export interface Provider {
   name: string;
   department: string;
+  /** The practice (`practices.id`) the provider works at. */
+  practiceId: number;
 }
 
 export type AppointmentStatus = 'SCHEDULED' | 'CHECKED_IN' | 'COMPLETED' | 'CANCELLED' | 'NO_SHOW';

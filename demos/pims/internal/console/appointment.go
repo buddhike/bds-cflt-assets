@@ -57,6 +57,7 @@ type Appointment struct {
 type booking struct {
 	provider   string
 	department string
+	practice   int64
 	start      time.Time
 	duration   time.Duration
 	reason     string
@@ -75,11 +76,11 @@ func (in AppointmentInput) clean() (booking, error) {
 	in.ScheduledAt = strings.TrimSpace(in.ScheduledAt)
 	in.Reason = strings.TrimSpace(in.Reason)
 
-	dept, ok := sim.DepartmentOf(in.Provider)
+	prov, ok := sim.LookupProvider(in.Provider)
 	if !ok {
 		p.add("provider must be one of the clinic's providers")
 	}
-	b.provider, b.department, b.reason = in.Provider, dept, in.Reason
+	b.provider, b.department, b.practice, b.reason = in.Provider, prov.Department, prov.PracticeID, in.Reason
 	p.text("reason", in.Reason, 255, false)
 
 	// The minutes are range-checked before they become a Duration, which a huge
@@ -295,10 +296,13 @@ func (m *MySQL) insertAppointment(ctx context.Context, patientID int64, b bookin
 	if err := checkSlot(ctx, m.db, patientID, b, existing{}); err != nil {
 		return 0, err
 	}
+	if err := ensurePractice(ctx, m.db, b.practice); err != nil {
+		return 0, err
+	}
 	res, err := m.db.ExecContext(ctx, `
-		INSERT INTO appointments (patient_id, provider, department, scheduled_at, appointment_date, duration_minutes, reason, status)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		patientID, b.provider, b.department, b.start, b.start.Format(time.DateOnly), int(b.duration/time.Minute), nullString(b.reason), sim.StatusScheduled)
+		INSERT INTO appointments (patient_id, practice_id, provider, department, scheduled_at, appointment_date, duration_minutes, reason, status)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		patientID, b.practice, b.provider, b.department, b.start, b.start.Format(time.DateOnly), int(b.duration/time.Minute), nullString(b.reason), sim.StatusScheduled)
 	if err != nil {
 		if c := bookingConflict(err); c != nil {
 			return 0, c
@@ -381,10 +385,14 @@ func (m *MySQL) changeAppointment(ctx context.Context, id int64, b booking, canc
 		if err := checkSlot(ctx, tx, patientID, b, ex); err != nil {
 			return err
 		}
+		if err = ensurePractice(ctx, tx, b.practice); err != nil {
+			return err
+		}
+		// The practice follows the provider.
 		_, err = tx.ExecContext(ctx, `
-			UPDATE appointments SET provider = ?, department = ?, scheduled_at = ?, appointment_date = ?, duration_minutes = ?, reason = ?
+			UPDATE appointments SET practice_id = ?, provider = ?, department = ?, scheduled_at = ?, appointment_date = ?, duration_minutes = ?, reason = ?
 			WHERE id = ?`,
-			b.provider, b.department, b.start, b.start.Format(time.DateOnly), int(b.duration/time.Minute), nullString(b.reason), id)
+			b.practice, b.provider, b.department, b.start, b.start.Format(time.DateOnly), int(b.duration/time.Minute), nullString(b.reason), id)
 	}
 	if err != nil {
 		if c := bookingConflict(err); c != nil {
@@ -429,4 +437,18 @@ func scanAppointment(row scanner) (Appointment, error) {
 	}
 	a.ScheduledAt = at.Format(timeLayout)
 	return a, nil
+}
+
+// ensurePractice writes the practice a row is about to name, if it is not there yet: the
+// simulator adds a practice only when it needs one, and the console can be used first.
+func ensurePractice(ctx context.Context, db sim.Execer, id int64) error {
+	for _, p := range sim.Practices() {
+		if p.ID == id {
+			if _, err := sim.EnsurePractice(ctx, db, p); err != nil {
+				return fmt.Errorf("add practice %d: %w", id, err)
+			}
+			return nil
+		}
+	}
+	return fmt.Errorf("practice %d is not on the roster", id)
 }

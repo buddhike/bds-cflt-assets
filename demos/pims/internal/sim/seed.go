@@ -9,16 +9,20 @@ import (
 
 // SeedResult says what Seed wrote.
 type SeedResult struct {
+	// Practices is how many practices Seed added: the one its first patient registers at,
+	// when the table was empty, and none otherwise.
+	Practices    int
 	Patients     int
 	Appointments int
 	Visits       int
 }
 
 // Total is how many records Seed wrote.
-func (r SeedResult) Total() int { return r.Patients + r.Appointments + r.Visits }
+func (r SeedResult) Total() int { return r.Practices + r.Patients + r.Appointments + r.Visits }
 
 // Seed writes one record to each table that has none: a patient, an appointment and a
-// visit. Debezium registers a topic's schema with the topic's first record, and Tableflow
+// visit, and the practice the patient belongs to when there is none (the table is not
+// otherwise filled until a simulation starts). Debezium registers a topic's schema with the topic's first record, and Tableflow
 // cannot be enabled before the schemas exist. Seed is that first record and nothing more.
 //
 // It is not a simulation: it uses the generator and the model so the records are as
@@ -47,12 +51,21 @@ func (s *Simulator) Seed(ctx context.Context) (SeedResult, error) {
 		return SeedResult{}, fmt.Errorf("load the clinic: %w", err)
 	}
 	m.restore(snap)
+	s.mu.Lock()
+	s.practicesAdded = 0
+	s.mu.Unlock()
 
 	var res SeedResult
 	// The tables with something in them are told by what Load reads: every patient, every
 	// appointment from today on or awaiting a visit, and the time of the latest visit.
 	if len(snap.Patients) == 0 {
-		if err := s.once(ctx, m, s.register, func() bool { return len(m.patients) > 0 }); err != nil {
+		// Register at a practice that exists, so the seed adds none beside the first.
+		practice := DefaultPracticeID
+		if len(snap.Practices) > 0 {
+			practice = snap.Practices[0]
+		}
+		register := func(ctx context.Context, m *model) error { return s.registerAt(ctx, m, practice) }
+		if err := s.once(ctx, m, register, func() bool { return len(m.patients) > 0 }); err != nil {
 			return res, fmt.Errorf("seed a patient: %w", err)
 		}
 		res.Patients = 1
@@ -69,7 +82,10 @@ func (s *Simulator) Seed(ctx context.Context) (SeedResult, error) {
 		}
 		res.Visits = 1
 	}
-	s.log.Info("Seeded the tables", "patients", res.Patients, "appointments", res.Appointments, "visits", res.Visits)
+	s.mu.Lock()
+	res.Practices = s.practicesAdded
+	s.mu.Unlock()
+	s.log.Info("Seeded the tables", "practices", res.Practices, "patients", res.Patients, "appointments", res.Appointments, "visits", res.Visits)
 	return res, nil
 }
 

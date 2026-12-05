@@ -136,8 +136,8 @@ func TestAppointmentsMustBeInTheFutureButNotTooFarAhead(t *testing.T) {
 
 	// An old appointment that was left scheduled can still be cancelled, and its reason
 	// edited: only moving it to a time is held to the window.
-	res, err := f.db.Exec(`INSERT INTO appointments (patient_id, provider, department, scheduled_at, appointment_date, duration_minutes, reason, status)
-		VALUES (?, ?, 'General Practice', ?, ?, 15, 'Old', 'SCHEDULED')`, p.ID, sim.Providers()[0].Name, past.Format(time.DateOnly)+" 09:00:00", past.Format(time.DateOnly))
+	res, err := f.db.Exec(`INSERT INTO appointments (patient_id, practice_id, provider, department, scheduled_at, appointment_date, duration_minutes, reason, status)
+		VALUES (?, 1, ?, 'General Practice', ?, ?, 15, 'Old', 'SCHEDULED')`, p.ID, sim.Providers()[0].Name, past.Format(time.DateOnly)+" 09:00:00", past.Format(time.DateOnly))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -353,8 +353,8 @@ func TestEditingTheReasonOfAnOverlappedAppointment(t *testing.T) {
 	a := f.book(f.createPatient(validPatient()), withLength(at(0, "10:00"), 30))
 	// Another writer's booking inside it, which the console's own checks would have refused.
 	other := f.createPatient(validPatient())
-	if _, err := f.db.Exec(`INSERT INTO appointments (patient_id, provider, department, scheduled_at, appointment_date, duration_minutes, status)
-		VALUES (?, ?, ?, ?, ?, 15, 'SCHEDULED')`, other.ID, sim.Providers()[0].Name, sim.Providers()[0].Department, testDay+" 10:15:00", testDay); err != nil {
+	if _, err := f.db.Exec(`INSERT INTO appointments (patient_id, practice_id, provider, department, scheduled_at, appointment_date, duration_minutes, status)
+		VALUES (?, 1, ?, ?, ?, ?, 15, 'SCHEDULED')`, other.ID, sim.Providers()[0].Name, sim.Providers()[0].Department, testDay+" 10:15:00", testDay); err != nil {
 		t.Fatal(err)
 	}
 
@@ -564,12 +564,70 @@ func TestCheckSlotRefusesAStartACancelledAppointmentHolds(t *testing.T) {
 	prov := sim.Providers()[0]
 	day := weekdayFrom(time.Now().UTC().AddDate(0, 0, 1))
 	held := day + " 09:00:00"
-	if _, err := f.db.Exec(`INSERT INTO appointments (patient_id, provider, department, scheduled_at, appointment_date, duration_minutes, status)
-		VALUES (?, ?, ?, ?, ?, 15, 'CANCELLED')`, f.createPatient(validPatient()).ID, prov.Name, prov.Department, held, day); err != nil {
+	if _, err := f.db.Exec(`INSERT INTO appointments (patient_id, practice_id, provider, department, scheduled_at, appointment_date, duration_minutes, status)
+		VALUES (?, ?, ?, ?, ?, ?, 15, 'CANCELLED')`, f.createPatient(validPatient()).ID, prov.PracticeID, prov.Name, prov.Department, held, day); err != nil {
 		t.Fatal(err)
 	}
 	b := booking{provider: prov.Name, department: prov.Department, duration: 15 * time.Minute}
 	b.start, _ = time.Parse(time.DateTime, held)
 	err := checkSlot(context.Background(), f.db, p.ID, b, existing{})
 	wantConflict(t, err, "still holds that start time")
+}
+
+// The appointment is at the practice of its provider, which the console adds first if the
+// simulator has not yet, and a change of provider moves it. The patient the console registers
+// belongs to the first practice. A cancellation still changes the status and nothing else.
+func TestAppointmentsFollowTheirProvidersPractice(t *testing.T) {
+	f := newFixture(t)
+	p := f.createPatient(validPatient())
+	last := sim.Providers()[len(sim.Providers())-1]
+	if last.PracticeID == sim.DefaultPracticeID {
+		t.Fatalf("the last provider, %+v, should be at another practice", last)
+	}
+	// As on a task where nothing but the console has written yet.
+	if _, err := f.db.Exec(`DELETE FROM practices WHERE id = ? AND NOT EXISTS (SELECT 1 FROM appointments WHERE practice_id = ?)`, last.PracticeID, last.PracticeID); err != nil {
+		t.Fatal(err)
+	}
+
+	practiceOf := func(table string, id int64) (n int64) {
+		t.Helper()
+		if err := f.db.QueryRow(`SELECT practice_id FROM `+table+` WHERE id = ?`, id).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if got := practiceOf("patients", p.ID); got != sim.DefaultPracticeID {
+		t.Errorf("the registered patient is at practice %d, want the default %d", got, sim.DefaultPracticeID)
+	}
+
+	in := at(0, "09:00")
+	in.Provider = last.Name
+	a := f.book(p, in)
+	if got := practiceOf("appointments", a.ID); got != last.PracticeID {
+		t.Fatalf("the appointment is at practice %d, its provider's is %d", got, last.PracticeID)
+	}
+	var typ, conf string
+	if err := f.db.QueryRow(`SELECT appointment_type, confirmation_status FROM appointments WHERE id = ?`, a.ID).Scan(&typ, &conf); err != nil {
+		t.Fatal(err)
+	}
+	if typ != sim.TypeFollowUp || conf != sim.ConfirmationPending {
+		t.Errorf("a console booking is %s %s, want FOLLOW_UP PENDING", typ, conf)
+	}
+
+	edit := in
+	edit.Provider = sim.Providers()[0].Name
+	if _, err := f.m.UpdateAppointment(context.Background(), a.ID, edit); err != nil {
+		t.Fatal(err)
+	}
+	if got := practiceOf("appointments", a.ID); got != sim.Providers()[0].PracticeID {
+		t.Errorf("after the change of provider the appointment is at practice %d", got)
+	}
+
+	f.cancel(a.ID)
+	if err := f.db.QueryRow(`SELECT confirmation_status FROM appointments WHERE id = ?`, a.ID).Scan(&conf); err != nil {
+		t.Fatal(err)
+	}
+	if conf != sim.ConfirmationPending {
+		t.Errorf("a console cancellation set the confirmation to %s: it writes the status and nothing else", conf)
+	}
 }

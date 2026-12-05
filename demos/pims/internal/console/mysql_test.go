@@ -48,6 +48,11 @@ func newFixture(t *testing.T) *fixture {
 	if err := schema.Install(ctx, db, "dbz-test-password", log); err != nil {
 		t.Fatal(err)
 	}
+	for _, p := range sim.Practices() {
+		if _, err := sim.EnsurePractice(ctx, db, p); err != nil {
+			t.Fatal(err)
+		}
+	}
 	f := &fixture{t: t, m: NewMySQL(db, sim.NewFaker(1)), db: db}
 	t.Cleanup(func() {
 		for _, id := range f.patients {
@@ -163,7 +168,7 @@ func TestCreatePatientLeavesTheSimulatorsMRNsAlone(t *testing.T) {
 	before := f.createPatient(validPatient())
 
 	// A simulated patient with a number far above any the console will reach.
-	res, err := f.db.Exec(`INSERT INTO patients (mrn, first_name, last_name, date_of_birth, sex) VALUES ('M999999999', 'Sim', 'Patient', '1980-01-01', 'F')`)
+	res, err := f.db.Exec(`INSERT INTO patients (practice_id, mrn, first_name, last_name, date_of_birth, sex) VALUES (1, 'M999999999', 'Sim', 'Patient', '1980-01-01', 'F')`)
 	if err != nil {
 		t.Fatalf("add a simulated patient (is one left over from a failed run?): %v", err)
 	}
@@ -294,7 +299,7 @@ func TestNextMRNFollowsTheHighestConsoleNumber(t *testing.T) {
 	f := newFixture(t)
 	insert := func(mrn string) {
 		t.Helper()
-		res, err := f.db.Exec(`INSERT INTO patients (mrn, first_name, last_name, date_of_birth, sex) VALUES (?, 'Plant', 'Patient', '1980-01-01', 'F')`, mrn)
+		res, err := f.db.Exec(`INSERT INTO patients (practice_id, mrn, first_name, last_name, date_of_birth, sex) VALUES (1, ?, 'Plant', 'Patient', '1980-01-01', 'F')`, mrn)
 		if err != nil {
 			t.Fatalf("plant %s: %v", mrn, err)
 		}
