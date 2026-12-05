@@ -5,7 +5,9 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
@@ -468,6 +470,31 @@ func (p *Pipeline) loadHistory(ctx context.Context, run *initRun, store simstate
 		p.rememberFor(run, next)
 		return true
 	}
+
+	// A panic in the load (a bug in the generator or the sink) must not take the process down, nor leave
+	// the run installed for ever with a claim that says loading: it ends the load as a failure.
+	defer func() {
+		v := recover()
+		if v == nil {
+			return
+		}
+		final := cur
+		final.Status = simstate.InitStopped
+		final.ElapsedMs = elapsed()
+		if !set(final) {
+			p.rememberFor(run, final)
+		}
+		p.mu.Lock()
+		if p.init.run == run {
+			p.init.run = nil
+			p.init.failed, p.init.stopped = true, false
+		}
+		p.mu.Unlock()
+		// The panic's value can hold anything the generator or the database handed it.
+		p.log.Error("Loading the history failed", "months_written", final.Months, "reason", "internal error")
+		p.private().Error("Loading the history panicked", "months_written", final.Months, "panic", fmt.Sprint(v), "stack", string(debug.Stack()))
+		p.emitInit(EventInitFailed)
+	}()
 
 	plan, err := history.Run(ctx, history.Options{
 		Config: cfg, Sink: sink, DoneMonths: rec.Months,

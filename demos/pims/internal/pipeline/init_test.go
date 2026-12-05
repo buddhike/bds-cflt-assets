@@ -29,6 +29,7 @@ type loadSink struct {
 	writing  chan struct{} // receives once for the first write
 	once     sync.Once
 	sleep    time.Duration
+	panicAt  bool  // a write panics
 	drop     int64 // the id of a patient to skip, as INSERT IGNORE skips a clash
 }
 
@@ -37,6 +38,9 @@ func newLoadSink() *loadSink {
 }
 
 func (s *loadSink) write(ctx context.Context, table string, ids []int64) error {
+	if s.panicAt {
+		panic("sink exploded: patient Jane Quotedname")
+	}
 	s.once.Do(func() { close(s.writing) })
 	if s.gate != nil {
 		select {
@@ -129,7 +133,7 @@ type initRig struct {
 	state  *spyState
 	store  *tableStore
 	events *eventLog
-	logs   *bytes.Buffer
+	logs   *safeBuffer
 	now    time.Time
 }
 
@@ -199,14 +203,13 @@ func newInitRig(t *testing.T, generation string, preload *InitRecord, mod func(*
 	logs := &safeBuffer{}
 	private := &safeBuffer{}
 	deps.PrivateLog = slog.New(slog.NewTextHandler(private, nil))
-	r.logs = &bytes.Buffer{}
+	r.logs = logs
 	r.p = New(deps, slog.New(slog.NewTextHandler(logs, nil)), nil, nil)
 	r.p.SetInitHook(r.events.add)
 	t.Cleanup(r.p.Close)
 	if err := r.p.Setup(context.Background(), creds); err != nil {
 		t.Fatal(err)
 	}
-	_ = logs
 	return r, private
 }
 
@@ -821,6 +824,44 @@ func TestEachPressGivesTheLoadItsOwnRun(t *testing.T) {
 	second, _ := r.state.InitRecord(context.Background())
 	if first.Run == "" || second.Run == "" || first.Run == second.Run {
 		t.Fatalf("runs %q and %q, want two different names", first.Run, second.Run)
+	}
+	r.waitStatus(t, InitDone)
+}
+
+func TestAPanicInTheLoadEndsItAsAFailureAndTheProcessLivesOn(t *testing.T) {
+	r, private := newInitRig(t, "g1", nil, func(s *loadSink) { s.panicAt = true })
+	if err := r.p.StartInit(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	st := r.waitStatus(t, InitFailed)
+	if st.Message != InitFailedMessage {
+		t.Fatalf("state = %+v", st)
+	}
+	r.waitEvent(t, EventInitFailed)
+	if r.p.initActive() {
+		t.Fatal("the run is still installed after the panic")
+	}
+	rec, _ := r.state.InitRecord(context.Background())
+	if rec.Status != simstate.InitStopped {
+		t.Fatalf("the claim = %+v, want stopped, so a press resumes", rec)
+	}
+	if !strings.Contains(private.String(), "Quotedname") {
+		t.Error("the panic is not in the process log")
+	}
+	for _, ev := range r.events.list() {
+		if strings.Contains(ev.State.Message, "Quotedname") {
+			t.Fatal("the panic's text reached an event")
+		}
+	}
+	if strings.Contains(r.logs.String(), "Quotedname") {
+		t.Fatal("the panic's text reached the log")
+	}
+	// A press resumes, and a start of the simulator is refused while the history is unfinished.
+	r.sink.mu.Lock()
+	r.sink.panicAt = false
+	r.sink.mu.Unlock()
+	if err := r.p.StartInit(context.Background()); err != nil {
+		t.Fatalf("resume after a panic: %v", err)
 	}
 	r.waitStatus(t, InitDone)
 }
