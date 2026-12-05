@@ -633,6 +633,17 @@ weekday's history, every few seconds, by one SQL query over the Iceberg tables.
   one query. The loop skips a check that meets a query of the DuckDB page (`ErrQueryBusy`); a press in
   that moment is `409`. Each result is pushed as `anomaly:result` and kept for `GET /api/state`. Browsers
   never poll the query. A press with no scenario is `409`.
+* **Failures are short-lived and shared.** A check that failed is handed to a press for 10 s
+  (`anomalyBackoff`) without another scan, so presses against tables that do not answer do not each run a
+  full scan, and the loop, which waits `AnomalyEvery` anyway, asks again afterwards. A press that joined a
+  check whose own context was cancelled (the scenario ended, the server is stopping) asks again for itself;
+  a context's text ("context canceled") never reaches a client: a cancelled check is `409`
+  (`ErrCheckCancelled`, "the check was stopped before it finished"), one that ran out of its 3 minutes is a
+  failed check (`502`). A loop check skipped for the DuckDB page's query is logged at debug level.
+  **An abandoned DuckDB query keeps running in the container until its own limit** (5 minutes): the
+  host cannot stop it (see "Querying the Tableflow tables"), so a check that timed out, or that a
+  cancelled context walked away from, still occupies DuckDB until then, and the next check may be slow
+  or find the DuckDB page's query slot free while the container is busy.
 * **As-of time.** The check reads the clinic as of the scenario clock *less Tableflow's lag* (3 minutes
   of wall time, `pipeline.TableflowLag`, so 18 scenario minutes at speed 6), because that is how much of
   the day the Iceberg tables hold. It is passed to the SQL as a literal, with the day: the SQL never calls
@@ -685,7 +696,7 @@ weekday's history, every few seconds, by one SQL query over the Iceberg tables.
 | `POST /api/scenario/start` | `{"fail": bool, "speed": number?}`. `200` with the state of the run it started. `409` already running, history not loaded, simulator or load running, too few free appointments at the demo practice. `503` when the claim could not be recorded or the database did not answer. |
 | `POST /api/scenario/fail` | `{"fail": bool}`. `200` with the state. `409` with no scenario, or after 08:00 on its clock. |
 | `POST /api/scenario/stop` | The same call as `POST /api/simulation/stop`. |
-| `POST /api/anomaly/check` | `200` with the report; `409` with no scenario or while the DuckDB page's query runs; `502` when the tables did not answer. |
+| `POST /api/anomaly/check` | `200` with the report; `409` with no scenario, while the DuckDB page's query runs, or when the check was stopped; `502` when the tables did not answer (the same answer for 10 s). |
 | `GET /api/state` | Has `scenario` (`status` `idle`, `running`, `stopped`, `finished` or `failed`; `available`, `reason`, `day`, `clock`, `speed`, `fail`, `locked`, `failAt`, `startedAt`, `serverTime`, counts, `checkEverySeconds`, `message`) and `anomaly` (the latest report, or null). |
 | `scenario` | SSE, with the whole state, on every change and once a second while it runs. A page can carry `clock` on from `serverTime` at `speed`. |
 | `anomaly:result` | SSE, a whole report, from the loop and from every press. |

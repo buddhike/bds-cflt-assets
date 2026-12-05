@@ -259,7 +259,7 @@ func statusFor(err error) int {
 	case errors.Is(err, pipeline.ErrInitialised), errors.Is(err, pipeline.ErrInitRunning), errors.Is(err, pipeline.ErrInitNotReady), errors.Is(err, pipeline.ErrSimulationRunning), errors.Is(err, pipeline.ErrInitUnfinished):
 		return http.StatusConflict
 	case errors.Is(err, pipeline.ErrScenarioRunning), errors.Is(err, pipeline.ErrScenarioActive), errors.Is(err, pipeline.ErrScenarioSimulating),
-		errors.Is(err, pipeline.ErrScenarioNoHistory), errors.Is(err, pipeline.ErrNoScenario), errors.Is(err, sim.ErrScenarioTooLate), errors.Is(err, sim.ErrScenarioNoRoom):
+		errors.Is(err, pipeline.ErrScenarioNoHistory), errors.Is(err, pipeline.ErrNoScenario), errors.Is(err, pipeline.ErrCheckCancelled), errors.Is(err, sim.ErrScenarioTooLate), errors.Is(err, sim.ErrScenarioNoRoom):
 		return http.StatusConflict
 	case errors.Is(err, pipeline.ErrInitStateUnavailable), errors.Is(err, pipeline.ErrInitDatabase),
 		errors.Is(err, pipeline.ErrScenarioStateUnavailable), errors.Is(err, pipeline.ErrScenarioDatabase), errors.Is(err, pipeline.ErrScenarioUnavailable):

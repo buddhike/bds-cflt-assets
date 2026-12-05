@@ -35,6 +35,9 @@ var (
 	ErrScenarioStateUnavailable = errors.New("the scenario was not started: the simulation state table could not be reached")
 	// ErrCheckFailed is what a check that could not run says. The cause is in the process log only.
 	ErrCheckFailed = errors.New("the check could not run: the tables did not answer, and it will try again")
+	// ErrCheckCancelled is what a check that was cut short says: the scenario ended, or the server is
+	// shutting down. A context's own text ("context canceled") never reaches a client.
+	ErrCheckCancelled = errors.New("the check was stopped before it finished")
 )
 
 // The messages a scenario that ended by itself gives, the only text of a failure that reaches the UI.
@@ -66,6 +69,9 @@ var (
 	AnomalyEvery = 20 * time.Second
 	// anomalyFresh is how old a check may be and still be handed to someone who asks for one.
 	anomalyFresh = 5 * time.Second
+	// anomalyBackoff is how long a check that failed is handed to someone who asks for one, so a press
+	// repeated against tables that do not answer does not run a full scan each time.
+	anomalyBackoff = 10 * time.Second
 	// anomalyTimeout bounds one check of the loop. A scan of the tables can take minutes on a slow link.
 	anomalyTimeout = 3 * time.Minute
 	// TableflowLag is the time Tableflow takes to commit a row to Iceberg, which the check allows for:
@@ -586,7 +592,11 @@ func (p *Pipeline) anomalyLoop(ctx context.Context, sr *scnRun) {
 		cctx, cancel := context.WithTimeout(ctx, anomalyTimeout)
 		_, err := p.runCheck(cctx, sr)
 		cancel()
-		if err != nil && ctx.Err() == nil && !errors.Is(err, ErrQueryBusy) {
+		switch {
+		case err == nil || ctx.Err() != nil:
+		case errors.Is(err, ErrQueryBusy):
+			p.log.Debug("A scheduled check was skipped because a query of the DuckDB page is running")
+		default:
 			p.log.Debug("A scheduled check did not complete")
 		}
 		t.Reset(every)
@@ -603,10 +613,19 @@ func (p *Pipeline) CheckAnomaly(ctx context.Context) (anomaly.Report, error) {
 		p.mu.Unlock()
 		return anomaly.Report{}, ErrNoScenario
 	}
-	if sr.report != nil && sr.report.Status != "error" && p.wall().Sub(sr.reportAt) < anomalyFresh {
-		r := *sr.report
-		p.mu.Unlock()
-		return r, nil
+	if sr.report != nil {
+		age := p.wall().Sub(sr.reportAt)
+		switch {
+		case sr.report.Status != "error" && age < anomalyFresh:
+			r := *sr.report
+			p.mu.Unlock()
+			return r, nil
+		case sr.report.Status == "error" && age < anomalyBackoff:
+			// The tables did not answer a moment ago: say so again without another scan.
+			r := *sr.report
+			p.mu.Unlock()
+			return r, ErrCheckFailed
+		}
 	}
 	p.mu.Unlock()
 	cctx, cancel := context.WithTimeout(ctx, anomalyTimeout)
@@ -617,14 +636,23 @@ func (p *Pipeline) CheckAnomaly(ctx context.Context) (anomaly.Report, error) {
 // runCheck runs one check, or joins the one in flight, and keeps and announces the result. The flight
 // is given up by a deferred function, so a check that panics cannot leave later ones waiting on it.
 func (p *Pipeline) runCheck(ctx context.Context, sr *scnRun) (anomaly.Report, error) {
-	p.mu.Lock()
-	if f := sr.flight; f != nil {
+	for {
+		p.mu.Lock()
+		f := sr.flight
+		if f == nil {
+			break // the lock is held: this call leads
+		}
 		p.mu.Unlock()
 		select {
 		case <-f.done:
+			// The one that led was cut short (its own context ended, which says nothing about this one's):
+			// ask again, as leader or as a joiner of the next.
+			if errors.Is(f.err, ErrCheckCancelled) && ctx.Err() == nil {
+				continue
+			}
 			return f.rep, f.err
 		case <-ctx.Done():
-			return anomaly.Report{}, ctx.Err()
+			return anomaly.Report{}, checkContextErr(ctx)
 		}
 	}
 	f := &checkFlight{done: make(chan struct{})}
@@ -655,6 +683,15 @@ func (p *Pipeline) runCheck(ctx context.Context, sr *scnRun) (anomaly.Report, er
 	return f.rep, f.err
 }
 
+// checkContextErr is what a check says when its own context ended: a fixed sentence either way. A
+// context that ran out of time is a check that failed; one that was cancelled is a check that was stopped.
+func checkContextErr(ctx context.Context) error {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return ErrCheckFailed
+	}
+	return ErrCheckCancelled
+}
+
 // doCheck builds the report: it asks the tables, as of the scenario clock less Tableflow's lag, and adds
 // what the scenario knows. A failed query gives an error report and ErrCheckFailed.
 func (p *Pipeline) doCheck(ctx context.Context, sr *scnRun) (anomaly.Report, error) {
@@ -678,9 +715,15 @@ func (p *Pipeline) doCheck(ctx context.Context, sr *scnRun) (anomaly.Report, err
 	})
 	res, err := p.Query(ctx, sql)
 	if err != nil {
-		if errors.Is(err, ErrQueryBusy) || errors.Is(err, ErrNotReady) || errors.Is(err, ErrClosed) || ctx.Err() != nil {
+		switch {
+		case errors.Is(err, ErrQueryBusy), errors.Is(err, ErrNotReady), errors.Is(err, ErrClosed):
 			return anomaly.Report{}, err
+		case ctx.Err() != nil && !errors.Is(ctx.Err(), context.DeadlineExceeded):
+			// Cut short by the end of the scenario or of the server, not by the tables.
+			return anomaly.Report{}, ErrCheckCancelled
 		}
+		// What is left is a query that failed or outran its time limit: a failed check like any other. (An
+		// abandoned DuckDB query goes on running in the container until its own limit.)
 		// What DuckDB says can name the catalog, and the activity log is shown to everyone.
 		p.private().Warn("The check could not run", "error", err)
 		p.log.Warn("The check could not read the tables")

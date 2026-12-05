@@ -172,7 +172,7 @@ func newScnRig(t *testing.T, mod func(*simstate.InitRecord)) *scnRig {
 		r.sqls <- sql
 		return r.result.Load().(func() (query.Result, error))()
 	}
-	r.p = New(deps, slog.New(slog.NewTextHandler(r.logs, nil)), nil, nil)
+	r.p = New(deps, slog.New(slog.NewTextHandler(r.logs, &slog.HandlerOptions{Level: slog.LevelDebug})), nil, nil)
 	r.p.SetScenarioHook(r.events.add)
 	t.Cleanup(r.p.Close)
 	if err := r.p.Setup(context.Background(), creds); err != nil {
@@ -470,14 +470,7 @@ func TestScenarioEndedByDatabaseErrorsSaysSo(t *testing.T) {
 	}
 	r.store.fail.Store(true)
 	r.wall.add(2 * time.Hour) // far past the batch
-	deadline := time.Now().Add(10 * time.Second)
-	for r.p.ScenarioState().Status == ScenarioPlaying {
-		if time.Now().After(deadline) {
-			t.Fatal("the scenario kept playing against a database that fails")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	st := r.p.ScenarioState()
+	st := r.waitEnded(t) // fails if the scenario keeps playing against a database that fails
 	if st.Status != ScenarioFailed || st.Message != ScenarioFailedMessage || !st.Available {
 		t.Fatalf("state = %+v", st)
 	}
@@ -703,10 +696,20 @@ func TestACheckThatCannotRunKeepsTheCauseOutOfTheClient(t *testing.T) {
 	if !strings.Contains(r.priv.String(), "AccessDenied") {
 		t.Error("the cause was not logged privately")
 	}
-	// An error report is not served from the cache: the next press asks again.
+	// A failed check is handed back for a few seconds without another scan, and then asked again.
+	queries := r.queries.Load()
 	r.result.Store(func() (query.Result, error) { return flaggedResult(), nil })
+	for range 5 {
+		if rep, err := r.p.CheckAnomaly(context.Background()); !errors.Is(err, ErrCheckFailed) || rep.Status != "error" {
+			t.Fatalf("a press after the failure: %+v, %v, want the failure again", rep, err)
+		}
+	}
+	if r.queries.Load() != queries {
+		t.Fatalf("%d scans for presses inside the back-off", r.queries.Load()-queries)
+	}
+	r.wall.add(anomalyBackoff + time.Second)
 	if rep, err := r.p.CheckAnomaly(context.Background()); err != nil || rep.Status != "ok" {
-		t.Fatalf("after the tables came back: %+v, %v", rep, err)
+		t.Fatalf("after the back-off, with the tables back: %+v, %v", rep, err)
 	}
 }
 
@@ -870,7 +873,16 @@ func (r *scnRig) waitEnded(t *testing.T) ScenarioState {
 	t.Helper()
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
 		if st := r.p.ScenarioState(); st.Status != ScenarioPlaying {
-			return st
+			// The state flips first; the claim is written, and the end announced, a moment later.
+			r.p.mu.Lock()
+			sr := r.p.scn
+			r.p.mu.Unlock()
+			select {
+			case <-sr.endOnce:
+				return r.p.ScenarioState()
+			case <-time.After(5 * time.Second):
+				t.Fatal("the end of the scenario was never handled")
+			}
 		}
 	}
 	t.Fatal("the scenario never ended")
@@ -1108,4 +1120,123 @@ func TestTheToggleRollbackRestoresTheRecordAsItWas(t *testing.T) {
 	if mine != before {
 		t.Fatalf("the process's copy = %+v, want %+v", mine, before)
 	}
+}
+
+// A check cut short because the one it joined was cancelled is asked again for the joiner, who never
+// hears of the other's context.
+func TestAJoinerOfACancelledCheckAsksAgain(t *testing.T) {
+	r := newScnRig(t, nil)
+	if _, err := r.p.StartScenario(context.Background(), false, 6); err != nil {
+		t.Fatal(err)
+	}
+	r.p.mu.Lock()
+	sr := r.p.scn
+	r.p.mu.Unlock()
+	r.wall.add(5 * time.Minute)
+	var calls atomic.Int32
+	gate := make(chan struct{})
+	r.result.Store(func() (query.Result, error) {
+		if calls.Add(1) == 1 {
+			<-gate
+			return query.Result{}, context.Canceled // what the query says once its context is gone
+		}
+		return flaggedResult(), nil
+	})
+	leadCtx, cancel := context.WithCancel(context.Background())
+	led := make(chan error, 1)
+	go func() { _, err := r.p.runCheck(leadCtx, sr); led <- err }()
+	for calls.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	joined := make(chan error, 1)
+	var rep anomaly.Report
+	go func() {
+		var err error
+		rep, err = r.p.runCheck(context.Background(), sr)
+		joined <- err
+	}()
+	time.Sleep(30 * time.Millisecond)
+	cancel()
+	close(gate)
+	if err := <-led; !errors.Is(err, ErrCheckCancelled) || strings.Contains(err.Error(), "context") {
+		t.Fatalf("the cancelled check says %v", err)
+	}
+	if err := <-joined; err != nil || rep.Status != "ok" {
+		t.Fatalf("the joiner got %+v, %v: it should have asked again", rep, err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("%d queries, want the cancelled one and the joiner's", calls.Load())
+	}
+}
+
+// A joiner that is itself cancelled, or out of time, gets a fixed sentence, not a context's text.
+func TestAJoinerThatIsCancelledGetsAFixedSentence(t *testing.T) {
+	r := newScnRig(t, nil)
+	if _, err := r.p.StartScenario(context.Background(), false, 6); err != nil {
+		t.Fatal(err)
+	}
+	r.p.mu.Lock()
+	sr := r.p.scn
+	r.p.mu.Unlock()
+	r.wall.add(5 * time.Minute)
+	gate, ended := make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() { close(gate); <-ended }) // before the rig puts the package's variables back
+	var started atomic.Bool
+	r.result.Store(func() (query.Result, error) { started.Store(true); <-gate; return flaggedResult(), nil })
+	go func() { defer close(ended); _, _ = r.p.runCheck(context.Background(), sr) }()
+	for !started.Load() {
+		time.Sleep(time.Millisecond)
+	}
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := r.p.runCheck(cctx, sr); !errors.Is(err, ErrCheckCancelled) || strings.Contains(err.Error(), "context") {
+		t.Fatalf("a cancelled joiner: %v", err)
+	}
+	tctx, tcancel := context.WithTimeout(context.Background(), time.Millisecond)
+	defer tcancel()
+	if _, err := r.p.runCheck(tctx, sr); !errors.Is(err, ErrCheckFailed) || strings.Contains(err.Error(), "context") {
+		t.Fatalf("a joiner out of time: %v", err)
+	}
+}
+
+// A query that outruns the check's time limit is a failed check (the error report, the back-off), not a
+// context error.
+func TestACheckThatRunsOutOfTimeIsAFailedCheck(t *testing.T) {
+	r := newScnRig(t, nil)
+	old := anomalyTimeout
+	anomalyTimeout = 30 * time.Millisecond
+	t.Cleanup(func() { anomalyTimeout = old })
+	r.result.Store(func() (query.Result, error) { time.Sleep(80 * time.Millisecond); return query.Result{}, context.DeadlineExceeded })
+	if _, err := r.p.StartScenario(context.Background(), false, 6); err != nil {
+		t.Fatal(err)
+	}
+	r.wall.add(5 * time.Minute)
+	rep, err := r.p.CheckAnomaly(context.Background())
+	if !errors.Is(err, ErrCheckFailed) || rep.Status != "error" || rep.Message != CheckFailedMessage {
+		t.Fatalf("a check out of time: %+v, %v", rep, err)
+	}
+	if got := r.p.AnomalyReport(); got == nil || got.Status != "error" {
+		t.Fatalf("the failure was not kept: %+v", got)
+	}
+}
+
+// A scheduled check that meets the DuckDB page's query is skipped, and the skip is in the log at debug level.
+func TestABusySkipIsLoggedAtDebug(t *testing.T) {
+	r := newScnRig(t, nil)
+	AnomalyEvery = 5 * time.Millisecond
+	r.p.queryBusy.Lock()
+	if _, err := r.p.StartScenario(context.Background(), false, 6); err != nil {
+		r.p.queryBusy.Unlock()
+		t.Fatal(err)
+	}
+	r.wall.add(5 * time.Minute)
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(r.logs.String(), "level=DEBUG msg=\"A scheduled check was skipped") {
+		if time.Now().After(deadline) {
+			r.p.queryBusy.Unlock()
+			t.Fatalf("no debug line for a skipped check: %s", r.logs.String())
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	r.p.queryBusy.Unlock()
 }
