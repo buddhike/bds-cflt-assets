@@ -358,8 +358,10 @@ func StartScenario(ctx context.Context, store ScenarioStore, log *slog.Logger, c
 	return r, nil
 }
 
+// startFailed says why the start failed. Only a cancelled context is a stop: one that ran out of time (the
+// caller's limit on the booking) is a failure of the database like any other, and keeps its cause for the log.
 func (r *ScenarioRun) startFailed(ctx context.Context, err error) error {
-	if ctx.Err() != nil {
+	if errors.Is(ctx.Err(), context.Canceled) {
 		return ErrScenarioStopped
 	}
 	return err
@@ -469,6 +471,8 @@ func (r *ScenarioRun) Done() <-chan struct{} { return r.done }
 
 func (r *ScenarioRun) run(ctx context.Context) {
 	finished, runErr := false, error(nil)
+	// First, so it runs last whatever a callback does: Stop waits for it.
+	defer close(r.done)
 	defer func() {
 		r.mu.Lock()
 		r.ended = true
@@ -480,9 +484,8 @@ func (r *ScenarioRun) run(ctx context.Context) {
 		r.mu.Unlock()
 		r.log.Info("Scenario ended", "finished", finished)
 		if r.cfg.OnEnd != nil {
-			r.cfg.OnEnd(finished, runErr)
+			r.callback("OnEnd", func() { r.cfg.OnEnd(finished, runErr) })
 		}
-		close(r.done)
 	}()
 	// A panic (a bug, or a store that misbehaves) must not take the process down nor leave the claim at
 	// running: it ends the run as a failure, which the deferred function above then reports. It is
@@ -495,7 +498,8 @@ func (r *ScenarioRun) run(ctx context.Context) {
 		finished, runErr = false, ErrScenarioPanicked
 		r.log.Error("The scenario failed", "reason", "internal error")
 		if r.cfg.OnPanic != nil {
-			r.cfg.OnPanic(v, debug.Stack())
+			stack := debug.Stack()
+			r.callback("OnPanic", func() { r.cfg.OnPanic(v, stack) })
 		}
 	}()
 	tick := time.NewTicker(r.cfg.Tick)
@@ -541,8 +545,19 @@ func (r *ScenarioRun) run(ctx context.Context) {
 
 func (r *ScenarioRun) count(fn func(*ScenarioStats)) {
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	fn(&r.stats)
-	r.mu.Unlock()
+}
+
+// callback runs one of the caller's hooks so that a panic in it cannot stop the run from finishing (Stop
+// waits for that). The value is not logged: it can hold anything the caller handed it.
+func (r *ScenarioRun) callback(name string, fn func()) {
+	defer func() {
+		if recover() != nil {
+			r.log.Error("A scenario callback failed", "callback", name, "reason", "internal error")
+		}
+	}()
+	fn()
 }
 
 // due pops the next event whose time the clock has reached. An event of the demo practice's

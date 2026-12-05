@@ -564,3 +564,46 @@ func TestAnyDayWithoutTheFailureFollowsTheBaselineRamp(t *testing.T) {
 	}
 	t.Logf("the lowest ratio to the expected rate over 300 seeds: %.2f", worst)
 }
+
+// A booking that outruns the caller's time limit is a failure of the database, not a stop: only a cancelled
+// context is ErrScenarioStopped.
+func TestABookingThatRunsOutOfTimeIsNotAStop(t *testing.T) {
+	store := newScnStore(400)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Nanosecond)
+	defer cancel()
+	<-ctx.Done()
+	_, err := StartScenario(ctx, store, slog.New(slog.DiscardHandler), ScenarioConfig{Day: scnDay})
+	if err == nil || errors.Is(err, ErrScenarioStopped) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a booking out of time: %v, want a failure that wraps the deadline", err)
+	}
+}
+
+// A panic in a callback cannot keep Stop waiting: done is closed whatever OnEnd and OnPanic do.
+func TestAPanickingCallbackCannotHangStop(t *testing.T) {
+	for name, store := range map[string]ScenarioStore{"OnEnd": newScnStore(400), "OnPanic": panickyStore{newScnStore(400)}} {
+		t.Run(name, func(t *testing.T) {
+			w := &wallClock{t: time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)}
+			r, err := StartScenario(context.Background(), store, slog.New(slog.DiscardHandler), ScenarioConfig{
+				Day: scnDay, Seed: 7, Now: w.now, Tick: time.Millisecond, Speed: MaxScenarioSpeed,
+				OnEnd:   func(bool, error) { panic("end hook exploded") },
+				OnPanic: func(any, []byte) { panic("panic hook exploded") },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			w.add(time.Hour) // the panicky store panics on the batch
+			stopped := make(chan struct{})
+			go func() { r.Stop(); close(stopped) }()
+			select {
+			case <-stopped:
+			case <-time.After(5 * time.Second):
+				t.Fatal("Stop hung behind a callback that panicked")
+			}
+			select {
+			case <-r.Done():
+			default:
+				t.Fatal("done is not closed")
+			}
+		})
+	}
+}
