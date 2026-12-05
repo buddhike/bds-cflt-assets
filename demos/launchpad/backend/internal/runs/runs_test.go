@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"launchpad/internal/apperr"
 	"launchpad/internal/catalog"
@@ -607,5 +608,101 @@ func TestADemoLaunchedBeforeVersionsWereKeptIsComparedByCommit(t *testing.T) {
 	}
 	if got := raw(t, env, "plain").Version; got == "" {
 		t.Fatal("the update did not record the version")
+	}
+}
+
+func TestPublishNeedsARunningDemoAndAnAdmin(t *testing.T) {
+	env := fixture(t)
+	target := runs.DefaultOf("plain")
+	_, err := runs.SetPublished(ctx, env.Services, target, ann, true)
+	wantAPIError(t, err, 404, "")
+
+	_, _ = runs.RequestLaunch(ctx, env.Services, target, ann.Email) // still launching
+	_, err = runs.SetPublished(ctx, env.Services, target, ann, true)
+	wantAPIError(t, err, 409, "not_publishable")
+	run := raw(t, env, "plain").RunID
+	_, _ = runs.Finish(ctx, env.Services, target, run, runs.LaunchFailed, runs.Outcome{Error: "x"})
+	_, err = runs.SetPublished(ctx, env.Services, target, ann, true)
+	wantAPIError(t, err, 409, "not_publishable")
+
+	env = fixture(t)
+	launched(t, env, "plain", ann.Email)
+	_, err = runs.SetPublished(ctx, env.Services, target, bob, true)
+	wantAPIError(t, err, 403, "")
+	_, err = runs.SetPublished(ctx, env.Services, target, bob, false)
+	wantAPIError(t, err, 403, "")
+	if raw(t, env, "plain").Published() {
+		t.Fatal("published by a member")
+	}
+}
+
+func TestPublishIsRecordedAndRepeatable(t *testing.T) {
+	env := fixture(t)
+	target := runs.DefaultOf("plain")
+	launched(t, env, "plain", ann.Email)
+	if raw(t, env, "plain").Published() {
+		t.Fatal("a launched demo is unpublished")
+	}
+	before := raw(t, env, "plain").UpdatedAt
+	env.Advance(time.Minute)
+	publishedAt := env.Now()
+	out, err := runs.SetPublished(ctx, env.Services, target, ann, true)
+	if err != nil || !out.Published {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	st := raw(t, env, "plain")
+	if st.PublishedAt != publishedAt || st.UpdatedAt != before {
+		t.Fatalf("state %+v", st)
+	}
+	env.Advance(time.Minute)
+	if _, err := runs.SetPublished(ctx, env.Services, target, ann, true); err != nil || raw(t, env, "plain").PublishedAt != publishedAt {
+		t.Fatalf("a second publish changed the time: %v", err)
+	}
+	for range 2 {
+		out, err = runs.SetPublished(ctx, env.Services, target, boss, false)
+		if err != nil || out.Published || raw(t, env, "plain").Published() {
+			t.Fatalf("%+v, %v", out, err)
+		}
+	}
+}
+
+func TestPublishIsKeptByUpdatesAndClearedByTeardown(t *testing.T) {
+	env := fixture(t)
+	target := runs.DefaultOf("plain")
+	launched(t, env, "plain", ann.Email)
+	if _, err := runs.SetPublished(ctx, env.Services, target, ann, true); err != nil {
+		t.Fatal(err)
+	}
+	push(env, pushed)
+	if _, err := runs.RequestUpdate(ctx, env.Services, target, ann); err != nil {
+		t.Fatal(err)
+	}
+	if !raw(t, env, "plain").Published() {
+		t.Fatal("the update request cleared it")
+	}
+	run := raw(t, env, "plain").RunID
+	_, _ = runs.Finish(ctx, env.Services, target, run, runs.UpdateFailed, runs.Outcome{Error: "boom"})
+	if !raw(t, env, "plain").Published() {
+		t.Fatal("a failed update cleared it")
+	}
+	// Unpublish works whatever the status.
+	if out, err := runs.SetPublished(ctx, env.Services, target, ann, false); err != nil || out.Published {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	_, err := runs.SetPublished(ctx, env.Services, target, ann, true)
+	wantAPIError(t, err, 409, "not_publishable")
+
+	// A finished update goes back to running, and the instance can be published again; the teardown clears it.
+	_, _ = runs.RequestUpdate(ctx, env.Services, target, ann)
+	run = raw(t, env, "plain").RunID
+	_, _ = runs.Finish(ctx, env.Services, target, run, runs.Running, runs.Outcome{URL: "http://x"})
+	if _, err := runs.SetPublished(ctx, env.Services, target, ann, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runs.RequestTeardown(ctx, env.Services, target, ann); err != nil {
+		t.Fatal(err)
+	}
+	if raw(t, env, "plain").Published() {
+		t.Fatal("the teardown request kept it")
 	}
 }

@@ -143,7 +143,13 @@ type State struct {
 	// ControlCipher is the demo's launchpad_control output, KMS ciphertext. It is never shown. An instance
 	// launched before the control hook has none, and gets one when it is next updated.
 	ControlCipher []byte `dynamodbav:"controlCipher,omitempty"`
+	// PublishedAt is when an admin published the instance, in Unix seconds. Members see only published
+	// instances. Items from before publishing have none, so they are unpublished.
+	PublishedAt int64 `dynamodbav:"publishedAt,omitempty"`
 }
+
+// Published is whether members may see and open the instance.
+func (s *State) Published() bool { return s.PublishedAt != 0 }
 
 // SignedLinks is whether the instance's link is a signed one, which Launchpad makes each time it is opened.
 func (s *State) SignedLinks() bool { return s.AccessLinks == AccessSigned }
@@ -199,6 +205,8 @@ type Public struct {
 	HasControl bool `json:"-"`
 	// SignedLinks is whether the instance checks signed links. If not, its URL carries the access token.
 	SignedLinks bool `json:"-"`
+	// Published is whether members may see and open the instance.
+	Published bool `json:"published"`
 }
 
 // Public is the view of a state that the API shows.
@@ -210,7 +218,7 @@ func (s *State) Public() *Public {
 		Instance: s.Instance(), Label: s.Label, CreatedAt: s.CreatedAt,
 		Status: s.Status, URL: s.URL, Error: s.Error, LogTail: s.LogTail,
 		LaunchedBy: s.LaunchedBy, UpdatedAt: s.UpdatedAt, Ref: s.Ref, Version: s.Version,
-		HasControl: len(s.ControlCipher) > 0, SignedLinks: s.SignedLinks(),
+		HasControl: len(s.ControlCipher) > 0, SignedLinks: s.SignedLinks(), Published: s.Published(),
 	}
 }
 
@@ -554,7 +562,7 @@ func RequestTeardown(ctx context.Context, svc *services.Services, t Target, user
 	_, err = svc.DB.Update(ctx, t.pk(), t.sk(), db.Update{Set: map[string]any{
 		"status": TearingDown, "action": Destroy, "runId": runID, "credsOwner": owner,
 		"resumes": 0, "updatedAt": svc.Now(), "error": "",
-	}}, db.And(
+	}, Remove: []string{"publishedAt"}}, db.And(
 		db.Equal("runId", state.RunID),
 		db.Equal("status", previous),
 		db.OneOf("status", Running, LaunchFailed, UpdateFailed, TeardownFailed),
@@ -571,6 +579,64 @@ func RequestTeardown(ctx context.Context, svc *services.Services, t Target, user
 	}
 	current, err := GetRaw(ctx, svc, t)
 	return current.Public(), err
+}
+
+// SetPublished publishes an instance to members, or hides it from them again.
+//
+// Publishing needs a running instance, and the run it read: a run that began since makes it fail. Unpublishing
+// works in any status and is safe to repeat. Neither changes updatedAt, which tells when the code last changed.
+func SetPublished(ctx context.Context, svc *services.Services, t Target, user *users.User, publish bool) (*Public, error) {
+	if user.Role != users.Admin {
+		return nil, apperr.Forbidden("Only an admin can publish a demo")
+	}
+	state, err := GetRaw(ctx, svc, t)
+	if err != nil {
+		return nil, err
+	}
+	if state == nil {
+		return nil, apperr.NotFound("The demo is not deployed")
+	}
+	if !publish {
+		if _, err := svc.DB.Update(ctx, t.pk(), t.sk(), db.Update{Remove: []string{"publishedAt"}}, db.Equal("sk", t.sk())); err != nil {
+			// The condition only stops the update from creating an item. A run that began meanwhile
+			// does not matter: hiding is right in every status.
+			if errors.Is(err, db.ErrConditionFailed) {
+				return nil, apperr.NotFound("The demo is not deployed")
+			}
+			return nil, err
+		}
+		svc.Metrics.Count("DemoUnpublished", "demo", t.Demo)
+		return reread(ctx, svc, t)
+	}
+	if state.Status != Running {
+		return nil, apperr.Conflict("not_publishable", fmt.Sprintf("The demo is %s and cannot be published now", state.Status))
+	}
+	if state.Published() {
+		return state.Public(), nil
+	}
+	_, err = svc.DB.Update(ctx, t.pk(), t.sk(), db.Update{Set: map[string]any{"publishedAt": svc.Now()}}, db.And(
+		db.Equal("runId", state.RunID),
+		db.Equal("status", Running),
+	))
+	if errors.Is(err, db.ErrConditionFailed) {
+		return nil, apperr.Conflict("not_publishable", "The demo changed while it was being published. Try again")
+	}
+	if err != nil {
+		return nil, err
+	}
+	svc.Metrics.Count("DemoPublished", "demo", t.Demo)
+	return reread(ctx, svc, t)
+}
+
+func reread(ctx context.Context, svc *services.Services, t Target) (*Public, error) {
+	current, err := GetRaw(ctx, svc, t)
+	if err != nil {
+		return nil, err
+	}
+	if current == nil {
+		return nil, apperr.NotFound("The demo is not deployed")
+	}
+	return current.Public(), nil
 }
 
 // credsOwner is whose Confluent Cloud key a run of a deployed demo uses: the first
