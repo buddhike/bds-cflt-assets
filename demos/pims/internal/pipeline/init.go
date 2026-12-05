@@ -37,7 +37,7 @@ var (
 // and the log panel: the cause goes to the process log only.
 const (
 	// InitFailedMessage is what a failed load says.
-	InitFailedMessage = "The history could not be loaded. Press Initialise to carry on from where it stopped."
+	InitFailedMessage = "The history could not be loaded. Press Initialise to carry on from where it stopped. If it keeps failing, restart the demo's task to begin with an empty database."
 	// InitStoppedMessage is what a stopped load says.
 	InitStoppedMessage = "The load was stopped. Press Initialise to carry on from where it stopped."
 )
@@ -300,6 +300,7 @@ func (p *Pipeline) StartInit(ctx context.Context) error {
 	if err != nil {
 		return p.initStateDown(cctx)
 	}
+	fresh := !rec.Usable(gen) // no usable claim: a stop that undoes this one leaves none, not an empty history
 	next := InitRecord{Status: simstate.InitLoading, Generation: gen, Start: rec.Start, Seed: rec.Seed, Months: rec.Months, Rows: rec.Rows, ElapsedMs: rec.ElapsedMs, Run: newRunID()}
 	switch {
 	case rec.Usable(gen) && rec.Status == simstate.InitDone:
@@ -338,7 +339,7 @@ func (p *Pipeline) StartInit(ctx context.Context) error {
 	won, err := store.SetInit(cctx, rec, next)
 	switch {
 	case cctx.Err() != nil:
-		p.releaseInit(next)
+		p.releaseInit(next, fresh)
 		return ErrStartCancelled
 	case err != nil:
 		return p.initStateDown(cctx)
@@ -357,7 +358,7 @@ func (p *Pipeline) StartInit(ctx context.Context) error {
 	if p.closed {
 		p.mu.Unlock()
 		cancel()
-		p.releaseInit(next)
+		p.releaseInit(next, fresh)
 		return ErrClosed
 	}
 	// A stop that came after the claim was written, and looked for a load before this one was
@@ -366,7 +367,7 @@ func (p *Pipeline) StartInit(ctx context.Context) error {
 	if cctx.Err() != nil {
 		p.mu.Unlock()
 		cancel()
-		p.releaseInit(next)
+		p.releaseInit(next, fresh)
 		return ErrStartCancelled
 	}
 	p.init.rec, p.init.run = next, run
@@ -433,9 +434,12 @@ func (p *Pipeline) initStateDown(ctx context.Context) error {
 	return ErrInitStateUnavailable
 }
 
-// releaseInit gives back a claim a stop cancelled the start of: the load never began, so the
-// record goes back to stopped where it was resumable, or to none.
-func (p *Pipeline) releaseInit(claimed InitRecord) {
+// releaseInit gives back a claim a stop cancelled the start of: the load never began, so nothing was
+// written. A claim that resumed an unfinished load goes back to stopped, where it was resumable; a fresh
+// one (there was no usable claim) goes back to none, because a stopped record with no months written
+// would refuse the simulator (ErrInitUnfinished) for a history that does not exist. What the process
+// remembers follows what the store was left with.
+func (p *Pipeline) releaseInit(claimed InitRecord, fresh bool) {
 	store, ok := p.initStore()
 	if !ok {
 		return
@@ -444,7 +448,16 @@ func (p *Pipeline) releaseInit(claimed InitRecord) {
 	defer cancel()
 	back := claimed
 	back.Status = simstate.InitStopped
-	_, _ = store.SetInit(ctx, claimed, back)
+	if fresh {
+		back = InitRecord{}
+	}
+	if won, err := store.SetInit(ctx, claimed, back); err == nil && won {
+		p.mu.Lock()
+		if p.init.run == nil { // a load installed since is the newer word
+			p.init.rec = back
+		}
+		p.mu.Unlock()
+	}
 }
 
 // loadHistory is the load. It runs until it is done, stopped or has failed, and then writes the

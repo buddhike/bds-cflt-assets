@@ -515,7 +515,16 @@ The claim lives in the instance's DynamoDB item, in attributes of its own (`init
 * **The end is counted.** `INSERT IGNORE` hides a clash, so when the last month is written the loader
   counts each table's rows in the history's id range against the plan. A shortfall fails the load (the
   fixed message; the counts go to the process log) and resets the claim to month 0, so another press
-  rewrites everything, which is a no-op for the rows that are there.
+  rewrites everything, which is a no-op for the rows that are there. A shortfall that is deterministic (a
+  clash with a row that was already there, which `INSERT IGNORE` keeps dropping) therefore rewrites the
+  whole history on **every** press and fails the same way each time, and the simulator stays blocked
+  (`ErrInitUnfinished`) until a load succeeds; the failure text says to restart the demo's task, which
+  starts with an empty database. Each count has the statement limit a batch has.
+* **A stop that races the first press leaves no claim.** If a stop cancels a press after its claim was
+  written and before its load began, nothing was written: a press that started fresh gives the claim
+  back to none (the zero record, `init_status` empty), where a press that resumed puts it back to
+  `stopped` with its months. A `stopped` record with no months would refuse the simulator for a history
+  that does not exist.
 * **Checkpoints.** After each month is written the record gets `init_months`, `init_rows` and the elapsed
   time. A resume generates the finished months again without writing them (it takes about a second),
   and writes from the next. At most the month in flight is written twice, and `INSERT IGNORE` makes that

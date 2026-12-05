@@ -900,3 +900,82 @@ func TestAPanicAfterTheLoadWasRecordedDoneLeavesItDone(t *testing.T) {
 		t.Fatalf("a press after it = %v, want ErrInitialised", err)
 	}
 }
+
+// stopAtClaimed runs a press of Initialise and, at the moment its claim is written and its load is not yet
+// installed, a stop that has to give up on simMu. It returns what the press answered.
+func stopAtClaimed(t *testing.T, r *initRig) error {
+	t.Helper()
+	old := stopLockWait
+	stopLockWait = 5 * time.Second
+	t.Cleanup(func() { stopLockWait = old })
+	var stopped chan bool
+	r.p.initHook = func(at string) {
+		if at == "claimed" {
+			stopped = stopInTheBackground(r.p)
+			time.Sleep(150 * time.Millisecond)
+		}
+	}
+	err := r.p.StartInit(context.Background())
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the stop did not return")
+	}
+	r.p.initHook = nil
+	return err
+}
+
+// A stop that races the first press leaves no claim, not a stopped one with an empty history: that
+// would refuse the simulator for a history that does not exist.
+func TestAStopThatRacesTheFirstPressLeavesNoClaim(t *testing.T) {
+	r, _ := newInitRig(t, "g1", nil, nil)
+	if err := stopAtClaimed(t, r); !errors.Is(err, ErrStartCancelled) {
+		t.Fatalf("the press = %v, want ErrStartCancelled", err)
+	}
+	rec, _ := r.state.InitRecord(context.Background())
+	if rec.Status != "" || rec.Usable("g1") {
+		t.Fatalf("the claim = %+v, want none", rec)
+	}
+	if st := r.p.InitState(); st.Status != InitNotStarted || st.Message != "" {
+		t.Fatalf("state = %+v, want not started", st)
+	}
+	if started, err := r.p.StartSimulation(context.Background(), 5); !started || err != nil {
+		t.Fatalf("the simulator after a stopped first press = %v, %v: an empty history must not block it", started, err)
+	}
+	if _, err := r.p.StopSimulation(); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.p.StartInit(context.Background()); err != nil {
+		t.Fatalf("the next press: %v", err)
+	}
+	r.waitStatus(t, InitDone)
+}
+
+// A stop that races a press which resumes goes back to stopped with the months it had, and the process's
+// copy of the claim agrees with the store's.
+func TestAStopThatRacesAResumingPressKeepsTheMonthsAndTheProcessInSync(t *testing.T) {
+	pre := InitRecord{Status: simstate.InitStopped, Generation: "g1", Start: "2026-12-05", Seed: 1, Months: 4, Rows: 1000, ElapsedMs: 50, Run: "old"}
+	r, _ := newInitRig(t, "g1", &pre, nil)
+	if err := stopAtClaimed(t, r); !errors.Is(err, ErrStartCancelled) {
+		t.Fatalf("the press = %v, want ErrStartCancelled", err)
+	}
+	rec, _ := r.state.InitRecord(context.Background())
+	if rec.Status != simstate.InitStopped || rec.Months != 4 || rec.Rows != 1000 {
+		t.Fatalf("the claim = %+v, want stopped with its 4 months", rec)
+	}
+	r.p.mu.Lock()
+	mine := r.p.init.rec
+	r.p.mu.Unlock()
+	if mine != rec {
+		t.Fatalf("the process remembers %+v, the store has %+v", mine, rec)
+	}
+	if st := r.p.InitState(); st.Status != InitStopped || st.Month != 4 {
+		t.Fatalf("state = %+v", st)
+	}
+}
+
+func TestTheFailureHintSuggestsANewTask(t *testing.T) {
+	if !strings.Contains(InitFailedMessage, "Press Initialise") || !strings.Contains(InitFailedMessage, "restart the demo's task") {
+		t.Fatalf("InitFailedMessage = %q", InitFailedMessage)
+	}
+}

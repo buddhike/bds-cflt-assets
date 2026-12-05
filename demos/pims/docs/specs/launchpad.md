@@ -264,14 +264,14 @@ attributes that begin `init_`. It adds no table, no call and no permission.
 
 | Attribute | Holds |
 |---|---|
-| `init_status` | `loading`, `stopped` or `done`. Absent means not initialised. |
+| `init_status` | `loading`, `stopped` or `done`. Absent, or empty (a claim a stop gave back before its load began), means not initialised. |
 | `init_gen` | The ECS task id whose MySQL holds the history. Another task's record counts as none. |
 | `init_run` | The name of the load that owns the claim, new at each press. Every write is conditional on it. A record without it (written before the field) is owned by the empty name. |
 | `init_start` | The simulator's start date, fixed at the first claim. |
 | `init_seed` | The generator's seed, fixed with it. |
 | `init_months`, `init_rows`, `init_elapsed_ms` | The checkpoint: months written, rows written, time spent. |
 
-* **Claim first.** `SetInit` is a conditional `UpdateItem`, on `init_status` absent, or on the
+* **Claim first.** `SetInit` is a conditional `UpdateItem`, on `init_status` absent or empty (`attribute_not_exists(#s) OR #s = :none`), or on the
   status, generation and run the press read. Of two presses one wins, and a load that was superseded
   cannot overwrite the one that follows.
 * **Same calls.** It uses `GetItem` (strongly consistent) and `UpdateItem`, which the role has. The
