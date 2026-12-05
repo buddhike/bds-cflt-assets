@@ -85,6 +85,8 @@ patient belongs to, and stops:
   that stops answering ends the step with an error and does not hang it, and the generator is
   free again. A write that loses a race to someone else's (a console booking the same slot, or
   taking the same MRN) is tried again, up to five times, as the simulator treats a lost race.
+* The seed is not [Initialise](design.md#initialise), which loads the history when a person asks.
+  Setup never calls it.
 * While it runs, a start is refused for the moment it takes (the generator has one
   writer at a time), and a seed that finds the simulator running skips itself: the
   simulator writes to every table.
@@ -215,7 +217,8 @@ Whether a simulation runs is kept in a DynamoDB table of this instance, made by
 * The name is `<launchpad_demo_id>-<suffix>-state`, with the same suffix as the other
   resources, so two instances never share it.
 * `PAY_PER_REQUEST`, partition key `id` (a string), one item (`id = simulation`) with
-  `running` (a boolean) and `updated`. No deletion protection and no point-in-time
+  `running` (a boolean) and `updated`, and the `init_*` attributes of the
+  [Initialise claim](#the-initialise-claim). No deletion protection and no point-in-time
   recovery, so `terraform destroy` removes it. Launchpad's tags come from the
   provider's `default_tags`.
 
@@ -254,6 +257,30 @@ How it is used (`internal/simstate`, `Pipeline.StartSimulation`):
   this task (the engine stopped itself after repeated database errors), a start resets
   the record and claims it again.
 
+### The Initialise claim
+
+The Initialise step (see [design.md](design.md#initialise)) keeps its claim in the same item, in
+attributes that begin `init_`. It adds no table, no call and no permission.
+
+| Attribute | Holds |
+|---|---|
+| `init_status` | `loading`, `stopped` or `done`. Absent means not initialised. |
+| `init_gen` | The ECS task id whose MySQL holds the history. Another task's record counts as none. |
+| `init_start` | The simulator's start date, fixed at the first claim. |
+| `init_seed` | The generator's seed, fixed with it. |
+| `init_months`, `init_rows`, `init_elapsed_ms` | The checkpoint: months written, rows written, time spent. |
+
+* **Claim first.** `SetInit` is a conditional `UpdateItem`, on `init_status` absent, or on the
+  status and generation the press read. Of two presses one wins.
+* **Same calls.** It uses `GetItem` (strongly consistent) and `UpdateItem`, which the role has. The
+  contract test that keeps the role and the calls the same still holds.
+* **No AWS text.** A failure is `simstate.ErrUnavailable`, and the pipeline answers with
+  `ErrInitStateUnavailable` (`503`, "the history was not loaded: the simulation state table could not
+  be reached"). A failed load says `InitFailedMessage`. `errortext_test.go` covers the press.
+* **Not set by Launchpad.** There is no hook that starts it and no token for it. The stop path (the
+  Stop button and the control hook's `SetSimulatorState Stopped`) ends a load, as it ends a simulation.
+* **Not a simulation.** It never touches `running`.
+
 The state is one task's: the service allows one task at a time (`desired_count = 1`,
 `deployment_maximum_percent = 100`). A second task, which the service never makes, would
 see the table's claim and not its engine.
@@ -289,7 +316,7 @@ This replaces "the app has no AWS permissions". What it exposes, plainly:
   `/proc/1/environ` holds its whole environment, token included.
 * The same session already puts the **Tableflow API key and secret** where SQL can use them (it
   creates the Iceberg secret with `CLIENT_SECRET`), and the agent token is readable as above. The role adds a third secret to that set, and the narrowest one: with it
-  one can read and update the one item of the state table, which holds a `running` flag. A
+  one can read and update the one item of the state table, which holds a `running` flag and the Initialise claim. A
   stolen credential cannot touch another item, another table or another service.
 * **Approved members, not only the owner, can now open the demo and run that SQL.** A person
   Launchpad lets in with a signed link has the same query window as its owner.
@@ -350,7 +377,8 @@ Authorization: Bearer <control token>
 | `500 {"error": "…"}` | It tried and failed, for example the table could not be written (the engine has stopped), or it did not finish in 9 seconds. The text is fixed. Never `502`, `503` or `504` |
 
 `SetSimulatorState` with `Stopped` is idempotent, and goes through the same path as the
-Stop button: the engine stops, then `running=false` is written.
+Stop button: the engine stops, then `running=false` is written. A history load, if one runs, is
+stopped too and recorded `stopped`, so Initialise can resume it; `applied` says something was stopped.
 
 ## Resources
 
@@ -395,8 +423,15 @@ confirmed pattern can use it without a Terraform change.
 
 ## UI
 
-* **Rail.** Console, Resources, DuckDB and Simulate are the pages, in that order; Metrics,
-  Logs and Data flow are the drawers.
+* **Rail.** Console, Resources, Initialise, DuckDB and Simulate are the pages, in that order;
+  Metrics, Logs and Data flow are the drawers. Console and Resources stay first, as in every
+  Launchpad demo.
+* **Initialise** is the page where an administrator presses the one-time load of the history
+  (see [design.md](design.md#initialise)) before publishing the demo in Launchpad. It starts
+  only on that press. The demo cannot tell an administrator from a member, so it does not hide the
+  button: the claim makes a second press harmless, and Launchpad's hiding of an unpublished
+  instance is what keeps members out until then. The tour does not mention it: a member sees an
+  instance that is already initialised.
 * **Narrate** is a button in the top bar. It starts a guided tour (`frontend/src/tour.ts`,
   on `libs/guide`) only when pressed, never by itself. The tour waits for setup, asks the
   person to register a patient and book an appointment for that patient (the app

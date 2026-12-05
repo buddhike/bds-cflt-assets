@@ -163,6 +163,7 @@ The server is the control plane. It also hosts the two long-running behaviours.
   7. Enable Tableflow.
   8. Start the Tableflow metrics monitor.
 - **Simulator** writes the clinic's events to MySQL. See [Simulation](#simulation).
+- **Initialise** loads five years of history into MySQL, once, when a person presses it. See [Initialise](#initialise).
 - **Console** lets the operator write patients and appointments by hand. See [Console](#console).
 - **Monitor** polls Tableflow's freshness metrics. See [Observability](#observability).
 - **Secrets** are handled narrowly:
@@ -180,6 +181,7 @@ The UI has a rail on the left. The rail holds pages and drawers.
 |---|---|---|
 | Console | Page | The patient and appointment flows. See [Console](#console). |
 | Resources | Page | The Confluent Cloud objects the demo made, each with a link into the console. See [Launchpad](launchpad.md#resources). |
+| Initialise | Page | The step that loads the history: not initialised, loading with progress, stopped or done. See [Initialise](#initialise). |
 | DuckDB | Page | The query carousel, the query editor and the table helper. See [Querying the Tableflow tables](#querying-the-tableflow-tables). |
 | Simulate | Page | Start and stop, the rate, the counts and the events by kind. |
 | Metrics | Drawer | Tableflow's freshness charts. |
@@ -191,7 +193,7 @@ Rules:
 - The console is the page the UI opens on.
 - Exactly one page shows. A page that is not showing stays mounted, so a form, a query and its result survive a page change.
 - A drawer opens beside the page and stays open across page changes. Each drawer remembers its width.
-- A green dot on **Simulate** shows the simulator running, from any page.
+- A green dot on **Simulate** shows the simulator running, from any page. A pulsing dot on **Initialise** shows the history loading.
 - **Simulate** says that nothing runs until Start is pressed, and how long it takes for events to reach MySQL (a second) and the Iceberg tables (a few minutes).
 - **Narrate**, in the top bar, starts a guided tour (see [Launchpad](launchpad.md#ui)). It starts only when pressed.
 
@@ -215,7 +217,7 @@ gives Tableflow something to replicate at all times.
   person, is answered `200` with `started: false`, and its rate is not applied. If the table
   cannot be reached the start fails. See [Launchpad](launchpad.md#simulation-state).
 * Launchpad can stop a running simulation through the control hook, by the same path as the
-  Stop button. It never starts one.
+  Stop button. It never starts one. The same stop ends a history load (see [Initialise](#initialise)).
 * Each event is one write against MySQL, or one transaction when it touches two
   tables.
 
@@ -369,6 +371,155 @@ arrive with the new schema and no migration exists. A database left over from an
 version (a long-lived local MySQL) is refused, with an error that names the missing
 column, and must be recreated. The Terraform for `practices` adds a topic and replaces
 nothing.
+
+## Initialise
+
+Initialise gives the demo a past. It writes five years of clinic history to MySQL, so that a
+page can compare today with the clinic's own normal. Debezium and Tableflow carry the rows like any
+other. The code is `internal/history` (the generator) and `internal/pipeline/init.go` (the claim and
+the load).
+
+Scope:
+
+* In scope: one load per demo, resumable, stoppable, with progress in the UI.
+* Out of scope: a Launchpad hook (Launchpad has none), a new token, a Flink job, updates or
+  deletes. The history is inserts only.
+
+### Who starts it
+
+* **Nothing starts it but a person.** Setup, the start of a task, a restart and opening the page
+  leave it off. An administrator presses **Initialise** once, after setup, and then publishes the
+  demo in Launchpad. Launchpad hides an unpublished instance from members.
+* It is **not a simulation**. It does not claim or release the simulation state, counts nothing in
+  the simulator's stats and starts no simulator. Setup's seed is not it either.
+* It needs setup done: the connector registered and Tableflow enabled. Before that `POST /api/init` answers
+  `409`.
+* It never runs beside the simulator. A press while the simulator runs is refused (`409`), and so is
+  a Start during the load. The simulator numbers medical records from the highest there is.
+
+### What is written
+
+| Item | Value |
+|---|---|
+| Practices | The eight of the roster (`sim.Practices`), written first through `sim.EnsurePractice`. |
+| Providers | The sixty of the roster. The demo practice's are there from day one; the others join over the years. Each works four or five days, has about three weeks of leave a year and takes the odd sick day. |
+| Patients | 25,000, of whom 8,000 are registered before the first day. Registrations ramp up over the years. About 0.4% a month leave. |
+| Age and sex | About 19% under 18, 33% aged 18 to 39, 31% aged 40 to 64 and 17% aged 65 or more. F 51%, M 48%, X 1%. Older patients come more often. |
+| Appointments | About 660,000. All have an outcome: `COMPLETED` (about 90%), `CANCELLED` (about 6%) or `NO_SHOW` (about 5%). |
+| Visits | About 610,000: one per completed appointment, plus walk-ins and emergencies (more in winter). |
+| Span | Five years, ending the day before the simulator's start date. |
+| Total | About 1.29 million rows. |
+
+The scale is constants in `internal/history/config.go` (`Years`, `TotalPatients`, `InitialPatients`,
+`BaseFill`, `WalkInsPerDay` and the rest). Volume follows `BaseFill`, the share of provider slots booked.
+
+Shape of the data, which tests check:
+
+| Pattern | How it shows |
+|---|---|
+| Weekdays | Closed at weekends and on US public holidays. Monday is busiest, Friday quietest. |
+| Hours | A lunch dip at 12:00. Busy mornings, with a Monday and Tuesday peak from 09:00 to 12:00. Friday afternoon about half of Monday's. |
+| Seasons | A lull in July and August. A thin week at the new year. A winter respiratory surge: more walk-ins, urgent appointments and respiratory diagnoses from December to February. |
+| Trend | Demand rises about 4% a year, and providers join. |
+| Types | `FOLLOW_UP` is commonest, then `ANNUAL`, `TELEHEALTH`, `URGENT` and `NEW_PATIENT`. A patient registered during the history has a `NEW_PATIENT` first appointment. |
+| Outcomes | No-shows and cancellations rise through the day, and are higher for new patients. A confirmed patient rarely misses. |
+| Reminders | `reminder_sent_at` is 09:00 UTC, two days before. `URGENT` appointments and about 4% of the others get none. |
+| Confirmations | About 77% of appointments not cancelled are `CONFIRMED`, with each practice within a few points of that. `confirmed_at` is spread over the two days, and always at least an hour before the appointment and never after 07:00 UTC on the day. |
+| Bad days | Five. Two storms (every practice: fewer, many cancellations, low confirmation) and three reminder outages (one practice: few reminders sent, so few confirmations). One outage is on a Tuesday of the demo practice. A robust median ignores them. |
+
+The **demo practice** is Riverside Family Practice, id `1` (`history.DemoPracticeID`). Its Tuesday
+mornings are the stable baseline the "normal day" page measures against:
+
+* The 09:00 and 09:30 blocks are full: about 14 appointments each, all of 15 minutes, none `URGENT`.
+* Of the appointments in a block that the patient did not cancel, the nearest whole number to 78%
+  are `CONFIRMED`. A block is never more than half an appointment off 78%.
+* A test asserts the median and mean within two points of 78%, no ordinary block more than eight
+  points away, and a standard deviation under 3.5 points, over about 250 Tuesdays.
+* A *confirmation rate* means `CONFIRMED` divided by appointments whose `confirmation_status` is not
+  `CANCELLED_BY_PATIENT`. Queries on the baseline must use the same denominator.
+
+### Rules the rows keep
+
+The generator keeps the simulator's domain rules, and tests check each:
+
+* One appointment per patient per day, and no provider double booked, with a 30-minute appointment
+  holding both its slots.
+* Appointments on 15-minute slots inside 08:00 to 17:00 UTC on a business day.
+* A visit only for a completed appointment, one visit per appointment, never before its due time.
+  A walk-in's patient has nothing else that day.
+* A patient is registered at a practice, books at it and is seen at it.
+* No row is dated after the last day of the history. Every business time is the simulator's clock,
+  never `now()`.
+* No unique key is hit: each row has its own id and the keys of `schema.sql` hold.
+
+### Ids, start date and determinism
+
+* The same seed and start date always give the same rows with the same ids, which is what makes a
+  resume safe. The seed is the simulator's (set when setup attaches the database), and the start
+  date is fixed at the first claim.
+* The start date is the day the simulator would start now (UTC). If a row is already in
+  `appointments` or `visits` (the seed's), the history ends the day before the earliest such row, so
+  it never meets one. The history starts five years before that.
+* Ids start above 1,000,000 (`PatientIDBase`, `AppointmentIDBase`, `VisitIDBase`), and medical record
+  numbers are `M` and nine digits from 1,000,001, above the seed's and the console's. The simulator
+  carries on after the highest.
+* Rows are `INSERT IGNORE` on their id, 1,000 to a statement, a month at a time: patients, then
+  appointments, then visits. A month written twice adds nothing.
+
+### The claim, and resuming
+
+The claim lives in the instance's DynamoDB item, in attributes of its own (`init_status`,
+`init_gen`, `init_start`, `init_seed`, `init_months`, `init_rows`, `init_elapsed_ms`). It uses the
+`GetItem` and `UpdateItem` the task role already has. The role is not widened.
+
+| `init_status` | Meaning | A press |
+|---|---|---|
+| absent | Not initialised. | Claims it with a conditional write, then loads. |
+| `loading` | A load began. | `409` if one runs here. If none does (a restart cut it off), resumes. |
+| `stopped` | A load ended early: a stop, an error, or `Close`. | Resumes from `init_months`. |
+| `done` | The history is written. | `409 already initialised`. Final. |
+
+* **Claim first.** A press reads the record and writes `loading` conditionally on what it read, before
+  anything is written. Of several presses one wins. The others get `409` (`the history is already loading`,
+  or `already initialised: the history is loaded`).
+* **The generation scopes the claim.** `init_gen` is the ECS task id, as Debezium's generation is.
+  MySQL's data dies with its task, so a record of an earlier task counts as none, and a new task can
+  initialise.
+* **Checkpoints.** After each month is written the record gets `init_months`, `init_rows` and the elapsed
+  time. A resume generates the finished months again without writing them (it takes about a second),
+  and writes from the next. At most the month in flight is written twice, and `INSERT IGNORE` makes that
+  harmless.
+* **A stopped load can be resumed.** An unfinished record (`loading` with no load here, or `stopped`) is
+  resumable by pressing Initialise again. A failure is `stopped` too.
+* **Stopping.** The Stop button (Simulate or Initialise pages), the control hook and `Close` all call
+  `Service.StopSimulation`, which cancels the load between two statements and records `stopped`.
+* **Fail closed.** If DynamoDB cannot be reached the press answers `503` with a fixed sentence, and
+  nothing is written.
+
+### API and events
+
+| Route or event | Behaviour |
+|---|---|
+| `POST /api/init` | Behind the access gate and `X-PIMS: 1`. `202` with the state when a load starts. `409` when already loaded, loading, not ready, or the simulator runs. `503` when the claim cannot be recorded. |
+| `GET /api/state` | Has `init`: `status` (`not_started`, `loading`, `stopped`, `failed`, `done`), `ready`, `phase`, `rows`, `total`, `month`, `months`, `elapsedMs`, `from`, `to`, `message`. |
+| `init:progress` | SSE, at most every 400 ms, with the whole state: `rows` of `total`, `phase` (`planning`, then `loading`). |
+| `init:done` | SSE, the final state. |
+| `init:failed` | SSE for a load that stopped or failed. `message` is a fixed sentence. The cause goes to the process log only. |
+
+### Load time
+
+* **Writing to MySQL, measured.** `go run ./cmd/historytrial -fresh` loads the history into a local
+  MariaDB 11.8 with `binlog_format=ROW` and `sync_binlog=1`: 1,293,810 rows in 12.7 s, about 100,000 rows/s.
+  That is MariaDB on a laptop-class disk, not the 2 vCPU ECS task. Expect the same order, a minute or
+  two.
+* **Debezium and Tableflow, estimated, not measured.** They cannot be run without Confluent Cloud.
+  Debezium's MySQL connector reads the binlog on one task. At 2,000 to 10,000 events a second, which is
+  the usual range for Avro to a remote broker, 1.29 million rows take 2 to 11 minutes. The task has
+  2 vCPUs shared with MySQL, DuckDB and the app, so the slow end is likelier. Tableflow adds about
+  three minutes of commit lag. The estimate is 5 to 20 minutes end to end, under the 30 minutes
+  taken as the limit, so the volume was kept. The first deployed load should be timed and this
+  section corrected.
+* The UI shows the elapsed time of the MySQL load, and says that Debezium and Tableflow take longer.
 
 ## Console
 

@@ -49,12 +49,13 @@ cd tf && terraform init -backend=false && terraform test
 
 ## Find your way around
 
-The left rail has four pages and three drawers. **Narrate**, in the top bar, walks you through them.
+The left rail has five pages and three drawers. **Narrate**, in the top bar, walks you through them.
 
 | Item | Kind | What it does |
 |---|---|---|
 | **Console** | Page | Works the clinic's records by hand. It opens first. |
 | **Resources** | Page | Lists what the demo made in Confluent Cloud, each with a link into the console. Links that have not been checked against a live console say **Unverified**. |
+| **Initialise** | Page | Loads five years of clinic history into MySQL, once. An administrator presses it after setup and then publishes the demo in Launchpad. |
 | **DuckDB** | Page | Runs SQL on the Tableflow tables. A carousel offers 50 ready-made queries. |
 | **Simulate** | Page | Starts and stops the simulator, sets its rate and shows its counts. |
 | **Metrics** | Drawer | Charts how fresh the Tableflow tables are. |
@@ -66,6 +67,9 @@ The left rail has four pages and three drawers. **Narrate**, in the top bar, wal
 - Nothing starts the simulator but you. Setup writes one patient, one appointment and one visit, so that every topic has a schema, and no more.
 - Start it on **Simulate**. Events reach MySQL within a second, and the Iceberg tables a few minutes later. A green dot on the rail shows it running.
 - If someone else starts it first, your Start is ignored.
+- Nothing loads the history but you. Press **Initialise** once, after setup: it writes about 25,000 patients and 1.3 million appointments and visits to MySQL, ending the day before the simulator's clock starts. A second press is refused. If it stops, press it again and it carries on from the last month written.
+- The load into MySQL takes about a minute or two. Debezium and Tableflow then carry the rows to the Iceberg tables, which takes longer. The page shows the elapsed time of the MySQL load.
+- Initialise and the simulator do not run together. The Stop button, and Launchpad's control hook, stop either.
 - **Narrate** is a guided tour. It waits for setup, asks you to register a patient and book an appointment for them, and ends with a DuckDB query for that patient. It starts only when you press it.
 
 ## Work the records by hand
