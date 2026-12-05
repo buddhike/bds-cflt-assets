@@ -66,9 +66,11 @@ func (f *itemTable) UpdateItem(_ context.Context, in *dynamodb.UpdateItemInput, 
 		if in.ExpressionAttributeNames["#s"] != "init_status" || str("init_status") != "\x00absent" {
 			return nil, &types.ConditionalCheckFailedException{}
 		}
-	case "#s = :es AND #g = :eg":
+	case "#s = :es AND #g = :eg AND (attribute_not_exists(#rn) OR #rn = :er)":
+		run := str("init_run")
 		if str("init_status") != in.ExpressionAttributeValues[":es"].(*types.AttributeValueMemberS).Value ||
-			str("init_gen") != in.ExpressionAttributeValues[":eg"].(*types.AttributeValueMemberS).Value {
+			str("init_gen") != in.ExpressionAttributeValues[":eg"].(*types.AttributeValueMemberS).Value ||
+			(run != "\x00absent" && run != in.ExpressionAttributeValues[":er"].(*types.AttributeValueMemberS).Value) {
 			return nil, &types.ConditionalCheckFailedException{}
 		}
 	default:
@@ -93,6 +95,8 @@ func (f *itemTable) UpdateItem(_ context.Context, in *dynamodb.UpdateItemInput, 
 			f.item[name] = in.ExpressionAttributeValues[":r"]
 		case "#e":
 			f.item[name] = in.ExpressionAttributeValues[":e"]
+		case "#rn":
+			f.item[name] = in.ExpressionAttributeValues[":rn"]
 		case "#u":
 			f.item[name] = in.ExpressionAttributeValues[":now"]
 		}
@@ -228,5 +232,66 @@ func TestMemoryInitFollowsItsError(t *testing.T) {
 func TestUsableMeansTheRecordIsOfThisTask(t *testing.T) {
 	if (InitRecord{}).Usable("g") || loading.Usable("other") || !loading.Usable("task-1") {
 		t.Error("Usable")
+	}
+}
+
+func TestAStaleRunCannotOverwriteANewerOne(t *testing.T) {
+	d, f := newItemDynamo()
+	for name, s := range map[string]InitStore{"DynamoDB": d, "memory": NewMemory()} {
+		ctx := context.Background()
+		a := loading
+		a.Run = "run-a"
+		if won, err := s.SetInit(ctx, InitRecord{}, a); !won || err != nil {
+			t.Fatalf("%s: claim: %v %v", name, won, err)
+		}
+		// A stop, then a press: run b takes over from the stopped record run a left.
+		stopped := a
+		stopped.Status = InitStopped
+		if won, _ := s.SetInit(ctx, a, stopped); !won {
+			t.Fatalf("%s: a's stop", name)
+		}
+		b := stopped
+		b.Status, b.Run, b.Months = InitLoading, "run-b", 4
+		if won, _ := s.SetInit(ctx, stopped, b); !won {
+			t.Fatalf("%s: b's claim", name)
+		}
+		// Run a's goroutine, late, writes its checkpoint and its final record: both lose.
+		late := a
+		late.Months = 9
+		if won, _ := s.SetInit(ctx, a, late); won {
+			t.Errorf("%s: the stale run's checkpoint won", name)
+		}
+		fin := a
+		fin.Status = InitStopped
+		if won, _ := s.SetInit(ctx, a, fin); won {
+			t.Errorf("%s: the stale run's final write won", name)
+		}
+		if won, _ := s.SetInit(ctx, stopped, fin); won {
+			t.Errorf("%s: a write expecting the stopped record, by a run that is not b, won over b", name)
+		}
+		if r, _ := s.InitRecord(ctx); r != b {
+			t.Errorf("%s: record = %+v, want b's %+v", name, r, b)
+		}
+		if name == "DynamoDB" {
+			f.mu.Lock()
+			f.item = nil
+			f.mu.Unlock()
+		}
+	}
+}
+
+func TestARecordFromBeforeTheRunFieldIsOwnedByTheEmptyName(t *testing.T) {
+	d, f := newItemDynamo()
+	ctx := context.Background()
+	if won, _ := d.SetInit(ctx, InitRecord{}, loading); !won {
+		t.Fatal("claim")
+	}
+	f.mu.Lock()
+	delete(f.item, "init_run") // as an item written by the previous version
+	f.mu.Unlock()
+	next := loading
+	next.Run = "new"
+	if won, err := d.SetInit(ctx, loading, next); !won || err != nil {
+		t.Fatalf("a press over a record with no run = %v %v", won, err)
 	}
 }

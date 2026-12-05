@@ -41,6 +41,11 @@ type InitRecord struct {
 	Rows   int64
 	// ElapsedMs is the time spent loading, over every run of it that was.
 	ElapsedMs int64
+	// Run names the load that owns the claim: every press that starts a load gives it a new one,
+	// and every write of the load is conditional on it, so a load that was superseded (a goroutine
+	// that outlived its stop, or a task's leftover) cannot overwrite the one that follows. A record
+	// from before the field has none, which is the empty name.
+	Run string
 }
 
 // Usable reports whether the record belongs to the database of generation: a record of an
@@ -54,8 +59,8 @@ type InitStore interface {
 	// InitRecord reads the claim, with a strongly consistent read. A table that has never been
 	// written gives the zero record.
 	InitRecord(ctx context.Context) (InitRecord, error)
-	// SetInit replaces the claim with next, if it is still what expect says (the same status and
-	// generation; the zero record for none), in one conditional write, and says whether it did.
+	// SetInit replaces the claim with next, if it is still what expect says (the same status,
+	// generation and run; the zero record for none), in one conditional write, and says whether it did.
 	// A lost write is not an error. An error means the store could not be reached.
 	SetInit(ctx context.Context, expect, next InitRecord) (bool, error)
 }
@@ -63,6 +68,7 @@ type InitStore interface {
 const (
 	attrInitStatus  = "init_status"
 	attrInitGen     = "init_gen"
+	attrInitRun     = "init_run"
 	attrInitStart   = "init_start"
 	attrInitSeed    = "init_seed"
 	attrInitMonths  = "init_months"
@@ -105,7 +111,7 @@ func (d *Dynamo) InitRecord(ctx context.Context) (InitRecord, error) {
 	seed, _ := strconv.ParseUint(str(attrInitSeed), 10, 64)
 	return InitRecord{
 		Status: str(attrInitStatus), Generation: str(attrInitGen), Start: str(attrInitStart), Seed: seed,
-		Months: int(num(attrInitMonths)), Rows: num(attrInitRows), ElapsedMs: num(attrInitElapsed),
+		Months: int(num(attrInitMonths)), Rows: num(attrInitRows), ElapsedMs: num(attrInitElapsed), Run: str(attrInitRun),
 	}, nil
 }
 
@@ -116,10 +122,10 @@ func (d *Dynamo) SetInit(ctx context.Context, expect, next InitRecord) (bool, er
 	in := &dynamodb.UpdateItemInput{
 		TableName:        aws.String(d.Table),
 		Key:              d.key(),
-		UpdateExpression: aws.String("SET #s = :s, #g = :g, #st = :st, #se = :se, #m = :m, #r = :r, #e = :e, #u = :now"),
+		UpdateExpression: aws.String("SET #s = :s, #g = :g, #st = :st, #se = :se, #m = :m, #r = :r, #e = :e, #rn = :rn, #u = :now"),
 		ExpressionAttributeNames: map[string]string{
 			"#s": attrInitStatus, "#g": attrInitGen, "#st": attrInitStart, "#se": attrInitSeed,
-			"#m": attrInitMonths, "#r": attrInitRows, "#e": attrInitElapsed, "#u": attrInitUpdated,
+			"#m": attrInitMonths, "#r": attrInitRows, "#e": attrInitElapsed, "#rn": attrInitRun, "#u": attrInitUpdated,
 		},
 		ExpressionAttributeValues: map[string]types.AttributeValue{
 			":s":   &types.AttributeValueMemberS{Value: next.Status},
@@ -129,13 +135,16 @@ func (d *Dynamo) SetInit(ctx context.Context, expect, next InitRecord) (bool, er
 			":m":   numberAttr(int64(next.Months)),
 			":r":   numberAttr(next.Rows),
 			":e":   numberAttr(next.ElapsedMs),
+			":rn":  &types.AttributeValueMemberS{Value: next.Run},
 			":now": d.stamp(),
 		},
 	}
 	if expect.Status == "" {
 		in.ConditionExpression = aws.String("attribute_not_exists(#s)")
 	} else {
-		in.ConditionExpression = aws.String("#s = :es AND #g = :eg")
+		// A record with no init_run (from before the field) is owned by the empty name.
+		in.ConditionExpression = aws.String("#s = :es AND #g = :eg AND (attribute_not_exists(#rn) OR #rn = :er)")
+		in.ExpressionAttributeValues[":er"] = &types.AttributeValueMemberS{Value: expect.Run}
 		in.ExpressionAttributeValues[":es"] = &types.AttributeValueMemberS{Value: expect.Status}
 		in.ExpressionAttributeValues[":eg"] = &types.AttributeValueMemberS{Value: expect.Generation}
 	}
@@ -164,7 +173,7 @@ func (m *Memory) SetInit(_ context.Context, expect, next InitRecord) (bool, erro
 	if m.Err != nil {
 		return false, m.Err
 	}
-	if m.init.Status != expect.Status || (expect.Status != "" && m.init.Generation != expect.Generation) {
+	if m.init.Status != expect.Status || (expect.Status != "" && (m.init.Generation != expect.Generation || m.init.Run != expect.Run)) {
 		return false, nil
 	}
 	m.init = next

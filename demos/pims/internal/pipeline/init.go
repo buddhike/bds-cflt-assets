@@ -2,6 +2,8 @@ package pipeline
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"log/slog"
 	"time"
@@ -102,7 +104,6 @@ type initRun struct {
 // load's progress. Guarded by Pipeline.mu.
 type initState struct {
 	rec     InitRecord
-	loaded  bool // rec is what the table said, or what this process has written since
 	run     *initRun
 	baseMs  int64 // the time spent by the runs before this one
 	failed  bool
@@ -159,7 +160,7 @@ func (p *Pipeline) loadInitRecord(ctx context.Context) {
 	if !rec.Usable(p.generation) {
 		rec = InitRecord{}
 	}
-	p.init.rec, p.init.loaded = rec, true
+	p.init.rec = rec
 }
 
 // initStateLocked is the state as the UI sees it. The caller must hold p.mu.
@@ -295,7 +296,7 @@ func (p *Pipeline) StartInit(ctx context.Context) error {
 	if err != nil {
 		return p.initStateDown(cctx)
 	}
-	next := InitRecord{Status: simstate.InitLoading, Generation: gen, Start: rec.Start, Seed: rec.Seed, Months: rec.Months, Rows: rec.Rows, ElapsedMs: rec.ElapsedMs}
+	next := InitRecord{Status: simstate.InitLoading, Generation: gen, Start: rec.Start, Seed: rec.Seed, Months: rec.Months, Rows: rec.Rows, ElapsedMs: rec.ElapsedMs, Run: newRunID()}
 	switch {
 	case rec.Usable(gen) && rec.Status == simstate.InitDone:
 		p.remember(rec)
@@ -320,7 +321,7 @@ func (p *Pipeline) StartInit(ctx context.Context) error {
 		if !earliest.IsZero() && midnight(earliest).Before(start) {
 			start = midnight(earliest)
 		}
-		next = InitRecord{Status: simstate.InitLoading, Generation: gen, Start: start.Format(time.DateOnly), Seed: p.initSeed()}
+		next = InitRecord{Status: simstate.InitLoading, Generation: gen, Start: start.Format(time.DateOnly), Seed: p.initSeed(), Run: next.Run}
 	}
 	won, err := store.SetInit(cctx, rec, next)
 	switch {
@@ -356,7 +357,7 @@ func (p *Pipeline) StartInit(ctx context.Context) error {
 		p.releaseInit(next)
 		return ErrStartCancelled
 	}
-	p.init.rec, p.init.loaded, p.init.run = next, true, run
+	p.init.rec, p.init.run = next, run
 	p.init.failed, p.init.stopped = false, false
 	p.init.prog = history.Progress{Phase: history.PhasePlanning, Rows: next.Rows, Month: next.Months}
 	p.init.began, p.init.sent, p.init.baseMs = time.Now(), time.Time{}, next.ElapsedMs
@@ -372,6 +373,13 @@ func (p *Pipeline) initStage(stage string) {
 	if p.initHook != nil {
 		p.initHook(stage)
 	}
+}
+
+// newRunID names a load, for the claim's owner token.
+func newRunID() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
 }
 
 // ErrInitDatabase is returned when the clinic's database did not answer before the load began.
@@ -390,7 +398,17 @@ func (p *Pipeline) initSeed() uint64 {
 
 func (p *Pipeline) remember(rec InitRecord) {
 	p.mu.Lock()
-	p.init.rec, p.init.loaded = rec, true
+	p.init.rec = rec
+	p.mu.Unlock()
+}
+
+// rememberFor is remember for a load's own goroutine: it changes what the process knows only while
+// that load is the one installed, so a goroutine that outlived its place cannot rewrite the next one's.
+func (p *Pipeline) rememberFor(run *initRun, rec InitRecord) {
+	p.mu.Lock()
+	if p.init.run == run {
+		p.init.rec = rec
+	}
 	p.mu.Unlock()
 }
 
@@ -439,7 +457,7 @@ func (p *Pipeline) loadHistory(ctx context.Context, run *initRun, store simstate
 			return false
 		}
 		cur = next
-		p.remember(next)
+		p.rememberFor(run, next)
 		return true
 	}
 
@@ -472,7 +490,7 @@ func (p *Pipeline) loadHistory(ctx context.Context, run *initRun, store simstate
 				return errInitClaimUnwritten
 			}
 			cur = next
-			p.remember(next)
+			p.rememberFor(run, next)
 			return nil
 		},
 	})
@@ -493,17 +511,22 @@ func (p *Pipeline) loadHistory(ctx context.Context, run *initRun, store simstate
 			final.Months, final.Rows = 0, 0
 		}
 	}
-	p.mu.Lock()
-	p.init.run = nil
-	p.init.failed, p.init.stopped = failed, !failed && err != nil
-	if err == nil {
-		p.init.prog = history.Progress{Phase: history.PhaseLoading, Rows: plan.Total, Total: plan.Total, Month: len(plan.MonthRows), Months: len(plan.MonthRows)}
-	}
-	p.mu.Unlock()
+	// The run stays installed until the final write is made (or has lost): a press, a start of the
+	// simulator and a stop all see a load that is still ending, and a load that ended cannot be
+	// followed by another whose record this one then overwrites.
 	if !set(final) {
-		p.remember(final) // the claim is not what it was (or could not be written): this process still knows
+		p.rememberFor(run, final) // the claim is not what it was (or could not be written): this process still knows
 		p.log.Warn("Could not record how the history load ended")
 	}
+	p.mu.Lock()
+	if p.init.run == run {
+		p.init.run = nil
+		p.init.failed, p.init.stopped = failed, !failed && err != nil
+		if err == nil {
+			p.init.prog = history.Progress{Phase: history.PhaseLoading, Rows: plan.Total, Total: plan.Total, Month: len(plan.MonthRows), Months: len(plan.MonthRows)}
+		}
+	}
+	p.mu.Unlock()
 	switch {
 	case err == nil:
 		p.log.Info("Loading the history finished", "rows", plan.Total, "elapsed_ms", final.ElapsedMs)

@@ -780,3 +780,47 @@ func TestALoadThatEndsShortOfRowsFailsClosedAndTheCauseStaysPrivate(t *testing.T
 	}
 	r.waitStatus(t, InitDone)
 }
+
+func TestALoadThatLostItsPlaceCannotOverwriteTheClaimOfANewerRun(t *testing.T) {
+	r, _ := newInitRig(t, "g1", nil, func(s *loadSink) { s.gate = make(chan struct{}) })
+	if err := r.p.StartInit(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	mine, _ := r.state.InitRecord(context.Background())
+	if mine.Run == "" {
+		t.Fatalf("the claim has no run: %+v", mine)
+	}
+	// Another load takes over the claim while this one is held in its first write.
+	newer := mine
+	newer.Run, newer.Months, newer.Rows = "a-newer-run", 7, 1234
+	if won, err := r.state.SetInit(context.Background(), mine, newer); !won || err != nil {
+		t.Fatalf("takeover: %v %v", won, err)
+	}
+	close(r.sink.gate)
+	st := r.waitStatus(t, InitFailed, InitDone)
+	if st.Status != InitFailed {
+		t.Fatalf("a load that lost its claim ended %q", st.Status)
+	}
+	if got, _ := r.state.InitRecord(context.Background()); got != newer {
+		t.Fatalf("the stale load wrote over the newer claim: %+v, want %+v", got, newer)
+	}
+}
+
+func TestEachPressGivesTheLoadItsOwnRun(t *testing.T) {
+	r, _ := newInitRig(t, "g1", nil, func(s *loadSink) { s.sleep = 3 * time.Millisecond })
+	if err := r.p.StartInit(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	first, _ := r.state.InitRecord(context.Background())
+	if _, err := stopWithin(t, r.p, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.p.StartInit(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	second, _ := r.state.InitRecord(context.Background())
+	if first.Run == "" || second.Run == "" || first.Run == second.Run {
+		t.Fatalf("runs %q and %q, want two different names", first.Run, second.Run)
+	}
+	r.waitStatus(t, InitDone)
+}
