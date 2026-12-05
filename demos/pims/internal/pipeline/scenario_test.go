@@ -986,3 +986,126 @@ func TestACheckThatPanicsReleasesItsFlight(t *testing.T) {
 		t.Fatalf("the next check: %+v, %v", rep, err)
 	}
 }
+
+func (r *scnRig) stageHook(fn func(stage string)) {
+	r.p.mu.Lock()
+	r.p.scnHook = fn
+	r.p.mu.Unlock()
+}
+
+// A stop that came during the last step of the start, when the run was made and not yet installed, is
+// honoured even though the stop could not take simMu: nothing is left playing, and the claim is given back.
+func TestAStopDuringTheLastStepOfTheStartIsHonoured(t *testing.T) {
+	r := newScnRig(t, nil)
+	old := stopLockWait
+	stopLockWait = 20 * time.Millisecond // the stop gives up on the lock the start holds
+	t.Cleanup(func() { stopLockWait = old })
+	var stopped atomic.Bool
+	r.stageHook(func(stage string) {
+		if stage == "booked" && stopped.CompareAndSwap(false, true) {
+			if was, err := r.p.StopSimulation(); !was || err != nil { // abandons the start's context
+				t.Errorf("the stop during the start = %v, %v", was, err)
+			}
+		}
+	})
+	_, err := r.p.StartScenario(context.Background(), false, 6)
+	if !errors.Is(err, ErrStartCancelled) {
+		t.Fatalf("the start = %v, want ErrStartCancelled", err)
+	}
+	if st := r.p.ScenarioState(); st.Running || st.Status == ScenarioPlaying || !st.Available {
+		t.Fatalf("state = %+v: a scenario is playing after a stop", st)
+	}
+	r.p.mu.Lock()
+	installed := r.p.scn
+	r.p.mu.Unlock()
+	if installed != nil {
+		t.Fatal("the cancelled start's run was installed")
+	}
+	if rec, _ := r.state.ScenarioRecord(context.Background()); rec.Status != simstate.ScenarioStopped {
+		t.Fatalf("the claim = %+v, want stopped", rec)
+	}
+	// And nothing is playing against the database: no write after a moment.
+	r.wall.add(time.Hour)
+	time.Sleep(100 * time.Millisecond)
+	if _, _, resent := r.store.counts(); resent != 0 {
+		t.Fatalf("the run went on playing: %d same-day reminders", resent)
+	}
+	// The next press starts the next Tuesday cleanly.
+	r.stageHook(nil)
+	if _, err := r.p.StartScenario(context.Background(), false, 6); err != nil {
+		t.Fatalf("a start after it: %v", err)
+	}
+}
+
+// Two toggles at once leave the record, the run and the process's copy agreeing, whichever came last.
+func TestConcurrentTogglesLeaveStoreAndRunAgreeing(t *testing.T) {
+	r := newScnRig(t, nil)
+	if _, err := r.p.StartScenario(context.Background(), false, 1); err != nil {
+		t.Fatal(err)
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	var first atomic.Bool
+	r.stageHook(func(stage string) {
+		if stage == "fail-recorded" && first.CompareAndSwap(false, true) {
+			close(entered)
+			<-release // the first toggle has written the record and not yet set the run
+		}
+	})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if _, err := r.p.SetScenarioFail(context.Background(), true); err != nil {
+			t.Errorf("first toggle: %v", err)
+		}
+	}()
+	<-entered
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if _, err := r.p.SetScenarioFail(context.Background(), false); err != nil {
+			t.Errorf("second toggle: %v", err)
+		}
+	}()
+	time.Sleep(50 * time.Millisecond) // the second gets as far as it can
+	close(release)
+	wg.Wait()
+	rec, _ := r.state.ScenarioRecord(context.Background())
+	r.p.mu.Lock()
+	mine := r.p.scn.rec
+	r.p.mu.Unlock()
+	if run := r.p.scn.run.Stats().Fail; rec.Fail != run || mine.Fail != run {
+		t.Fatalf("the record says %v, the run %v, the process's copy %v", rec.Fail, run, mine.Fail)
+	}
+}
+
+// A toggle that finds the clock past 08:00 only after it wrote the record puts back what the record was,
+// even when its caller has gone.
+func TestTheToggleRollbackRestoresTheRecordAsItWas(t *testing.T) {
+	r := newScnRig(t, nil)
+	if _, err := r.p.StartScenario(context.Background(), false, sim.MaxScenarioSpeed); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := r.state.ScenarioRecord(context.Background())
+	ctx, cancel := context.WithCancel(context.Background())
+	r.stageHook(func(stage string) {
+		if stage == "fail-recorded" {
+			r.wall.add(time.Hour) // the clock passes 08:00 now
+			cancel()              // and the caller leaves
+		}
+	})
+	_, err := r.p.SetScenarioFail(ctx, true)
+	if !errors.Is(err, sim.ErrScenarioTooLate) {
+		t.Fatalf("err = %v, want ErrScenarioTooLate", err)
+	}
+	after, _ := r.state.ScenarioRecord(context.Background())
+	if after != before {
+		t.Fatalf("the record was %+v and is now %+v", before, after)
+	}
+	r.p.mu.Lock()
+	mine := r.p.scn.rec
+	r.p.mu.Unlock()
+	if mine != before {
+		t.Fatalf("the process's copy = %+v, want %+v", mine, before)
+	}
+}

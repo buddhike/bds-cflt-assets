@@ -201,6 +201,7 @@ type Pipeline struct {
 	scn        *scnRun
 	store      sim.Store
 	onScenario func(ScenarioEvent)
+	scnHook    func(stage string) // for tests: called at points of StartScenario and SetScenarioFail
 }
 
 // New returns a Pipeline. onStep and onLatency are called from background

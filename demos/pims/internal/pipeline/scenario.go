@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime/debug"
+	"sync"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
@@ -110,6 +111,7 @@ type scnRun struct {
 	run *sim.ScenarioRun
 	// Guarded by Pipeline.mu.
 	rec      simstate.ScenarioRecord
+	failMu   sync.Mutex // serialises the failure toggle: store, run and rec change together
 	ended    bool
 	finished bool
 	failed   bool
@@ -348,6 +350,7 @@ func (p *Pipeline) StartScenario(ctx context.Context, fail bool, speed float64) 
 	if ok, err := scnStore.SetScenario(cctx, next, started); err == nil && ok {
 		next = started
 	}
+	p.scenarioStage("booked")
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -356,6 +359,17 @@ func (p *Pipeline) StartScenario(ctx context.Context, fail bool, speed float64) 
 		run.Stop()
 		return ScenarioState{}, ErrClosed
 	}
+	// A stop that came during the last step looked for a run before this one was installed, found none,
+	// and (the lock being held by this start) may have given up waiting for it: it cancelled this start's
+	// context, so look at that under the lock that installs the run, and install nothing. The run's
+	// own end handler gives the claim back.
+	if cctx.Err() != nil {
+		p.mu.Unlock()
+		lcancel()
+		close(sr.loopDone)
+		run.Stop()
+		return ScenarioState{}, ErrStartCancelled
+	}
 	sr.rec = next
 	p.scn = sr
 	p.mu.Unlock()
@@ -363,6 +377,16 @@ func (p *Pipeline) StartScenario(ctx context.Context, fail bool, speed float64) 
 	p.log.Info("Scenario started", "day", day.Format(time.DateOnly), "fail", fail, "speed", speed)
 	p.emitScenario(EventScenario, nil)
 	return p.ScenarioState(), nil
+}
+
+// scenarioStage is a test's way to stop a call at a point; nil in the running program.
+func (p *Pipeline) scenarioStage(stage string) {
+	p.mu.Lock()
+	fn := p.scnHook
+	p.mu.Unlock()
+	if fn != nil {
+		fn(stage)
+	}
 }
 
 // ErrScenarioDatabase is returned when the scenario's day could not be booked.
@@ -482,12 +506,23 @@ func (p *Pipeline) SetScenarioFail(ctx context.Context, fail bool) (ScenarioStat
 		p.mu.Unlock()
 		return ScenarioState{}, ErrNoScenario
 	}
-	rec := sr.rec
 	p.mu.Unlock()
 	scnStore, ok := p.scenarioStore()
 	if !ok {
 		return ScenarioState{}, ErrScenarioUnavailable
 	}
+	// The record, the run and the process's copy of the record must end up agreeing, and the store's
+	// condition does not look at the toggle (only at the run), so two presses at once could write in one
+	// order and set the run in the other. One at a time, each reading the record as the one before left it.
+	sr.failMu.Lock()
+	defer sr.failMu.Unlock()
+	p.mu.Lock()
+	if sr.ended {
+		p.mu.Unlock()
+		return ScenarioState{}, ErrNoScenario
+	}
+	rec := sr.rec
+	p.mu.Unlock()
 	if sr.run.Stats().Locked {
 		return ScenarioState{}, sim.ErrScenarioTooLate
 	}
@@ -503,9 +538,13 @@ func (p *Pipeline) SetScenarioFail(ctx context.Context, fail bool) (ScenarioStat
 	p.mu.Lock()
 	sr.rec = next
 	p.mu.Unlock()
+	p.scenarioStage("fail-recorded")
 	if err := sr.run.SetFail(fail); err != nil {
-		// The clock passed 08:00 between the look and the change: put the record back.
-		if ok, _ := scnStore.SetScenario(ctx, next, rec); ok {
+		// The clock passed 08:00 between the look and the change: put the record back, to what it was
+		// when this call began (nothing else wrote it meanwhile), whatever became of the caller's context.
+		bctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
+		defer cancel()
+		if ok, _ := scnStore.SetScenario(bctx, next, rec); ok {
 			p.mu.Lock()
 			sr.rec = rec
 			p.mu.Unlock()
