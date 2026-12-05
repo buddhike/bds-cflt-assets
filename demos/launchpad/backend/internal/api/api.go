@@ -496,6 +496,7 @@ func newStateView(user *users.User, demo *catalog.Demo, state *runs.Public, with
 		CanTearDown: isAdmin,
 	}
 	view.CanUpdate = view.CanTearDown
+	// runs.Public carries Published for the callers of runs, and the view repeats it because it is the JSON the page reads.
 	view.Published = state.Published
 	view.CanPublish = isAdmin && state.Status == runs.Running && !state.Published
 	view.CanControl = isAdmin && state.HasControl && (state.Status == runs.Running || state.Status == runs.UpdateFailed)
@@ -700,12 +701,12 @@ func unpublish(ctx context.Context, svc *services.Services, _ *Request, params m
 	return setPublished(ctx, svc, params, user, false)
 }
 
-func setPublished(ctx context.Context, svc *services.Services, params map[string]string, user *users.User, publish bool) (Response, error) {
+func setPublished(ctx context.Context, svc *services.Services, params map[string]string, user *users.User, visible bool) (Response, error) {
 	t, err := targetOf(params)
 	if err != nil {
 		return Response{}, err
 	}
-	if _, err := runs.SetPublished(ctx, svc, t, user, publish); err != nil {
+	if _, err := runs.SetPublished(ctx, svc, t, user, visible); err != nil {
 		return Response{}, err
 	}
 	return demoResponse(ctx, svc, user, t, false)

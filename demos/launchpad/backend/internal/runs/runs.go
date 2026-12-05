@@ -597,6 +597,9 @@ func SetPublished(ctx context.Context, svc *services.Services, t Target, user *u
 		return nil, apperr.NotFound("The demo is not deployed")
 	}
 	if !publish {
+		if !state.Published() {
+			return state.Public(), nil
+		}
 		if _, err := svc.DB.Update(ctx, t.pk(), t.sk(), db.Update{Remove: []string{"publishedAt"}}, db.Equal("sk", t.sk())); err != nil {
 			// The condition only stops the update from creating an item. A run that began meanwhile
 			// does not matter: hiding is right in every status.
