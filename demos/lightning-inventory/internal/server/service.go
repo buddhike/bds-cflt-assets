@@ -649,9 +649,12 @@ func anyOn(m map[string]bool) bool {
 	return false
 }
 
-// StartSeed begins the one-off load of the catalogue. It fixes the catalogue's size. The new load
-// is kept in the store before it takes effect, so a restart cannot forget a load that producers
-// have already been told about.
+// StartSeed begins the load of the catalogue: the demo's Initialise step, which runs once. It fixes
+// the catalogue's size. A load that has ever started, running or finished, makes it refuse with
+// ErrConflict: the catalogue item's Active and Epoch are kept in the store and restored, so this
+// holds across a restart, and saveMu makes concurrent calls yield one load. The load is kept in
+// the store before it takes effect, so a restart cannot forget a load that producers have already
+// been told about.
 func (s *Service) StartSeed() error {
 	s.saveMu.Lock()
 	defer s.saveMu.Unlock()
@@ -663,6 +666,9 @@ func (s *Service) StartSeed() error {
 	case s.seed.active && !s.seedFinishedLocked():
 		s.mu.Unlock()
 		return fmt.Errorf("%w: the catalogue is already loading", ErrConflict)
+	case s.seed.active:
+		s.mu.Unlock()
+		return fmt.Errorf("%w: the catalogue is already loaded; it is loaded once", ErrConflict)
 	case len(s.aliveLocked("producer", s.o.Now())) == 0:
 		s.mu.Unlock()
 		return fmt.Errorf("%w: no producer task is running", ErrConflict)

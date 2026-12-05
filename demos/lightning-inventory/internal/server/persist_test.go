@@ -156,7 +156,7 @@ func TestRestoreCarriesOnALoadThatWasUnderWay(t *testing.T) {
 	if err := s.ChangeCatalogueSize(SizeChange{SKUs: ptr(200), Locations: ptr(5)}); !errors.Is(err, ErrConflict) {
 		t.Fatalf("%v", err)
 	}
-	// The next load is the epoch after the one restored.
+	// The load that was restored is finished once the rest is reported, and it is not loaded again.
 	for sh := 3; sh < catalog.Shards; sh++ {
 		h := hb("p1", "producer")
 		h.SeedEpoch, h.SeedDone, h.SeedRecords = 777, []int{sh}, map[int]int64{sh: 1}
@@ -165,12 +165,45 @@ func TestRestoreCarriesOnALoadThatWasUnderWay(t *testing.T) {
 	if c := s.State().Catalogue; c.Status != "loaded" {
 		t.Fatalf("%+v", c)
 	}
-	if err := s.StartSeed(); err != nil {
-		t.Fatal(err)
+	if err := s.StartSeed(); !errors.Is(err, ErrConflict) {
+		t.Fatalf("%v, want ErrConflict: the catalogue is loaded once", err)
 	}
-	if rec, _ := st.saved(); rec.Epoch != 778 {
-		t.Fatalf("the next load is epoch %d, want 778", rec.Epoch)
+	if p, _ := s.Heartbeat(hb("p1", "producer")); p.SeedEpoch != 777 {
+		t.Fatalf("epoch %d: a refused load changed the epoch", p.SeedEpoch)
 	}
+}
+
+// Once-only survives a restart: a control that restores a load that was under way, or a finished
+// one, refuses to start another, and writes nothing.
+func TestRestoreRefusesASecondLoad(t *testing.T) {
+	for name, rec := range map[string]catalogstore.Record{
+		"running":  {SKUs: 100, Locations: 5, SizeLocked: true, Active: true, Epoch: 5, ShardsDone: []int{0}, Loaded: 3, Started: time.Now()},
+		"finished": {SKUs: 100, Locations: 5, SizeLocked: true, Active: true, Epoch: 5, ShardsDone: allShards(), Loaded: 288, Started: time.Now()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			st := &fakeStore{found: true, rec: rec}
+			s, _ := newStoredSvc(t, st)
+			if err := s.Restore(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			s.setTable(lightning.PhaseActive, "", "")
+			s.Heartbeat(hb("p1", "producer"))
+			if err := s.StartSeed(); !errors.Is(err, ErrConflict) {
+				t.Fatalf("%v, want ErrConflict", err)
+			}
+			if _, saves := st.saved(); saves != 0 {
+				t.Fatalf("a refused load wrote %d times", saves)
+			}
+		})
+	}
+}
+
+func allShards() []int {
+	all := make([]int, catalog.Shards)
+	for i := range all {
+		all[i] = i
+	}
+	return all
 }
 
 func TestRestoreOfAFixedSizeWithNoLoad(t *testing.T) {
@@ -732,52 +765,27 @@ func TestStartingTheEventsBehindALoadWritesNothingMore(t *testing.T) {
 	}
 }
 
-// A progress flush that waits behind a new load writes the new load, not what the old one had done.
-func TestAFlushBehindANewLoadWritesTheNewLoad(t *testing.T) {
-	st := &fakeStore{}
-	s, _ := newStoredSvc(t, st)
-	s.Heartbeat(hb("p1", "producer"))
-	if err := s.StartSeed(); err != nil {
-		t.Fatal(err)
-	}
-	p, _ := s.Heartbeat(hb("p1", "producer"))
-	first := p.SeedEpoch
-	h := hb("p1", "producer")
-	h.SeedEpoch, h.SeedDone, h.SeedRecords = first, p.SeedShards, map[int]int64{}
-	for _, sh := range p.SeedShards {
-		h.SeedRecords[sh] = 2
-	}
-	s.Heartbeat(h) // the first load is done, and that is not yet kept
-
-	inSave, release := make(chan struct{}), make(chan struct{})
-	st.mu.Lock()
-	st.inSave, st.release = inSave, release
-	st.mu.Unlock()
+// Concurrent starts yield one load: the second waits behind the first's write and is refused, and
+// only the first is kept.
+func TestConcurrentStartsYieldOneLoad(t *testing.T) {
+	s, st, first, release := heldStart(t)
+	s.setTable(lightning.PhaseActive, "", "")
 	second := make(chan error, 1)
 	go func() { second <- s.StartSeed() }()
-	<-inSave
-	flushed := make(chan bool, 1)
-	go func() { flushed <- s.flushProgress() }()
 	select {
-	case <-flushed:
-		t.Fatal("a flush went through while a load was being kept")
+	case err := <-second:
+		t.Fatalf("a second start went through while the first was being kept: %v", err)
 	case <-time.After(200 * time.Millisecond):
 	}
-	close(release)
-	if err := settles(t, "the second load", second); err != nil {
+	release()
+	if err := settles(t, "the first start", first); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case failed := <-flushed:
-		if failed {
-			t.Fatal("the flush failed")
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("the flush did not finish")
+	if err := settles(t, "the second start", second); !errors.Is(err, ErrConflict) {
+		t.Fatalf("%v, want ErrConflict", err)
 	}
-	rec, _ := st.saved()
-	if rec.Epoch != first+1 || len(rec.ShardsDone) != 0 || rec.Loaded != 0 {
-		t.Fatalf("kept %+v: the first load's progress under the second's epoch", rec)
+	if rec, saves := st.saved(); saves != 1 || rec.Epoch != epoch0+1 {
+		t.Fatalf("%d writes, epoch %d: want the first load only", saves, rec.Epoch)
 	}
 }
 

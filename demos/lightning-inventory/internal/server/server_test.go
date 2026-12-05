@@ -271,6 +271,16 @@ func TestSeedLeasesShardsAndSurvivesALostWorker(t *testing.T) {
 	if st := s.State().Catalogue; st.Status != "loaded" {
 		t.Fatalf("%+v", st)
 	}
+	// The catalogue is loaded once: a finished load is not started again, and keeps its epoch.
+	if err := s.StartSeed(); !errors.Is(err, ErrConflict) {
+		t.Fatal("a finished load was started again:", err)
+	}
+	if st := s.State().Catalogue; st.Status != "loaded" {
+		t.Fatalf("%+v", st)
+	}
+	if p, _ := s.Heartbeat(hb("p2", "producer")); p.SeedEpoch != epoch0+1 {
+		t.Fatalf("epoch %d after a refused load", p.SeedEpoch)
+	}
 }
 
 func newHandler(t *testing.T, s *Service) http.Handler {
@@ -671,9 +681,9 @@ func TestWorkersStopBeforeTheirShareIsReassigned(t *testing.T) {
 	}
 }
 
-// Start a catalogue load, finish it, start it again: the second is a load of its own, and a
-// report that belongs to the first cannot mark its shards done.
-func TestSecondCatalogueLoadStartsFromScratch(t *testing.T) {
+// Start a catalogue load, finish it, start it again: the catalogue is loaded once (the Initialise
+// step), so the second is refused and the finished load, its records and its epoch stay as they are.
+func TestFinishedCatalogueLoadIsNotStartedAgain(t *testing.T) {
 	s, _, _, _ := newSvc(t)
 	s.setTable(lightning.PhaseActive, "", "")
 	s.Heartbeat(hb("p1", "producer"))
@@ -695,25 +705,14 @@ func TestSecondCatalogueLoadStartsFromScratch(t *testing.T) {
 		t.Fatalf("%+v", st)
 	}
 
-	if err := s.StartSeed(); err != nil {
-		t.Fatal("a second load after the first finished:", err)
+	if err := s.StartSeed(); !errors.Is(err, ErrConflict) {
+		t.Fatalf("a second load after the first finished: %v, want ErrConflict", err)
 	}
-	if st := s.State().Catalogue; st.Status != "loading" || st.ShardsDone != 0 || st.Records != 0 {
-		t.Fatalf("the second load did not start from scratch: %+v", st)
+	if st := s.State().Catalogue; st.Status != "loaded" || st.ShardsDone != catalog.Shards || st.Records != 500 {
+		t.Fatalf("a refused load changed the finished one: %+v", st)
 	}
-	// the producer has not seen epoch 2 yet and repeats its old report: ignored
-	s.Heartbeat(h)
-	if st := s.State().Catalogue; st.ShardsDone != 0 || st.Records != 0 {
-		t.Fatalf("a report of the first load counted in the second: %+v", st)
-	}
-	p, _ = s.Heartbeat(hb("p1", "producer"))
-	if p.SeedEpoch != epoch0+2 || len(p.SeedShards) != catalog.Shards {
-		t.Fatalf("%+v", p)
-	}
-	h.SeedEpoch, h.SeedRecords = epoch0+2, map[int]int64{0: 700}
-	s.Heartbeat(h)
-	if st := s.State().Catalogue; st.Status != "loaded" || st.Records != 700 {
-		t.Fatalf("%+v", st)
+	if p, _ = s.Heartbeat(hb("p1", "producer")); p.SeedEpoch != epoch0+1 || len(p.SeedShards) != 0 {
+		t.Fatalf("%+v: a refused load handed out work", p)
 	}
 }
 
