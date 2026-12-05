@@ -2,9 +2,10 @@
   import { n } from './format.js'
   import Notice from './Notice.svelte'
 
-  // The catalogue: how big it is and the one-off load of it. The size is the only numbers the
-  // browser sets here (the server bounds them, and fixes them once keys of the size may be in
-  // the table); the load button loads what the server holds, never what is typed.
+  // The catalogue: how big it is and the Initialise step, which loads it once. The size is the only
+  // numbers the browser sets here (the server bounds them, and fixes them once keys of the size may
+  // be in the table); Initialise loads what the server holds, never what is typed. The button is
+  // there only until a load has started, and the server refuses a second one.
   let { cat, topic, active, busy, onsize, onload } = $props()
 
   let skusDraft = $state(null)
@@ -28,7 +29,7 @@
   <div class="panel-head">
     <h2>Catalogue</h2>
     <span class="pill" class:ok={cat.status === 'loaded'} class:busy={cat.status === 'loading'}>
-      {cat.status === 'loaded' ? 'Loaded' : cat.status === 'loading' ? 'Loading…' : 'Not loaded'}
+      {cat.status === 'loaded' ? 'Loaded' : cat.status === 'loading' ? 'Loading…' : 'Not initialised'}
     </span>
   </div>
   <div class="stack">
@@ -84,16 +85,18 @@
       </div>
       <span class="hint">{cat.shards_done} of {cat.shards_total} parts, {n(cat.records)} records sent{cat.errors ? `, ${n(cat.errors)} errors` : ''}.</span>
     {/if}
-    <div class="row">
-      <button class="primary" data-tour="catalogue-load" disabled={busy || !active || cat.status === 'loading' || dirty} onclick={onload}>
-        {cat.status === 'loaded' ? 'Load again' : 'Load catalogue'}
-      </button>
-      {#if !active}
-        <span class="hint">Needs the Lightning Table to be active.</span>
-      {:else if dirty}
-        <span class="hint">Apply the size first.</span>
-      {/if}
-    </div>
+    {#if cat.status === 'not_loaded'}
+      <div class="row">
+        <button class="primary" data-tour="catalogue-load" disabled={busy || !active || dirty} onclick={onload}>Initialise</button>
+        {#if !active}
+          <span class="hint">Needs the Lightning Table to be active.</span>
+        {:else if dirty}
+          <span class="hint">Apply the size first.</span>
+        {:else}
+          <span class="hint">Loads the catalogue once. It cannot be loaded again.</span>
+        {/if}
+      </div>
+    {/if}
   </div>
 </section>
 

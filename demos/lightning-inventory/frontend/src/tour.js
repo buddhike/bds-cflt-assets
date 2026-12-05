@@ -34,7 +34,7 @@ export function buildSteps(ctx) {
       id: 'welcome',
       title: 'Inventory events to sub-second queries',
       body:
-        'A retailer streams inventory positions (a SKU, a location and a quantity) to a Kafka topic. A Confluent Cloud Lightning Table on that topic makes the positions queryable with SQL, and this demo measures how fast. Nothing here starts until you press a Start button.',
+        'A retailer streams inventory positions (a SKU, a location and a quantity) to a Kafka topic. A Confluent Cloud Lightning Table on that topic makes the positions queryable with SQL, and this demo measures how fast. Nothing here starts until you press a button: Initialise, or a Start button.',
     },
     {
       id: 'table',
@@ -58,10 +58,10 @@ export function buildSteps(ctx) {
     {
       id: 'load',
       target: target('catalogue-load'),
-      title: 'Load the catalogue',
+      title: 'Initialise the demo',
       body:
-        'Loading writes every position to the topic once. The button works when the Lightning Table is Active, so this step waits for that, which can take a few minutes after launch.',
-      hint: 'Press Load catalogue.',
+        'Initialise writes every position of the catalogue to the topic, once. It runs only once for this demo, so a catalogue that is already loaded has no button. It works when the Lightning Table is Active, so this step waits for that, which can take a few minutes after launch.',
+      hint: 'Press Initialise. If the catalogue is already loaded, skip this step.',
       advanceOn: { event: 'catalogue-load-started' },
       waitFor: () => ctx.tableActive(),
       waitTimeoutMs: 10 * MINUTES,

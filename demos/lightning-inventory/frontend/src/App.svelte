@@ -197,7 +197,7 @@
         {#if error}<Notice tone="danger" alert>{error}</Notice>{/if}
         {#if info}<div role="status"><Notice tone="info" title="Start ignored.">{info}</Notice></div>{/if}
         <p class="muted">
-          Nothing runs until you press a Start button. The Lightning Table is made while the demo launches and can take a few more minutes to be Active. Loading 288 positions takes seconds, and the full catalogue about 7 minutes.
+          Nothing runs until you press a button: Initialise once to load the catalogue, then a Start button for each load. The Lightning Table is made while the demo launches and can take a few more minutes to be Active. Loading 288 positions takes seconds, and the full catalogue about 7 minutes.
         </p>
         {#if state.table.error}<Notice tone="warn" title="Lightning Table.">{state.table.error}</Notice>{/if}
         {#if phase === 'FAILED'}<Notice tone="danger" title="The Lightning Table failed.">{state.table.message || 'No reason was given.'}</Notice>{/if}
