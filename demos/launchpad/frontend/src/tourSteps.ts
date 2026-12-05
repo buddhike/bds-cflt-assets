@@ -63,7 +63,7 @@ export function tourSteps(role: Role): GuideStep[] {
     title: 'Open a demo',
     body: admin
       ? 'Once a demo is running, its instance has an Open button. Open takes you to the demo in a new tab, with a link that works for 24 hours. Press it again for a fresh link.'
-      : 'Once a demo is running, its instance has an Open button. Open takes you to the demo in a new tab, with a link that works for 24 hours. Press it again for a fresh link. Only the admin can launch, update or tear down a demo.',
+      : 'Once the admin has published a running demo, its instance has an Open button. Open takes you to the demo in a new tab, with a link that works for 24 hours. Press it again for a fresh link. Only the admin can launch, update or tear down a demo.',
   });
   if (admin) {
     steps.push(
@@ -71,7 +71,7 @@ export function tourSteps(role: Role): GuideStep[] {
         id: 'actions',
         target: '[data-tour="instance-actions"]',
         title: 'Look after an instance',
-        body: 'Beside Open: Update moves the demo to the latest commit. Stop simulations stops every simulation it is running, and people can start them again in the demo. Show log shows what Terraform did. Tear down deletes everything the instance created, after you confirm. Some are unavailable until the demo is running.',
+        body: 'Beside Open: Publish shows a running instance to members, and Unpublish hides it again. Until you publish it, only you see it. Update moves the demo to the latest commit. Stop simulations stops every simulation it is running, and people can start them again in the demo. Show log shows what Terraform did. Tear down deletes everything the instance created, after you confirm. Some are unavailable until the demo is running.',
       },
       {
         id: 'tabs',

@@ -73,6 +73,10 @@ export interface DemoState {
   canUpdate: boolean;
   /** The admin may send it a command: it is running (or its update failed) and Launchpad holds its control hook. */
   canControl: boolean;
+  /** Members see and open the instance. An unpublished one is for the admin only. Absent from an older server. */
+  published?: boolean;
+  /** The admin may publish it: it is running and not yet published. */
+  canPublish?: boolean;
   /** A running demo is at an older commit than the one now in the repository. */
   updateAvailable: boolean;
 }
@@ -160,6 +164,10 @@ export const api = {
   launch: (id: string, label: string) => call<Demo>('POST', `/demos/${encodeURIComponent(id)}/instances`, {label}),
   retryLaunch: (id: string, instance: string) => call<Demo>('POST', `${instancePath(id, instance)}/launch`),
   update: (id: string, instance: string) => call<Demo>('POST', `${instancePath(id, instance)}/update`),
+  /** Admin only. Shows a running instance to members. */
+  publish: (id: string, instance: string) => call<Demo>('POST', `${instancePath(id, instance)}/publish`),
+  /** Admin only. Hides the instance from members again. */
+  unpublish: (id: string, instance: string) => call<Demo>('POST', `${instancePath(id, instance)}/unpublish`),
   teardown: (id: string, instance: string) => call<Demo>('POST', `${instancePath(id, instance)}/teardown`),
   credentials: () => call<Credentials>('GET', '/credentials'),
   saveCredentials: (apiKey: string, apiSecret: string) =>

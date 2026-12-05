@@ -89,7 +89,7 @@ export function Demos({user, onNeedCredentials, onShowLog}: Props) {
           <p>
             {isAdmin
               ? 'Launch a demo into this AWS account, update it when its code changes, and tear it down when you are done. A demo can run more than once at a time.'
-              : 'The demos in this AWS account. Open one that is running.'}
+              : 'The demos in this AWS account. Open one that is available.'}
           </p>
         </div>
         {isAdmin && <button onClick={refresh}>Re-read repository</button>}
@@ -208,7 +208,7 @@ function DemoRows({demo, isAdmin, hasCredentials, onChange, onReload, onNeedCred
     <>
       <li className="list-row" data-tour="demo-row">
         <span className="list-lead">
-          {top ? <span className={`pill ${tone(top)}`}>{statusText(top)}</span> : <span className="pill">Not deployed</span>}
+          {top ? <span className={`pill ${tone(top)}`}>{statusText(top)}</span> : <span className="pill">{isAdmin ? 'Not deployed' : 'Not available yet'}</span>}
         </span>
         <div className="list-main">
           <span className="list-title">{demo.name}</span>
@@ -411,6 +411,9 @@ function InstanceRows({demo, state, isAdmin, unavailable, onChange, onReload, on
           {/* A person who may only open demos is not told who launched it, and the field is empty. */}
           {state.launchedBy && <span className="list-desc">Launched by {state.launchedBy}</span>}
         </div>
+        {/* Only the admin sees an instance that members do not. A member sees published ones only. */}
+        {isAdmin && state.published === false && <span className="pill">Admin only</span>}
+        {isAdmin && state.published === true && <span className="pill ok">Published</span>}
         {state.updateAvailable && <span className="pill warn">Update available</span>}
         <span
           className="list-meta"
@@ -453,6 +456,25 @@ function InstanceRows({demo, state, isAdmin, unavailable, onChange, onReload, on
               )}
               {state.status === 'running' && noAddress && (
                 <IconAction icon="external" label={`Open demo, ${who}`} tip="No address was published" unavailable onClick={() => undefined} />
+              )}
+
+              {state.canPublish && (
+                <IconAction
+                  icon="eye"
+                  label={`Publish, ${who}`}
+                  tip="Publish: let members see and open this instance"
+                  unavailable={working}
+                  onClick={() => act(() => api.publish(demo.id, id))}
+                />
+              )}
+              {isAdmin && state.published === true && (
+                <IconAction
+                  icon="eye-off"
+                  label={`Unpublish, ${who}`}
+                  tip="Unpublish: hide this instance from members"
+                  unavailable={working}
+                  onClick={() => act(() => api.unpublish(demo.id, id))}
+                />
               )}
 
               {state.status === 'running' && state.canUpdate && (
