@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -462,4 +463,104 @@ func logsString(b *strings.Builder) string {
 	logMu.Lock()
 	defer logMu.Unlock()
 	return b.String()
+}
+
+func TestAnswerDelayIsTheHistorysDistribution(t *testing.T) {
+	if got := AnswerDelay(0); got != AnswerMin {
+		t.Errorf("AnswerDelay(0) = %v, want %v", got, AnswerMin)
+	}
+	split := 1 - AnswerTailShare
+	if lo, hi := AnswerDelay(split-1e-9), AnswerDelay(split); lo >= AnswerMin+AnswerSpan+time.Millisecond || hi != AnswerTailMin {
+		t.Errorf("around the tail: %v then %v", lo, hi)
+	}
+	if got := AnswerDelay(1); got >= AnswerTailMin+AnswerTailSpan || got < AnswerTailMin {
+		t.Errorf("AnswerDelay(1) = %v, want inside the tail", got)
+	}
+	prev := time.Duration(0)
+	for q := 0.0; q < 1; q += 0.001 {
+		d := AnswerDelay(q)
+		if d < prev {
+			t.Fatalf("AnswerDelay falls at %.3f: %v after %v", q, d, prev)
+		}
+		prev = d
+	}
+	// The same constants the history draws from: the shares of its answers within five and eight minutes.
+	within := func(limit time.Duration) float64 {
+		n := 0
+		for i := range 10000 {
+			if AnswerDelay((float64(i)+0.5)/10000) <= limit {
+				n++
+			}
+		}
+		return float64(n) / 10000
+	}
+	if got := within(AnswerMin + AnswerSpan); got < 0.959 || got > 0.961 {
+		t.Errorf("%.3f answer within the usual span, want 0.96", got)
+	}
+}
+
+// answeredBy is the share of a batch's answers that have come in t after the batch goes out, in expectation:
+// the reminders go out evenly over BatchJitter and each answer comes AnswerDelay after its own.
+func answeredBy(t time.Duration) float64 {
+	const grid = 200
+	n := 0
+	for i := range grid {
+		jit := time.Duration((float64(i) + 0.5) / grid * float64(BatchJitter))
+		for j := range grid {
+			if jit+AnswerDelay((float64(j)+0.5)/grid) <= t {
+				n++
+			}
+		}
+	}
+	return float64(n) / (grid * grid)
+}
+
+// The check flags a block whose rate is below 0.6 of the baseline's at the same time of day. Whatever the
+// seed, the scenario's demo practice blocks, with no failure, must follow the baseline's ramp closely
+// enough never to fall below it by chance: this is the check's own rule applied to the plan and the
+// expectation of the history's shape, with a margin for the history's own scatter.
+func TestAnyDayWithoutTheFailureFollowsTheBaselineRamp(t *testing.T) {
+	store := newScnStore(1500)
+	var worst = 10.0
+	for seed := uint64(1); seed <= 300; seed++ {
+		plan, err := planScenario(store.snap, scnDay, seed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		blocks := map[time.Time][]planned{}
+		for _, p := range plan {
+			if p.PracticeID == DefaultPracticeID && p.ScheduledAt.Hour() == 9 {
+				k := p.ScheduledAt.Truncate(30 * time.Minute)
+				blocks[k] = append(blocks[k], p)
+			}
+		}
+		for start, ps := range blocks {
+			n := len(ps)
+			if n < 6 {
+				continue
+			}
+			for at := 7*time.Hour + 50*time.Minute; at <= 8*time.Hour+30*time.Minute; at += time.Minute {
+				asOf := scnDay.Add(at)
+				confirmed := 0
+				for _, p := range ps {
+					if (!p.early.IsZero() && !p.early.After(asOf)) || (!p.answerAt.IsZero() && !p.answerAt.After(asOf)) {
+						confirmed++
+					}
+				}
+				early := math.Round(DemoPreDayRate * float64(n))
+				yes := math.Round(DemoConfirmedRate * float64(n))
+				base := (early + (yes-early)*answeredBy(at-8*time.Hour)) / float64(n)
+				if at < 8*time.Hour {
+					base = early / float64(n)
+				}
+				ratio := float64(confirmed) / float64(n) / base
+				worst = min(worst, ratio)
+				if ratio < 0.65 {
+					t.Fatalf("seed %d, block %s as of %s: %d of %d confirmed against an expected rate of %.2f (ratio %.2f): the check would flag a normal day",
+						seed, start.Format("15:04"), at, confirmed, n, base, ratio)
+				}
+			}
+		}
+	}
+	t.Logf("the lowest ratio to the expected rate over 300 seeds: %.2f", worst)
 }

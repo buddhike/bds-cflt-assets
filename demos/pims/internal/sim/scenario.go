@@ -225,11 +225,7 @@ func answers(block []planned, practice int64, day time.Time, rng *rand.Rand) {
 	if n == 0 {
 		return
 	}
-	rate := DemoConfirmedRate + float64(practice*5%7-3)*0.01
-	if practice == DefaultPracticeID {
-		rate = DemoConfirmedRate
-	}
-	yes := min(int(math.Round(rate*float64(n))), n)
+	yes := min(int(math.Round(ConfirmedRate(practice)*float64(n))), n)
 	hour := block[0].ScheduledAt.Hour()
 	inBatch := InSameDayBatch(practice, block[0].ScheduledAt)
 	early := yes
@@ -242,6 +238,11 @@ func answers(block []planned, practice int64, day time.Time, rng *rand.Rand) {
 	}
 	rng.Shuffle(n, func(i, j int) { block[i], block[j] = block[j], block[i] })
 	batch := day.Add(SameDayBatch(practice))
+	// Those who answer the batch (from early to yes) take evenly spread quantiles of the answer delay, and
+	// the reminders' times are spread by a low-discrepancy sequence, so the block's answers come in at the
+	// pace the baseline's median has, whatever the seed.
+	after := yes - early
+	offset := rng.Float64()
 	for i := range block {
 		p := &block[i]
 		p.first = day.Add(-reminderLead + 9*time.Hour + time.Duration(rng.IntN(15))*time.Minute)
@@ -255,17 +256,18 @@ func answers(block []planned, practice int64, day time.Time, rng *rand.Rand) {
 			}
 			p.early = p.first.Add(delay)
 		case inBatch:
-			p.batchAt = batch.Add(time.Duration(rng.Int64N(int64(2 * time.Minute))).Truncate(time.Second))
+			_, frac := math.Modf(float64(i)*goldenConjugate + offset)
+			p.batchAt = batch.Add(time.Duration(frac * float64(BatchJitter)).Truncate(time.Second))
 			if i < yes {
-				delay := time.Minute + time.Duration(rng.Int64N(int64(7*time.Minute)))
-				if rng.Float64() < 0.04 {
-					delay = 10*time.Minute + time.Duration(rng.Int64N(int64(35*time.Minute)))
-				}
-				p.answerAt = p.batchAt.Add(delay).Truncate(time.Second)
+				q := (float64(i-early) + rng.Float64()) / float64(after)
+				p.answerAt = p.batchAt.Add(AnswerDelay(q)).Truncate(time.Second)
 			}
 		}
 	}
 }
+
+// goldenConjugate spreads a sequence's fractional parts evenly (the golden ratio's).
+const goldenConjugate = 0.6180339887498949
 
 // ScenarioRun is one playing of the day.
 type ScenarioRun struct {
@@ -297,8 +299,9 @@ var ErrScenarioStopped = errors.New("the scenario was stopped while it started")
 // StartScenario books the day, which writes the appointments with their reminders and the answers
 // to them that came before the day, and then starts the clock at 07:30. The caller's ctx bounds the
 // booking only: the run goes on until Stop, the end of the day or repeated database errors, and ends by
-// itself then (OnEnd). A failure while booking leaves the rows written so far, which a run on
-// another Tuesday does not meet.
+// itself then (OnEnd). A failure while booking leaves the rows written so far: a run on another Tuesday
+// does not meet them in its own day, but they sit among the prior same-weekday days that make the check's
+// baseline for every later scenario Tuesday, and the caller treats the failed Tuesday as played.
 func StartScenario(ctx context.Context, store ScenarioStore, log *slog.Logger, cfg ScenarioConfig) (*ScenarioRun, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now

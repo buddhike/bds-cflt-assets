@@ -1,6 +1,9 @@
 package sim
 
-import "time"
+import (
+	"math"
+	"time"
+)
 
 // The shape of a day's confirmations. A reminder goes out two days before an appointment and about
 // a third of the patients answer it before the day. A batch of same-day reminders then goes out at
@@ -20,6 +23,42 @@ const (
 	// DemoConfirmedRate is the share confirmed in all once the same-day batch has been answered.
 	DemoConfirmedRate = 0.78
 )
+
+// How the patients of a same-day batch answer. A batch's reminders go out within BatchJitter of its time. Most
+// patients who answer do so AnswerMin to AnswerMin+AnswerSpan after their reminder, and a few
+// (AnswerTailShare) take AnswerTailMin to AnswerTailMin+AnswerTailSpan. The history draws each patient's
+// answer at random from this; the scenario takes the same distribution at evenly spread quantiles
+// (AnswerDelay), so one day's block follows the baseline's shape instead of straying from it by chance,
+// which a single day, unlike the median of many, would do now and then.
+const (
+	BatchJitter     = 2 * time.Minute
+	AnswerMin       = time.Minute
+	AnswerSpan      = 7 * time.Minute
+	AnswerTailShare = 0.04
+	AnswerTailMin   = 10 * time.Minute
+	AnswerTailSpan  = 35 * time.Minute
+)
+
+// AnswerDelay is how long after the reminder the patient at quantile q (0 up to but not including 1) of
+// the answers answers.
+func AnswerDelay(q float64) time.Duration {
+	q = min(max(q, 0), math.Nextafter(1, 0))
+	if split := 1 - AnswerTailShare; q >= split {
+		return AnswerTailMin + time.Duration((q-split)/AnswerTailShare*float64(AnswerTailSpan))
+	} else {
+		return AnswerMin + time.Duration(q/split*float64(AnswerSpan))
+	}
+}
+
+// ConfirmedRate is the share of a practice's appointments that end confirmed once the batch is answered: the
+// demo practice's DemoConfirmedRate, and for the others a little either side of it, fixed by the practice. The
+// history's ordinary practices land there too (history.ConfirmRate over the reminders sent).
+func ConfirmedRate(practiceID int64) float64 {
+	if practiceID == DefaultPracticeID {
+		return DemoConfirmedRate
+	}
+	return DemoConfirmedRate + float64(practiceID*5%7-3)*0.01
+}
 
 // SameDayBatch is the time of day (from midnight) the practice's same-day reminders go out. The
 // demo practice's is 08:00, which is what the scenario's failure suppresses. The others are between

@@ -452,15 +452,15 @@ func (g *Generator) answer(a *appt, pi int, outage bool) {
 		return // the batch did not go
 	}
 	day := midnight(a.ScheduledAt)
-	a.ReminderSentAt = day.Add(sim.SameDayBatch(pr.ID) + time.Duration(g.rng.Int64N(int64(2*time.Minute))))
+	a.ReminderSentAt = day.Add(sim.SameDayBatch(pr.ID) + time.Duration(g.rng.Int64N(int64(sim.BatchJitter))))
 	if !a.yes {
 		return
 	}
 	var delay time.Duration
-	if g.chance(0.96) {
-		delay = time.Minute + time.Duration(g.rng.Int64N(int64(7*time.Minute)))
+	if g.chance(1 - sim.AnswerTailShare) {
+		delay = sim.AnswerMin + time.Duration(g.rng.Int64N(int64(sim.AnswerSpan)))
 	} else {
-		delay = 10*time.Minute + time.Duration(g.rng.Int64N(int64(35*time.Minute)))
+		delay = sim.AnswerTailMin + time.Duration(g.rng.Int64N(int64(sim.AnswerTailSpan)))
 	}
 	a.Confirmation = sim.ConfirmationConfirmed
 	a.ConfirmedAt = a.ReminderSentAt.Add(delay)

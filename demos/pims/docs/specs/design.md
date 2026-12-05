@@ -624,6 +624,12 @@ weekday's history, every few seconds, by one SQL query over the Iceberg tables.
 * **What it plays.** At each practice's batch time every appointment in the batch that is still pending
   gets its same-day reminder (`ResendReminder`: `reminder_sent_at` becomes the batch's time, on the
   scenario's clock), and those who will confirm do so one to eight minutes later (a few, up to 45).
+  The history draws each patient's answer at random from that distribution; the scenario takes the same
+  one (`sim.AnswerDelay`, constants in `sim/shape.go`) at evenly spread quantiles, and spreads the
+  reminders' times over the two minutes the same way, because a single day, unlike the median of 26, is
+  noisy: with random draws about one demo day in a hundred had seven patients all answering after
+  08:06 and was flagged on a normal morning. The practices' rates are `sim.ConfirmedRate`, shared with
+  the history's ordinary practices (about 78% confirmed overall).
   Those are the only events after 07:30; there are no visits. The toggle **reminder service fails at
   08:00** drops the demo practice's batch (its reminders and so its confirmations), and only the demo
   practice's. It is chosen before the start (`fail`), and `POST /api/scenario/fail` changes it for
