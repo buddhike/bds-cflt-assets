@@ -26,7 +26,9 @@ import (
 	"pims/internal/connector"
 	"pims/internal/console"
 	"pims/internal/duckdbagent"
+	"pims/internal/history"
 	"pims/internal/latency"
+	"pims/internal/logging"
 	"pims/internal/pipeline"
 	"pims/internal/query"
 	"pims/internal/retry"
@@ -84,6 +86,7 @@ func NewDeps(cfg Config, log *slog.Logger) (pipeline.Deps, error) {
 	return pipeline.Deps{
 		Titles:      Titles,
 		SimState:    state,
+		PrivateLog:  logging.ProcessOnly(log),
 		CheckDocker: func(context.Context) error { return nil }, // LoadConfig checked everything
 		Provision: func(ctx context.Context, _ config.Credentials, o terraform.ApplyOptions) (terraform.Outputs, error) {
 			out := cfg.Outputs
@@ -340,6 +343,7 @@ func prepareDB(ctx context.Context, cfg Config, s compose.MySQLSecrets, log *slo
 	}
 	return pipeline.Database{
 		Store:   sim.NewMySQLStore(app),
+		History: history.NewMySQL(app),
 		Console: console.NewMySQL(app, sim.NewFaker(uint64(time.Now().UnixNano()))),
 		Closer:  app,
 	}, nil

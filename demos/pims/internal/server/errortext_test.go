@@ -84,6 +84,10 @@ func TestNoAWSErrorTextReachesAClientOrTheLogPanel(t *testing.T) {
 	if res.StatusCode != http.StatusInternalServerError {
 		t.Errorf("control stop: %d %s, want 500", res.StatusCode, checks["control stop"])
 	}
+	res, checks["init"] = do(t, c, "POST", srv.URL+"/api/init", "", post)
+	if res.StatusCode != http.StatusServiceUnavailable || !strings.Contains(checks["init"], "not loaded") {
+		t.Errorf("init: %d %s, want 503 and a fixed sentence the page can show", res.StatusCode, checks["init"])
+	}
 	_, checks["state"] = do(t, c, "GET", srv.URL+"/api/state", "", nil)
 
 	for name, text := range checks {

@@ -44,6 +44,8 @@ type State struct {
 	Latency   latency.Result       `json:"latency"`
 	Limits    map[string]float64   `json:"limits"`
 	Query     pipeline.QueryInfo   `json:"query"`
+	// Init is where the Initialise step is: not started, loading, stopped, failed or done.
+	Init pipeline.InitState `json:"init"`
 	// Providers are who the console can book appointments with.
 	Providers []sim.Provider `json:"providers"`
 }
@@ -102,6 +104,7 @@ func New(cfg Config, base slog.Handler, mkDeps func(*slog.Logger) (pipeline.Deps
 		return nil, err
 	}
 	s.pipe = pipeline.New(deps, s.log, func(st pipeline.StepState) { s.hub.publish(eventStep, st) }, s.onLatency)
+	s.pipe.SetInitHook(func(e pipeline.InitEvent) { s.hub.publish(e.Name, e.State) })
 	return s, nil
 }
 
@@ -277,6 +280,7 @@ func (s *Service) State() State {
 	st.Sim = s.pipe.SimStats()
 	st.Limits = map[string]float64{"minRate": sim.MinRate, "maxRate": sim.MaxRate, "defaultRate": pipeline.DefaultRate}
 	st.Query = s.pipe.QueryInfo()
+	st.Init = s.pipe.InitState()
 	st.Providers = sim.Providers()
 	return st
 }
@@ -290,6 +294,16 @@ func (s *Service) StartSimulation(rate float64) (bool, error) {
 		return false, err
 	}
 	return s.pipe.StartSimulation(ctx, rate)
+}
+
+// StartInit starts loading the history, once. It is a person's press of Initialise: setup does
+// not call it. The answer says why it started nothing (pipeline.ErrInitialised, ErrInitRunning).
+func (s *Service) StartInit() error {
+	ctx, err := s.context()
+	if err != nil {
+		return err
+	}
+	return s.pipe.StartInit(ctx)
 }
 
 // SetRate changes the simulator's event rate.

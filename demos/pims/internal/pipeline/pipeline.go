@@ -17,6 +17,7 @@ import (
 	"pims/internal/compose"
 	"pims/internal/config"
 	"pims/internal/console"
+	"pims/internal/history"
 	"pims/internal/latency"
 	"pims/internal/query"
 	"pims/internal/sim"
@@ -112,6 +113,9 @@ type Database struct {
 	Store sim.Store
 	// Console serves the UI's console. Without one the console is not ready.
 	Console console.Service
+	// History is where the Initialise step writes the clinic's past. Without one Initialise is
+	// not available.
+	History history.Sink
 	// Closer releases the connection pool.
 	Closer io.Closer
 }
@@ -140,6 +144,13 @@ type Deps struct {
 	// SimState records whether a simulation runs, so one start wins and the rest are told.
 	// Nil keeps the record in the process, which is all a single task needs.
 	SimState simstate.Store
+	// Now is the clock the Initialise step takes the simulator's start date from; time.Now when nil.
+	Now func() time.Time
+	// HistoryScale lets a test make the history smaller. It is nil in the server.
+	HistoryScale func(*history.Config)
+	// PrivateLog receives what must stay out of the activity log (the cause of a failed load).
+	// Nothing is logged there when it is nil.
+	PrivateLog *slog.Logger
 	// Titles replaces the display title of a step. The defaults name steps that
 	// run Docker and Terraform; the server overrides them for the ECS task,
 	// where Launchpad and the task provide those.
@@ -175,6 +186,13 @@ type Pipeline struct {
 	// starting abandons the claim of the start in flight, if there is one. A stop calls it,
 	// and the engine's own Stop cancels a load. Guarded by mu.
 	starting context.CancelFunc
+
+	// The Initialise step (init.go). All guarded by mu.
+	init       initState
+	onInit     func(InitEvent)
+	sink       history.Sink
+	generation string
+	seedValue  uint64
 }
 
 // New returns a Pipeline. onStep and onLatency are called from background
@@ -311,6 +329,7 @@ func (p *Pipeline) Setup(ctx context.Context, creds config.Credentials) error {
 			first := p.sim == nil
 			p.mu.Unlock()
 			if first {
+				p.setGeneration(secrets.Generation)
 				if err := p.ResetSimulationState(ctx); err != nil {
 					// Not fatal: a start that finds a stale record resets it itself, and one
 					// that cannot reach the table fails with the reason.
@@ -319,6 +338,10 @@ func (p *Pipeline) Setup(ctx context.Context, creds config.Credentials) error {
 			}
 			if err := p.attachStore(db); err != nil {
 				return "", err
+			}
+			if first {
+				// Whether the history is already loaded, for the Initialise page.
+				p.loadInitRecord(ctx)
 			}
 			return "practices, patients, appointments, visits", nil
 		}},
@@ -372,6 +395,7 @@ func (p *Pipeline) attachStore(db Database) error {
 		seed = uint64(time.Now().UnixNano())
 	}
 	p.sim = sim.New(db.Store, p.log, seed)
+	p.sink, p.seedValue = db.History, seed
 	// Setup starts nothing, so the rate the Simulate page opens at is the default, not the
 	// simulator's own zero value. A start sets its own.
 	p.sim.SetRate(DefaultRate)
@@ -484,6 +508,9 @@ func (p *Pipeline) StartSimulation(ctx context.Context, rate float64) (bool, err
 	s, err := p.simulator()
 	if err != nil {
 		return false, err
+	}
+	if p.initActive() {
+		return false, ErrInitRunning
 	}
 	// The claim is made on a context a stop can cancel, and detached from the request's: the
 	// engine outlives the request, and a start that is waiting must not outlive a stop. (A stop
@@ -614,6 +641,11 @@ func (p *Pipeline) StopSimulation() (bool, error) {
 	if abandon != nil {
 		abandon()
 	}
+	// A history load is long work too. It and a simulation never run together, so at most one
+	// of the two stops takes any time.
+	if p.stopInit(initStopWait) {
+		was = true
+	}
 	s.Stop() // cancels a load in progress, and stops a running engine
 	if p.lockSim(stopLockWait) {
 		defer p.simMu.Unlock()
@@ -733,6 +765,7 @@ func (p *Pipeline) DisableTableflow(ctx context.Context) error {
 // shutdownLocal stops the monitor and simulator and closes the database.
 func (p *Pipeline) shutdownLocal() {
 	p.stopLatencyMonitor()
+	p.stopInit(initStopWait)
 	p.mu.Lock()
 	s, closer := p.sim, p.dbCloser
 	p.sim, p.dbCloser = nil, nil

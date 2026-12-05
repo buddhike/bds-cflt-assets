@@ -44,6 +44,7 @@ func (s *Service) Handler(assets fs.FS) http.Handler {
 	mux.HandleFunc("POST /api/simulation/start", s.handleStart)
 	mux.HandleFunc("POST /api/simulation/rate", s.handleRate(s.SetRate))
 	mux.HandleFunc("POST /api/simulation/stop", s.handleStop)
+	mux.HandleFunc("POST /api/init", s.handleInit)
 	mux.HandleFunc("POST /api/query", s.handleQuery)
 	s.registerConsole(mux)
 	// An unknown API path is an error, not the app's page: a mistyped endpoint should not
@@ -251,6 +252,10 @@ func statusFor(err error) int {
 	switch {
 	case errors.Is(err, pipeline.ErrNotReady), errors.Is(err, ErrNotStarted):
 		return http.StatusConflict
+	case errors.Is(err, pipeline.ErrInitialised), errors.Is(err, pipeline.ErrInitRunning), errors.Is(err, pipeline.ErrInitNotReady), errors.Is(err, pipeline.ErrSimulationRunning):
+		return http.StatusConflict
+	case errors.Is(err, pipeline.ErrInitStateUnavailable), errors.Is(err, pipeline.ErrInitDatabase):
+		return http.StatusServiceUnavailable
 	case errors.Is(err, pipeline.ErrBusy), errors.Is(err, pipeline.ErrQueryBusy), errors.Is(err, sim.ErrAlreadyRunning), errors.Is(err, pipeline.ErrStartCancelled):
 		// ErrAlreadyRunning is what a start meets while setup's one-shot seed holds the
 		// generator, for a moment. A second start of a running simulation never gets here: it
@@ -307,6 +312,17 @@ func (s *Service) handleStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"started": started, "running": true})
+}
+
+// handleInit starts the Initialise step: a person's press, once. It answers 202 with the state
+// the load begins in, 409 (already initialised, in progress, not ready, or the simulator is
+// running) when it starts nothing, and 503 when the claim could not be recorded.
+func (s *Service) handleInit(w http.ResponseWriter, _ *http.Request) {
+	if err := s.StartInit(); err != nil {
+		writeError(w, statusFor(err), err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, s.pipe.InitState())
 }
 
 func (s *Service) handleResources(w http.ResponseWriter, _ *http.Request) {

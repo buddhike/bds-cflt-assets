@@ -17,6 +17,7 @@ import (
 
 	"pims/internal/compose"
 	"pims/internal/config"
+	"pims/internal/history"
 	"pims/internal/latency"
 	"pims/internal/pipeline"
 	"pims/internal/query"
@@ -65,7 +66,7 @@ func fakeDeps(block chan struct{}) pipeline.Deps {
 			return compose.MySQLSecrets{Generation: "abc123abc123"}, nil
 		},
 		PrepareDB: func(context.Context, compose.MySQLSecrets) (pipeline.Database, error) {
-			return pipeline.Database{Store: nopStore{}, Closer: closer{}}, nil
+			return pipeline.Database{Store: nopStore{}, History: &countingSink{}, Closer: closer{}}, nil
 		},
 		StartCDC:    func(context.Context, terraform.Outputs, compose.MySQLSecrets) error { return nil },
 		WaitSchemas: func(context.Context, terraform.Outputs) error { return nil },
@@ -77,6 +78,7 @@ func fakeDeps(block chan struct{}) pipeline.Deps {
 			return query.Result{Columns: []string{"tableflow"}, TotalRows: 1}, nil
 		},
 		PollInterval: time.Hour,
+		HistoryScale: func(c *history.Config) { c.Years, c.TotalPatients, c.InitialPatients = 1, 500, 150 },
 	}
 }
 

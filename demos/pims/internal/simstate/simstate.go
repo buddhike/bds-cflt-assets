@@ -2,8 +2,10 @@
 // table that the instance's own Terraform makes. A start is a conditional write, so two
 // people pressing Start at once get one simulation and the loser knows it lost.
 //
-// The table holds one item, and the only attribute that decides anything is running.
-// The task role allows GetItem, PutItem and UpdateItem on that table and nothing else.
+// The table holds one item. Whether a simulation runs is its running attribute. Whether the
+// Initialise step has run is the attributes that begin with init_ (see InitStore), which only
+// use the same two calls. The task role allows GetItem and UpdateItem on that table and nothing
+// else, and nothing here asks for more.
 package simstate
 
 import (
@@ -54,6 +56,7 @@ func ResetStale(ctx context.Context, s Store) (wasRunning bool, err error) {
 type Memory struct {
 	mu      sync.Mutex
 	running bool
+	init    InitRecord
 	// Err, when set, is what every call returns: a store that cannot be reached.
 	Err error
 }
