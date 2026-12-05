@@ -538,8 +538,9 @@ Scope: registering and editing patients, and booking, changing and cancelling
 appointments. Out of scope: visits, deleting anything, and limiting how fast a
 signed-in operator can write.
 
-A patient the console registers belongs to the first practice. An appointment is at its
-provider's practice, and changing the provider moves it. A booking is a `FOLLOW_UP` and
+A patient the console registers belongs to practice 1 (`sim.DefaultPracticeID`), whatever
+provider they later book. An appointment the console books takes the practice of its
+provider, not of its patient, and changing the provider moves it. A booking is a `FOLLOW_UP` and
 `PENDING`. A cancellation sets `status` to `CANCELLED` and `confirmation_status` to
 `CANCELLED_BY_PATIENT`, the same two columns the simulator's cancellation writes. A query
 on the confirmation rate leaves out `CANCELLED_BY_PATIENT`, so a console cancellation that
