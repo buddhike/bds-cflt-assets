@@ -472,6 +472,20 @@ func (p *Pipeline) scenarioEnded(sr *scnRun, store simstate.ScenarioStore, finis
 	sr.ended, sr.finished, sr.failed = true, finished, err != nil
 	rec, loop := sr.rec, sr.loop
 	p.mu.Unlock()
+	// Whatever happens below (a panic in the store or in the hook that tells the browser), the end is
+	// handled once and anyone waiting on it is let go: a stop must not spend its budget on a handler that died.
+	handled := false
+	defer func() {
+		if handled {
+			return
+		}
+		p.mu.Lock()
+		if sr.recErr == nil {
+			sr.recErr = errEndNotRecorded
+		}
+		close(sr.endOnce)
+		p.mu.Unlock()
+	}()
 	if loop != nil {
 		loop()
 	}
@@ -489,8 +503,46 @@ func (p *Pipeline) scenarioEnded(sr *scnRun, store simstate.ScenarioStore, finis
 	p.mu.Lock()
 	sr.recErr = werr
 	close(sr.endOnce)
+	handled = true
 	p.mu.Unlock()
 	p.emitScenario(EventScenario, nil)
+}
+
+// errEndNotRecorded is what a scenario's end handler leaves when it died before it could say.
+var errEndNotRecorded = errors.New("the end of the scenario was not recorded")
+
+// retryEndRecord tries once more to write the end of a run whose first write failed, and forgets the failure
+// if the record is (now) not running that run. It reports whether the state is recorded.
+func (p *Pipeline) retryEndRecord(sr *scnRun) (ok bool) {
+	store, has := p.scenarioStore()
+	if !has {
+		return false
+	}
+	defer func() {
+		if recover() != nil {
+			ok = false
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
+	defer cancel()
+	cur, err := store.ScenarioRecord(ctx)
+	if err != nil {
+		return false
+	}
+	p.mu.Lock()
+	mine := sr.rec
+	p.mu.Unlock()
+	if cur.Run == mine.Run && cur.Status == simstate.ScenarioRunning {
+		back := cur
+		back.Status = simstate.ScenarioStopped
+		if won, err := store.SetScenario(ctx, cur, back); err != nil || !won {
+			return false
+		}
+	}
+	p.mu.Lock()
+	sr.recErr = nil
+	p.mu.Unlock()
+	return true
 }
 
 // stopScenario stops a scenario and waits at most wait in all for it to wind down (one deadline for the
@@ -539,8 +591,10 @@ func (p *Pipeline) stopScenario(wait time.Duration) (was bool, err error) {
 		return !ended, ErrStateNotRecorded
 	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	if sr.recErr != nil {
+	failed := sr.recErr != nil
+	p.mu.Unlock()
+	// The end's own write failed: once more, so a table that has come back is not blamed for ever.
+	if failed && !p.retryEndRecord(sr) {
 		return !ended, ErrStateNotRecorded
 	}
 	return !ended, nil
@@ -627,6 +681,14 @@ func (p *Pipeline) anomalyLoop(ctx context.Context, sr *scnRun) {
 		sr.loopPanicked = true
 		p.mu.Unlock()
 		sr.run.Stop()
+		// If the run had already ended by itself the end handler has run without knowing of the panic.
+		p.mu.Lock()
+		changed := !sr.failed
+		sr.failed, sr.finished = true, false
+		p.mu.Unlock()
+		if changed {
+			p.emitScenario(EventScenario, nil)
+		}
 	}()
 	every := AnomalyEvery
 	t := time.NewTimer(every)

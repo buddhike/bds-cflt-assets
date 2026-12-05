@@ -235,11 +235,19 @@ type spyState struct {
 	// scnGate, when set, holds every write of the scenario's claim until it is closed, whatever the
 	// caller's context says: a state table that does not answer in time.
 	scnGate atomic.Pointer[chan struct{}]
+	// scnMode makes SetScenario fail (1) or panic (2).
+	scnMode atomic.Int32
 }
 
 func (s *spyState) SetScenario(ctx context.Context, expect, next simstate.ScenarioRecord) (bool, error) {
 	if g := s.scnGate.Load(); g != nil {
 		<-*g
+	}
+	switch s.scnMode.Load() {
+	case 1:
+		return false, simstate.ErrUnavailable
+	case 2:
+		panic("state table exploded")
 	}
 	return s.Memory.SetScenario(ctx, expect, next)
 }

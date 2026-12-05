@@ -1492,3 +1492,89 @@ func TestAStartRacingTheEndOfTheLastRunIsNotToldItIsRunning(t *testing.T) {
 		t.Fatalf("day = %s, want the Tuesday after the one that just ended", st.Day)
 	}
 }
+
+// A failed end write is reported by the stop that met it, and a stop with nothing running afterwards, with the
+// table back, is clean (the write is tried once more).
+func TestAnIdleStopAfterAFailedEndWriteIsNotBlamedForEver(t *testing.T) {
+	r := newScnRig(t, nil)
+	if _, err := r.p.StartScenario(context.Background(), false, 6); err != nil {
+		t.Fatal(err)
+	}
+	r.state.scnMode.Store(1)
+	if _, err := r.p.StopSimulation(); !errors.Is(err, ErrStateNotRecorded) {
+		t.Fatalf("the stop that met the failed write: %v, want ErrStateNotRecorded", err)
+	}
+	// Still failing: still reported.
+	if _, err := r.p.StopSimulation(); !errors.Is(err, ErrStateNotRecorded) {
+		t.Fatalf("an idle stop with the table still down: %v", err)
+	}
+	r.state.scnMode.Store(0)
+	if was, err := r.p.StopSimulation(); was || err != nil {
+		t.Fatalf("an idle stop with the table back = %v, %v, want clean", was, err)
+	}
+	if rec, _ := r.state.ScenarioRecord(context.Background()); rec.Status != simstate.ScenarioStopped {
+		t.Fatalf("the retry did not record the end: %+v", rec)
+	}
+	if was, err := r.p.StopSimulation(); was || err != nil {
+		t.Fatalf("a later idle stop = %v, %v", was, err)
+	}
+}
+
+// A panic in the end handler (here the state table's) still lets go whoever waits on the end: a stop does not
+// spend its budget on it.
+func TestAPanicInTheEndHandlerStillClosesTheEnd(t *testing.T) {
+	r := newScnRig(t, nil)
+	if _, err := r.p.StartScenario(context.Background(), false, 6); err != nil {
+		t.Fatal(err)
+	}
+	r.state.scnMode.Store(2)
+	begun := time.Now()
+	was, err := r.p.stopScenario(4 * time.Second)
+	if took := time.Since(begun); took > time.Second {
+		t.Fatalf("the stop took %v: it waited out its budget on a dead handler", took)
+	}
+	if !was || !errors.Is(err, ErrStateNotRecorded) {
+		t.Fatalf("stopScenario = %v, %v, want true and ErrStateNotRecorded", was, err)
+	}
+	r.state.scnMode.Store(0)
+	r.p.mu.Lock()
+	sr := r.p.scn
+	r.p.mu.Unlock()
+	select {
+	case <-sr.endOnce:
+	default:
+		t.Fatal("endOnce was never closed")
+	}
+}
+
+// A check loop that panics after the run ended by itself still marks the scenario failed.
+func TestALoopPanicAfterTheEndStillMarksItFailed(t *testing.T) {
+	r := newScnRig(t, nil)
+	if _, err := r.p.StartScenario(context.Background(), false, 6); err != nil {
+		t.Fatal(err)
+	}
+	r.p.mu.Lock()
+	sr := r.p.scn
+	r.p.mu.Unlock()
+	sr.run.Stop() // ends as stopped
+	if st := r.p.ScenarioState(); st.Status != ScenarioStopped {
+		t.Fatalf("state = %+v", st)
+	}
+	// Drive the loop again: a check that panics, started after the end.
+	sr.loopDone = make(chan struct{})
+	AnomalyEvery = time.Millisecond
+	r.result.Store(func() (query.Result, error) { panic("late") })
+	r.wall.add(5 * time.Minute)
+	lctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	finished := make(chan struct{})
+	go func() { r.p.anomalyLoop(lctx, sr); close(finished) }()
+	select {
+	case <-finished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the loop did not end")
+	}
+	if st := r.p.ScenarioState(); st.Status != ScenarioFailed || st.Message != ScenarioFailedMessage {
+		t.Fatalf("state = %+v, want failed", st)
+	}
+}
