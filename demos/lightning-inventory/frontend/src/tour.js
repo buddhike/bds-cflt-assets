@@ -11,6 +11,7 @@
 // The targets are data-tour attributes, which the components own, so a change of layout does not
 // break the tour.
 import { tick } from 'svelte'
+import { emitGuideEvent } from './guide'
 
 const target = (name) => `[data-tour="${name}"]`
 
@@ -63,6 +64,11 @@ export function buildSteps(ctx) {
         'Initialise writes every position of the catalogue to the topic, once. It runs only once for this demo, so a catalogue that is already loaded has no button. It works when the Lightning Table is Active, so this step waits for that, which can take a few minutes after launch.',
       hint: 'Press Initialise. If the catalogue is already loaded, skip this step.',
       advanceOn: { event: 'catalogue-load-started' },
+      // The catalogue loads once and then has no button: a loaded one skips this step, so the tour
+      // never waits for a button that is not there. The pause lets the step finish entering.
+      before: () => {
+        if (ctx.catalogueLoaded()) setTimeout(() => emitGuideEvent('catalogue-load-started'), 300)
+      },
       waitFor: () => ctx.tableActive(),
       waitTimeoutMs: 10 * MINUTES,
     },
