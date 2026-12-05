@@ -4,7 +4,10 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
@@ -430,4 +433,24 @@ func TestAnotherBrowserHearsThatTheSimulatorStartedAndStopped(t *testing.T) {
 		t.Fatalf("stop the simulator: %d %s", res.StatusCode, body)
 	}
 	waitScenarioEvent(t, events, "the simulator stopping", func(st pipeline.ScenarioState) bool { return st.Available && st.Reason == "" })
+}
+
+// An error the pipeline does not name is answered with a fixed sentence on the scenario routes; the named ones
+// keep their own.
+func TestScenarioRoutesAnswerAnUnnamedErrorWithAFixedSentence(t *testing.T) {
+	w := httptest.NewRecorder()
+	writeScenarioError(w, errors.New("IO Error: https://s3.amazonaws.com/arn:aws:s3:::bucket-123456789012 403"))
+	if w.Code != http.StatusBadGateway || strings.Contains(w.Body.String(), "arn:") || !strings.Contains(w.Body.String(), errUnexpected.Error()) {
+		t.Fatalf("unnamed error: %d %s", w.Code, w.Body.String())
+	}
+	w = httptest.NewRecorder()
+	writeScenarioError(w, pipeline.ErrCheckFailed)
+	if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), pipeline.ErrCheckFailed.Error()) {
+		t.Fatalf("ErrCheckFailed: %d %s", w.Code, w.Body.String())
+	}
+	w = httptest.NewRecorder()
+	writeScenarioError(w, fmt.Errorf("wrapped: %w", pipeline.ErrScenarioRunning))
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "already running") {
+		t.Fatalf("named error: %d %s", w.Code, w.Body.String())
+	}
 }

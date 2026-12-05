@@ -243,6 +243,19 @@ func writeError(w http.ResponseWriter, status int, err error) {
 	writeJSON(w, status, map[string]string{"error": err.Error()})
 }
 
+// errUnexpected is what a scenario route says of an error it has no fixed text for.
+var errUnexpected = errors.New("the request could not be completed")
+
+// writeScenarioError answers a scenario route's error. The errors the pipeline names have fixed texts and are
+// sent as they are; anything else (a wrapped cause that could name a database or a bucket) gets a fixed sentence.
+func writeScenarioError(w http.ResponseWriter, err error) {
+	status := statusFor(err)
+	if status == http.StatusBadGateway && !errors.Is(err, pipeline.ErrCheckFailed) {
+		err = errUnexpected
+	}
+	writeError(w, status, err)
+}
+
 func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody)).Decode(v); err != nil {
 		writeError(w, http.StatusBadRequest, errors.New("the request is not valid JSON"))
@@ -347,7 +360,7 @@ func (s *Service) handleScenarioStart(w http.ResponseWriter, r *http.Request) {
 	}
 	st, err := s.StartScenario(body.Fail, body.Speed)
 	if err != nil {
-		writeError(w, statusFor(err), err)
+		writeScenarioError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, st)
@@ -362,7 +375,7 @@ func (s *Service) handleScenarioFail(w http.ResponseWriter, r *http.Request) {
 	}
 	st, err := s.SetScenarioFail(body.Fail)
 	if err != nil {
-		writeError(w, statusFor(err), err)
+		writeScenarioError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, st)
@@ -373,7 +386,7 @@ func (s *Service) handleScenarioFail(w http.ResponseWriter, r *http.Request) {
 func (s *Service) handleAnomalyCheck(w http.ResponseWriter, _ *http.Request) {
 	rep, err := s.CheckAnomaly()
 	if err != nil {
-		writeError(w, statusFor(err), err)
+		writeScenarioError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, rep)
