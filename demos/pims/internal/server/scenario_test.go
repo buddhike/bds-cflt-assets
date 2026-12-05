@@ -448,6 +448,13 @@ func TestScenarioRoutesAnswerAnUnnamedErrorWithAFixedSentence(t *testing.T) {
 	if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), pipeline.ErrCheckFailed.Error()) {
 		t.Fatalf("ErrCheckFailed: %d %s", w.Code, w.Body.String())
 	}
+	for err, status := range map[error]int{pipeline.ErrScenarioDatabase: http.StatusServiceUnavailable, pipeline.ErrScenarioStateUnavailable: http.StatusServiceUnavailable} {
+		w = httptest.NewRecorder()
+		writeScenarioError(w, err)
+		if w.Code != status || !strings.Contains(w.Body.String(), err.Error()) {
+			t.Fatalf("%v: %d %s, want %d with its own sentence", err, w.Code, w.Body.String(), status)
+		}
+	}
 	w = httptest.NewRecorder()
 	writeScenarioError(w, fmt.Errorf("wrapped: %w", pipeline.ErrScenarioRunning))
 	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "already running") {
