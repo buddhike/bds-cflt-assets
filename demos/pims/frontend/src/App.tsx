@@ -165,6 +165,8 @@ export default function App() {
               scenario={state.scenario}
               report={state.anomaly}
               onScenario={(scenario: ScenarioState) => setState((s) => s && {...s, scenario})}
+              onReport={keepNewest}
+              onShowQuery={() => setPage('duckdb')}
               onRefresh={() => { refresh().catch(() => undefined); }}
             />
           </Page>

@@ -1,6 +1,7 @@
 import {useEffect, useRef, useState} from 'react';
 import {AnomalyReport, api, errorText, ScenarioState} from '../api';
 import {carriedClock, clockText, dayText, timeText} from '../scenarioTime';
+import {SET_QUERY_EVENT} from './QueryPanel';
 import {AlertCard, BlocksChart, ContrastLane, practiceOf} from './AnomalyReportView';
 import {Notice} from './Notice';
 
@@ -10,6 +11,10 @@ interface Props {
   report: AnomalyReport | null;
   /** A state the server answered a press with: it is the newest one there is. */
   onScenario: (s: ScenarioState) => void;
+  /** A check's report, from a press of Check now. */
+  onReport: (r: AnomalyReport) => void;
+  /** Open the DuckDB page, which has the check's SQL in its editor. */
+  onShowQuery: () => void;
   /** Read the state again, for a press that was answered "already running" (the run is everybody's). */
   onRefresh: () => void;
 }
@@ -44,7 +49,7 @@ const PILL: Record<ScenarioState['status'], {tone: string; label: string}> = {
  * same for every viewer, and nothing starts it but the press of Start Tuesday. Opening or reloading the
  * page shows whatever the server is doing (from /api/state and the `scenario` event) and starts nothing.
  */
-export function AnomalyPanel({scenario, report, onScenario, onRefresh}: Props) {
+export function AnomalyPanel({scenario, report, onScenario, onReport, onShowQuery, onRefresh}: Props) {
   const running = scenario.running;
   // The choice before a start. Once a run plays, the toggle shows the run's own (and others can change it).
   const [wantFail, setWantFail] = useState(true);
@@ -141,7 +146,7 @@ export function AnomalyPanel({scenario, report, onScenario, onRefresh}: Props) {
         {locked
           ? 'The clock has passed 08:00, so the choice is locked.'
           : running
-            ? `You can change this until the clock reaches 08:00 (${timeText(scenario.failAt)}).`
+            ? `You can change this until the clock reaches 08:00.`
             : 'You can change this until the clock reaches 08:00, also after the start.'}
         {!running && reason && <> <b>Not available:</b> {reason}</>}
       </p>
@@ -158,8 +163,67 @@ export function AnomalyPanel({scenario, report, onScenario, onRefresh}: Props) {
         <Kpi label="Confirmations" value={scenario.day ? String(scenario.confirmations) : '—'} sub={scenario.suppressed > 0 ? `${scenario.suppressed} held back by the failure` : 'after the batch'} />
       </div>
 
+      <CheckBar scenario={scenario} report={report} onReport={onReport} onShowQuery={onShowQuery}/>
       <Findings scenario={scenario} report={report}/>
     </section>
+  );
+}
+
+/**
+ * CheckBar is the check's own controls: press it now rather than wait for the server's loop, and see its
+ * SQL. A press returns the cached result if it is a few seconds old, and any number of viewers make one
+ * query, so it is safe to press.
+ */
+function CheckBar({scenario, report, onReport, onShowQuery}: {
+  scenario: ScenarioState;
+  report: AnomalyReport | null;
+  onReport: (r: AnomalyReport) => void;
+  onShowQuery: () => void;
+}) {
+  const [checking, setChecking] = useState(false);
+  const [error, setError] = useState('');
+
+  async function check() {
+    setError('');
+    setChecking(true);
+    try {
+      onReport(await api.checkAnomaly());
+    } catch (err) {
+      const text = errorText(err);
+      // A query of the DuckDB page holds the one slot: the server's loop will check again by itself.
+      const sentence = text.charAt(0).toUpperCase() + text.slice(1);
+      setError(/already running/i.test(text) ? `${sentence}. The check goes on by itself in a few seconds, or press Check now again.` : sentence);
+    } finally {
+      setChecking(false);
+    }
+  }
+
+  // The SQL has {appointments} and the like in place of the tables: the DuckDB page names them.
+  function showQuery() {
+    if (!report?.sql) return;
+    window.dispatchEvent(new CustomEvent(SET_QUERY_EVENT, {detail: {sql: report.sql}}));
+    onShowQuery();
+  }
+
+  return (
+    <div className="stack anomaly-check">
+      <div className="row">
+        <button disabled={!scenario.running || checking} onClick={check} aria-busy={checking}>{checking ? 'Checking…' : 'Check now'}</button>
+        <button disabled={!report?.sql} onClick={showQuery}>Show the query</button>
+        <span className="small faint">
+          {scenario.running
+            ? `The check also runs by itself, about every ${scenario.checkEverySeconds || 20} seconds. It is one query for everyone.`
+            : 'Check now works while the scenario runs.'}
+          {!report?.sql && ' The query shows after the first check.'}
+        </span>
+      </div>
+      {error && <p className="small text-danger" role="alert">{error}</p>}
+      {report && report.status !== 'error' && (
+        <p className="small faint">
+          Last check at {timeText(report.clock)} on the scenario clock, reading the tables as of {timeText(report.asOf)}; the query took {(report.elapsedMs / 1000).toFixed(1)} s.
+        </p>
+      )}
+    </div>
   );
 }
 
@@ -169,6 +233,7 @@ function Findings({scenario, report}: {scenario: ScenarioState; report: AnomalyR
   const alert = practice?.alert ?? null;
   return (
     <>
+      <Waiting scenario={scenario} report={report}/>
       {/* Always on the page, so that an alert appearing in it is announced. */}
       <div className="anomaly-live" aria-live="polite" aria-atomic="false">
         {report && practice && alert && <AlertCard alert={alert} practice={practice}/>}
@@ -182,6 +247,47 @@ function Findings({scenario, report}: {scenario: ScenarioState; report: AnomalyR
       {report && practice && <BlocksChart practice={practice} report={report}/>}
       {report && report.status === 'ok' && <ContrastLane report={report}/>}
     </>
+  );
+}
+
+/** Idle, waiting and failed checks, in plain language: what is happening and what comes next. */
+function Waiting({scenario, report}: {scenario: ScenarioState; report: AnomalyReport | null}) {
+  if (report?.status === 'error') {
+    return <Notice tone="danger" alert>{report.message || 'The check could not run: the tables did not answer, and it will try again.'}</Notice>;
+  }
+  if (report?.status === 'waiting') {
+    return (
+      <Notice title="Waiting for the day to reach the tables.">
+        {report.message || "Today's appointments have not reached the tables yet."} They are written to MySQL first, then Debezium and Tableflow carry them to Iceberg,
+        which takes a few minutes. The check starts by itself.
+      </Notice>
+    );
+  }
+  if (report) {
+    if (scenario.running) return null;
+    return (
+      <Notice>
+        The scenario is not running, so this is the last check of the run on {dayText(report.day)}.
+        {scenario.status === 'finished' && ' The day is over.'}
+        {report.flagged === 0 && ' It never flagged anything: a normal Tuesday looks normal.'}
+      </Notice>
+    );
+  }
+  if (scenario.running) {
+    return (
+      <Notice title="Getting the day into the tables.">
+        The day&apos;s appointments are written to MySQL first. The first check runs about four minutes after the start, once Debezium and
+        Tableflow have carried them to the Iceberg tables.
+      </Notice>
+    );
+  }
+  return (
+    <Notice title="What happens when you press Start Tuesday.">
+      The clock starts at 07:30 on a Tuesday, six times faster than real time. The clinic&apos;s appointments for the day are written, and at 08:00 the
+      reminder batch goes out and patients confirm over the next minutes. With the failure on, the batch never goes at Riverside Family
+      Practice. About four minutes later the check starts, and a few minutes after that it flags the 09:00 and 09:30 blocks and lists the
+      patients to call. With the failure off, it stays quiet.
+    </Notice>
   );
 }
 

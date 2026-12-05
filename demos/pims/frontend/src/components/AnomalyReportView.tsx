@@ -9,6 +9,9 @@ export function practiceOf(r: AnomalyReport): AnomalyPractice | undefined {
   return r.practices.find((p) => p.id === DEMO_PRACTICE) ?? r.practices[0];
 }
 
+/** How far past the as-of time the chart reaches: the check only watches 90 minutes, and a normal day's later blocks add noise. */
+const SHOW_AHEAD_MIN = 180;
+
 const pct = (f: number | null | undefined) => (f == null ? '—' : `${Math.round(f * 100)}%`);
 
 /**
@@ -17,7 +20,10 @@ const pct = (f: number | null | undefined) => (f == null ? '—' : `${Math.round
  * A flagged block's bar is in the danger colour and also says so in words.
  */
 export function BlocksChart({practice, report}: {practice: AnomalyPractice; report: AnomalyReport}) {
-  const blocks = practice.blocks;
+  // The day has eighteen half hours. Those that matter are the ones that have started and the next few hours.
+  const limit = (clockOf(report.asOf) ?? 0) + SHOW_AHEAD_MIN * 60_000;
+  const blocks = practice.blocks.filter((b) => (clockOf(b.start) ?? 0) <= limit);
+  const hidden = practice.blocks.length - blocks.length;
   return (
     <div className="anomaly-chart" data-tour="anomaly-chart">
       <div className="panel-head">
@@ -35,6 +41,7 @@ export function BlocksChart({practice, report}: {practice: AnomalyPractice; repo
           {blocks.map((b) => <BlockRow key={b.start} block={b} />)}
         </ol>
       )}
+      {hidden > 0 && <p className="small faint">The {hidden} later half hours of the day are not shown: the check does not watch them yet.</p>}
       <ul className="legend">
         <li><span className="swatch swatch-today"/> Today, as of {timeText(report.asOf)}</li>
         <li><span className="swatch swatch-flagged"/> Flagged</li>
