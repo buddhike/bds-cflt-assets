@@ -180,7 +180,7 @@ func TestRegistryWaitForValueSchemas(t *testing.T) {
 			_, _ = w.Write([]byte(`["patients-value"]`))
 			return
 		}
-		_, _ = w.Write([]byte(`["patients-key","patients-value","visits-value","appointments-value"]`))
+		_, _ = w.Write([]byte(`["patients-key","practices-value","patients-value","visits-value","appointments-value"]`))
 	}))
 	defer srv.Close()
 
