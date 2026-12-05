@@ -865,3 +865,38 @@ func TestAPanicInTheLoadEndsItAsAFailureAndTheProcessLivesOn(t *testing.T) {
 	}
 	r.waitStatus(t, InitDone)
 }
+
+// A panic after the load was recorded as done (here in the hook that tells the browser) is not a failure of
+// the load: the record stays done, and a press says so.
+func TestAPanicAfterTheLoadWasRecordedDoneLeavesItDone(t *testing.T) {
+	r, private := newInitRig(t, "g1", nil, nil)
+	r.p.SetInitHook(func(e InitEvent) {
+		r.events.add(e)
+		if e.Name == EventInitDone {
+			panic("hook exploded")
+		}
+	})
+	if err := r.p.StartInit(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	st := r.waitStatus(t, InitDone)
+	for deadline := time.Now().Add(5 * time.Second); !strings.Contains(private.String(), "hook exploded") && time.Now().Before(deadline); {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if !strings.Contains(private.String(), "hook exploded") {
+		t.Fatal("the panic was not handled and logged")
+	}
+	if st.Message != "" || r.p.initActive() {
+		t.Fatalf("state = %+v", st)
+	}
+	rec, _ := r.state.InitRecord(context.Background())
+	if rec.Status != simstate.InitDone || rec.Months == 0 {
+		t.Fatalf("the record = %+v, want done: the history is loaded", rec)
+	}
+	if got := r.p.InitState(); got.Status != InitDone || got.Message != "" {
+		t.Fatalf("state after the panic = %+v", got)
+	}
+	if err := r.p.StartInit(context.Background()); !errors.Is(err, ErrInitialised) {
+		t.Fatalf("a press after it = %v, want ErrInitialised", err)
+	}
+}

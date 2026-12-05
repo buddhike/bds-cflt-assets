@@ -480,16 +480,21 @@ func (p *Pipeline) loadHistory(ctx context.Context, run *initRun, store simstate
 		if v == nil {
 			return
 		}
+		// A panic after the load was recorded as done (in a hook that tells the browser, say) is no
+		// failure of the load: the history is there, and the record must not be taken back to stopped.
+		wasDone := cur.Status == simstate.InitDone
 		final := cur
-		final.Status = simstate.InitStopped
-		final.ElapsedMs = elapsed()
-		if !set(final) {
-			p.rememberFor(run, final)
+		if !wasDone {
+			final.Status = simstate.InitStopped
+			final.ElapsedMs = elapsed()
+			if !set(final) {
+				p.rememberFor(run, final)
+			}
 		}
 		p.mu.Lock()
 		if p.init.run == run {
 			p.init.run = nil
-			p.init.failed, p.init.stopped = true, false
+			p.init.failed, p.init.stopped = !wasDone, false
 		}
 		p.mu.Unlock()
 		// The panic's value can hold anything the generator or the database handed it.
