@@ -1,7 +1,7 @@
 // The queries the DuckDB page's carousel offers, so an operator can show what
 // the Tableflow tables can do without typing SQL in front of an audience.
 //
-// They run against the three tables in internal/schema/schema.sql. Two things
+// They run against the tables in internal/schema/schema.sql. Two things
 // about that data shape them:
 //
 //   * created_at and updated_at are MySQL's wall clock, so they can be compared

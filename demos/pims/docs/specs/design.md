@@ -55,7 +55,7 @@ flowchart LR
         DuckDB[DuckDB]
     end
     subgraph CC[Confluent Cloud]
-        Topics[Kafka topics<br/>patients, visits, appointments<br/>cleanup.policy=compact]
+        Topics[Kafka topics<br/>practices, patients, visits, appointments<br/>cleanup.policy=compact]
         TF[Tableflow]
         Iceberg[(Iceberg tables<br/>managed storage)]
         Metrics[Metrics API]
@@ -103,7 +103,7 @@ The containers:
 
 | Service | What it is | Role |
 |---|---|---|
-| `mysql` | MySQL 8.4, row-based binlog with full row images and GTIDs, server time zone UTC | The system of record. Holds the `patients`, `visits` and `appointments` tables, installed by PIMS once the service is healthy. |
+| `mysql` | MySQL 8.4, row-based binlog with full row images and GTIDs, server time zone UTC | The system of record. Holds the `practices`, `patients`, `visits` and `appointments` tables, installed by PIMS once the service is healthy. |
 | `connect` | Confluent Kafka Connect with the Debezium MySQL plugin | Runs the Debezium connector that reads the binlog and produces to Confluent Cloud. Connect's own state topics and the connector's schema history live in Confluent Cloud. |
 | `duckdb` | An idle container with the DuckDB CLI | Where the DuckDB page runs queries over the Iceberg tables. It is started next to the others and used on demand. |
 
@@ -121,7 +121,7 @@ resources:
 |---|---|
 | Environment | Named `pims-<suffix>`. Stream Governance Essentials, which provides Schema Registry |
 | Kafka cluster | Named `pims-<suffix>`. Standard, single zone, on AWS in the chosen region |
-| Topics | `patients`, `visits` and `appointments`, with `cleanup.policy=compact` |
+| Topics | `practices`, `patients`, `visits` and `appointments`, with `cleanup.policy=compact` |
 | Service account | Named `pims-<suffix>-<environment id>`. Holds an environment-scoped `EnvironmentAdmin` role and nothing wider |
 | API keys | One each for Kafka, Schema Registry and Tableflow, owned by the service account |
 | Tableflow | Enabled on each topic as an Iceberg table in managed storage |
@@ -142,8 +142,8 @@ Tableflow is enabled apart from Terraform:
 * Only a visit writes to the `visits` topic, and nothing but the simulator makes
   visits.
 * Setup therefore starts CDC and writes one record to each table (a patient, an
-  appointment and a visit, from the simulator's own generator: a one-shot seed, not a
-  simulation), waits for the `<topic>-value` subjects to appear, and only then enables
+  appointment and a visit, from the simulator's own generator, and the practice the
+  patient belongs to: a one-shot seed, not a simulation), waits for the `<topic>-value` subjects to appear, and only then enables
   Tableflow through the Confluent Cloud API.
 
 The Metrics API is not provisioned. It is a Confluent Cloud service that the
@@ -199,7 +199,7 @@ Rules:
 
 The simulator plays a busy outpatient clinic: patients register, book,
 cancel, turn up, miss appointments, walk in and are discharged. It produces a
-steady, believable stream of inserts and updates across all three tables. That
+steady, believable stream of inserts and updates across all four tables. That
 gives Tableflow something to replicate at all times.
 
 ### Operator control
@@ -231,19 +231,36 @@ The events:
 
 | Event | Table writes | When it is possible |
 |---|---|---|
-| Register patient | insert `patients` | Always |
+| Register patient | insert `patients` (and its `practices` row, the first time) | Always |
 | Update patient contact | update `patients` | A patient exists |
-| Book appointment | insert `appointments` | A patient exists |
+| Book appointment | insert `appointments`, `PENDING`, with a type | A patient exists |
 | Check in | insert `visits`, update appointment to `CHECKED_IN` | An appointment is due |
 | Walk in | insert `visits` (`WALK_IN`, or `EMERGENCY` one time in five) | A patient exists and the clinic is open |
 | Complete visit | update `visits`, update appointment to `COMPLETED` | A visit has run its course |
 | No-show | update appointment to `NO_SHOW` | An appointment is over 30 minutes late |
-| Cancel appointment | update appointment to `CANCELLED` | A future appointment exists |
+| Cancel appointment | update appointment to `CANCELLED` and its confirmation to `CANCELLED_BY_PATIENT` | A future appointment exists |
+| Send reminder (`send_reminder`) | set `reminder_sent_at` | A `SCHEDULED` appointment starts within 48 hours and has had no reminder |
+| Confirm (`confirm_appointment`) | set `confirmation_status` to `CONFIRMED` and `confirmed_at` | A reminded, `PENDING` appointment whose patient is going to answer yes and has had time to |
 
 An appointment moves through `SCHEDULED`, then `CHECKED_IN`, then `COMPLETED`.
 It can end early as `CANCELLED` or `NO_SHOW`. Check-in and completion change the
 visit and its appointment in a single database transaction. The two stay
 consistent in MySQL and arrive together in the change stream.
+
+Reminders and confirmations are a second, smaller lifecycle on the same row, which moves
+`confirmation_status` from `PENDING` to `CONFIRMED`, or to `CANCELLED_BY_PATIENT` with the
+cancellation, and `NO_SHOW` leaves it as it was:
+
+* The reminder goes out as soon as an appointment is within 48 hours, and
+  `reminder_sent_at` is the clinic clock at that moment.
+* Whether a patient answers yes is fixed by a hash of the run's seed and the appointment id
+  (80 in 100 say yes), not by a draw, so a run that resumes decides the same. Those who say
+  yes do so between 5% and 90% of the way through the shorter of six hours and the time left
+  before the appointment, so a booking for later the same day often goes unanswered. About
+  78 in 100 reminded appointments are confirmed overall. The others stay `PENDING`.
+* `confirmed_at` is the clinic clock, and always after `reminder_sent_at` and before
+  `scheduled_at`.
+* Reminders and confirmations are never stamped with the wall clock.
 
 ```mermaid
 stateDiagram-v2
@@ -273,12 +290,17 @@ Business times come from a simulated clinic clock, not the wall clock.
 
 Appointments:
 
-* Booked up to two weeks ahead, favouring the next few days as real clinics do.
+* Booked up to two weeks ahead, favouring the next few days as real clinics do. An
+  `URGENT` one is booked for today or tomorrow.
+* Of one of five types, with a mix that depends on the department: follow-ups are the
+  commonest, then telehealth, annual, new-patient and urgent. Immunisation is never urgent or
+  by video and orthopaedics is never by video.
+* At the practice of the patient, with one of that practice's providers.
 * On 15-minute slots that finish before closing time.
 
 Timestamps are kept apart on purpose:
 
-* `scheduled_at` and `check_in_at` are clinic time.
+* `scheduled_at`, `check_in_at`, `reminder_sent_at` and `confirmed_at` are clinic time.
 * Every table's `created_at` and `updated_at` are `DATETIME(3)`, set by MySQL
   in UTC when the row is written.
 
@@ -288,9 +310,17 @@ Data comes from a seeded generator, so a run is reproducible.
 
 * Patients get names, dates of birth, contact details and sequential medical
   record numbers.
-* Nine providers take appointments, across general practice, paediatrics,
-  cardiology, dermatology, orthopaedics and immunisation. Each has
-  department-specific reasons and durations.
+* Eight practices (`practices`, ids 1 to 8, in Portland, Chicago, Boston, Denver, Phoenix,
+  Atlanta, San Francisco and Minneapolis) have sixty providers between them, across general
+  practice, paediatrics, cardiology, dermatology, orthopaedics and immunisation. The roster
+  is code, with fixed ids and names, so every run and every task agrees on it. The first
+  practice keeps the nine providers the demo has always had, in their old order. Each
+  provider has department-specific reasons and durations, and a name unique across the group,
+  because the schema's `(provider, scheduled_at)` key does not know about practices.
+* A new patient registers at a practice, in proportion to its number of providers, and goes
+  there for appointments and walk-ins. A practice row is written the first time a row refers
+  to it (the console does it too), never changed, and the clinic clock is shared by all of them:
+  `timezone` says where a practice is and nothing converts to it.
 * A separate emergency provider sees emergency walk-ins.
 * Completed visits record an ICD-10 diagnosis code.
 
@@ -316,8 +346,8 @@ If a write still collides, the simulator:
 
 On start, the simulator reads the database to rebuild its model:
 
-* Patients.
-* Booked slots.
+* Patients and the practice of each, and the practices already written.
+* Booked slots, with each appointment's type, reminder and confirmation.
 * Appointments awaiting check-in.
 * Open visits.
 * The highest medical record number.
@@ -329,6 +359,17 @@ on from the data that is there.
 If the database keeps failing, for example because MySQL was stopped, the
 simulator stops after 20 consecutive errors instead of spinning.
 
+### Installing the schema
+
+`schema.Install` runs `CREATE TABLE IF NOT EXISTS` for each table on every start, so it
+creates what is missing and never alters a table. That is enough on Launchpad, where
+MySQL's data lives and dies with its ECS task: every task, including the one an update
+starts, begins with an empty database, so the new columns and the `practices` table
+arrive with the new schema and no migration exists. A database left over from an older
+version (a long-lived local MySQL) is refused, with an error that names the missing
+column, and must be recreated. The Terraform for `practices` adds a topic and replaces
+nothing.
+
 ## Console
 
 The console writes to the clinic's database by hand. Each change goes to the
@@ -338,6 +379,11 @@ way. The operator can then find it on the DuckDB page.
 Scope: registering and editing patients, and booking, changing and cancelling
 appointments. Out of scope: visits, deleting anything, and limiting how fast a
 signed-in operator can write.
+
+A patient the console registers belongs to the first practice. An appointment is at its
+provider's practice, and changing the provider moves it. A booking is a `FOLLOW_UP` and
+`PENDING`, and a cancellation writes the status and nothing else, so it leaves
+`confirmation_status` alone (the simulator's own cancellation sets it).
 
 All patient data is made up. The console says so, and the fake phone numbers
 are from 555-0100 to 555-0199, which are reserved for fiction. Everything saved
@@ -516,8 +562,8 @@ MySQL.
 
 * Once Tableflow is enabled, PIMS attaches its Iceberg REST catalog as
   `tableflow`.
-* The tables are `tableflow."<kafka cluster id>".patients`, `.appointments`
-  and `.visits`.
+* The tables are `tableflow."<kafka cluster id>".practices`, `.patients`,
+  `.appointments` and `.visits`.
 * The page shows the exact names. A carousel above the editor offers ready-made
   queries. See [Ready-made queries](#ready-made-queries).
 * `DESCRIBE` shows a table's columns.

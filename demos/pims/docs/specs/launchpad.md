@@ -70,7 +70,8 @@ that events reach MySQL within a second and the Iceberg tables a few minutes lat
 
 A topic's schema is registered when Debezium sends the topic's first record, and
 Tableflow cannot be enabled on a topic that has none. The `visits` topic gets a
-record from nothing but a visit. So setup writes the three records and stops:
+record from nothing but a visit. So setup writes the three records, and the practice the
+patient belongs to, and stops:
 
 * The records come from the simulator's own generator (`sim.Simulator.Seed`), so
   they look like the simulator's. The patient is `M000000001`, the appointment is
@@ -90,7 +91,7 @@ record from nothing but a visit. So setup writes the three records and stops:
 
 What was tested: the seed against a fake store, and 25 random seeds against an empty
 copy of the schema (its keys and checks) on MariaDB 11. What was **not**: that
-Debezium registers all three schemas from those three rows, and that Tableflow then
+Debezium registers all four schemas from those four rows, and that Tableflow then
 enables, which need a real MySQL 8.4, Connect and Confluent Cloud. That is
 exactly what the older run-the-simulator-until-schemas step relied on too, with more
 rows.

@@ -113,13 +113,14 @@ clinic like this:
 
 ### How MySQL tracks it
 
-The clinic keeps its records in MySQL, in three tables, one for each thing it
+The clinic keeps its records in MySQL, in four tables, one for each thing it
 has to remember:
 
 | Table | One row is | How it changes |
 |---|---|---|
-| `patients` | A registered person, identified by a unique MRN | Inserted at registration. Contact details are overwritten when the patient updates them. |
-| `appointments` | A booked slot with a provider, department and time | Inserted as `SCHEDULED`. Its status then moves to `CHECKED_IN` and `COMPLETED`, or to `CANCELLED` or `NO_SHOW`. |
+| `practices` | A clinic in the group, with its city and time zone | Inserted once, from a fixed roster of eight, the first time something refers to it. Never changed. |
+| `patients` | A registered person, identified by a unique MRN | Inserted at registration, at one practice (`practice_id`). Contact details are overwritten when the patient updates them. |
+| `appointments` | A booked slot with a provider, department and time | Inserted as `SCHEDULED`, `PENDING` and of one type (`appointment_type`). A reminder time is recorded about two days ahead and the patient may then confirm (`CONFIRMED`, with `confirmed_at`). Its status moves to `CHECKED_IN` and `COMPLETED`, or to `CANCELLED` (`CANCELLED_BY_PATIENT`) or `NO_SHOW`. |
 | `visits` | A patient actually attending the clinic | Inserted as `IN_PROGRESS` at check-in. Closed as `COMPLETED` with a check-out time and diagnosis code. `appointment_id` is `NULL` for walk-ins and emergencies. |
 
 - Each table has a generated primary key, `id`.
@@ -138,12 +139,26 @@ has to remember:
 
 ```mermaid
 erDiagram
+    practices ||--o{ patients : registers
+    practices ||--o{ appointments : hosts
+    practices ||--o{ visits : hosts
     patients ||--o{ appointments : books
     patients ||--o{ visits : attends
     appointments |o--o| visits : "results in"
 
+    practices {
+        bigint id PK "Fixed by the roster"
+        varchar name UK
+        varchar city
+        varchar timezone "IANA name"
+        date opened_at
+        datetime created_at
+        datetime updated_at
+    }
+
     patients {
         bigint id PK
+        bigint practice_id FK
         varchar mrn UK "Medical record number"
         varchar first_name
         varchar last_name
@@ -162,13 +177,18 @@ erDiagram
     appointments {
         bigint id PK
         bigint patient_id FK
+        bigint practice_id FK
         varchar provider
         varchar department
         datetime scheduled_at
         date appointment_date
         smallint duration_minutes
         varchar reason
+        varchar appointment_type "NEW_PATIENT, FOLLOW_UP, ANNUAL, URGENT or TELEHEALTH"
         varchar status "SCHEDULED, CHECKED_IN, COMPLETED, CANCELLED or NO_SHOW"
+        datetime reminder_sent_at "NULL until a reminder is sent"
+        varchar confirmation_status "PENDING, CONFIRMED or CANCELLED_BY_PATIENT"
+        datetime confirmed_at "NULL until confirmed"
         datetime created_at
         datetime updated_at
     }
@@ -176,6 +196,7 @@ erDiagram
     visits {
         bigint id PK
         bigint patient_id FK
+        bigint practice_id FK
         bigint appointment_id FK "NULL for walk-ins"
         varchar visit_type "SCHEDULED, WALK_IN or EMERGENCY"
         varchar provider
@@ -208,7 +229,7 @@ data, organised for reporting, that the reports run against. It has to be:
 - **Isolated.** Reports never run on the operational database.
 - **Current.** It follows the clinic within minutes, so a same-day report such
   as today's no-shows is still useful.
-- **Complete and consistent.** It holds all three tables, so reports can join
+- **Complete and consistent.** It holds all four tables, so reports can join
   patients, appointments and visits.
 - **Open.** Any SQL engine can read it, without depending on MySQL.
 - **Low maintenance.** It is not fed by hand-written export jobs that someone
@@ -240,7 +261,7 @@ In the diagram, grey is what already exists and green is what is introduced.
 flowchart LR
     subgraph Local["Runs in the ECS task"]
         App["Clinic application<br/>(simulated by PIMS)"]
-        MySQL[("MySQL<br/>patients, appointments, visits")]
+        MySQL[("MySQL<br/>practices, patients, appointments, visits")]
         DBZ["Debezium<br/>on Kafka Connect"]
         DuckDB["DuckDB<br/>SQL queries"]
         Charts["Freshness charts"]
@@ -284,7 +305,7 @@ flowchart LR
 | **Kafka topics** | One topic per table. They are compacted, so each keeps the latest record for every primary key. Tableflow needs this, and a primary key on every table, to read Debezium's output. |
 | **Schema Registry** | Holds the Avro schema of each topic. Debezium registers it with a topic's first record, and Tableflow uses it to create the Iceberg table. |
 | **Tableflow** | Materialises each topic as an Iceberg table and keeps it up to date, with no pipeline code to write or run. Its native Debezium support is in Early Access. |
-| **Iceberg tables** | The analytical state itself: `patients`, `appointments` and `visits` in an open, columnar table format, in Confluent-managed storage. |
+| **Iceberg tables** | The analytical state itself: `practices`, `patients`, `appointments` and `visits` in an open, columnar table format, in Confluent-managed storage. |
 | **DuckDB** | Runs the business's SQL on the Iceberg tables, on the PIMS DuckDB page, with the tables attached through Tableflow's Iceberg REST catalog. |
 | **Metrics API and freshness charts** | Tableflow reports how fresh each table is. PIMS charts those metrics, so you can see how far the analytical state is behind the clinic. |
 
