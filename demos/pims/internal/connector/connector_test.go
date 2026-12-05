@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"pims/internal/schema"
 )
 
 func discard() *slog.Logger { return slog.New(slog.DiscardHandler) }
@@ -189,7 +191,7 @@ func TestRegistryWaitForValueSchemas(t *testing.T) {
 	r.pollInterval = time.Millisecond
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := r.WaitForValueSchemas(ctx, []string{"patients", "visits", "appointments"}); err != nil {
+	if err := r.WaitForValueSchemas(ctx, schema.Tables); err != nil {
 		t.Fatalf("WaitForValueSchemas() = %v", err)
 	}
 	if calls.Load() < 2 {

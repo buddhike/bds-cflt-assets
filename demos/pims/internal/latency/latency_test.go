@@ -14,9 +14,11 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"pims/internal/schema"
 )
 
-var tables = []string{"patients", "appointments", "visits"}
+var tables = schema.Tables
 
 // fakeAPI serves canned query responses and records the requests it gets.
 type fakeAPI struct {
