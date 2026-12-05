@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -112,7 +113,7 @@ func (f *fixture) playedDay(t *testing.T, seed uint64, fail bool) (day time.Time
 		a := store.appts[id]
 		rows = append(rows, []string{fmt.Sprint(a.ID), fmt.Sprint(a.PatientID), fmt.Sprint(a.PracticeID), a.Provider, ts(a.ScheduledAt), a.Confirmation, ts(a.ConfirmedAt)})
 	}
-	table = fmt.Sprintf("scn_%d_%t", seed, fail)
+	table = fmt.Sprintf("scn_%d_%t_%d", seed, fail, playedDays.Add(1)) // the fixture is shared: a table per day played
 	file := filepath.Join(f.dir, table+".csv")
 	csvFile(t, file, rows)
 	script := fmt.Sprintf(`SET TimeZone = 'UTC';
@@ -158,6 +159,9 @@ func asOfTimes() []time.Duration {
 	}
 	return out
 }
+
+// playedDays numbers the tables of the days played into a fixture.
+var playedDays atomic.Int64
 
 var scenarioSeeds = []uint64{1, 2, 3, 4, 5, 20261205}
 
