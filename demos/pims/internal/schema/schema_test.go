@@ -123,3 +123,92 @@ func TestInstallAgainstMySQL(t *testing.T) {
 		t.Fatal("a confirmation status outside the list was accepted")
 	}
 }
+
+// Every column checkCurrent insists on must be one the schema creates, or a fresh
+// install would be refused.
+func TestNewColumnsAreInTheSchema(t *testing.T) {
+	tables := map[string]string{}
+	for _, s := range Statements() {
+		name := strings.Fields(strings.TrimPrefix(s, "CREATE TABLE IF NOT EXISTS"))[0]
+		tables[name] = s
+	}
+	for _, c := range newColumns {
+		table, col, ok := strings.Cut(c, ".")
+		if !ok {
+			t.Fatalf("%q is not table.column", c)
+		}
+		def, ok := tables[table]
+		if !ok {
+			t.Errorf("%s: schema.sql has no table %s", c, table)
+			continue
+		}
+		found := false
+		for _, line := range strings.Split(def, "\n") {
+			if f := strings.Fields(line); len(f) > 0 && f[0] == col {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("%s is in newColumns but not in schema.sql", c)
+		}
+	}
+}
+
+// TestCheckCurrentAgainstMySQL builds the tables in a scratch database: a fresh one
+// is current, and one that lacks a column added later is ErrOutdated, naming it.
+func TestCheckCurrentAgainstMySQL(t *testing.T) {
+	pw := os.Getenv("PIMS_TEST_MYSQL_ROOT_PASSWORD")
+	if pw == "" {
+		t.Skip("set PIMS_TEST_MYSQL_ROOT_PASSWORD to run")
+	}
+	port := 33306
+	if p := os.Getenv("PIMS_TEST_MYSQL_PORT"); p != "" {
+		port, _ = strconv.Atoi(p)
+	}
+	ctx := context.Background()
+	log := slog.New(slog.DiscardHandler)
+	admin, err := Open(ctx, Conn{Host: "127.0.0.1", Port: port, User: "root", Password: pw}, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
+
+	scratch := fmt.Sprintf("pims_outdated_%d", time.Now().UnixNano()%1e12)
+	if _, err := admin.ExecContext(ctx, "CREATE DATABASE "+scratch); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = admin.ExecContext(ctx, "DROP DATABASE "+scratch) })
+
+	cfg, err := mysql.ParseDSN(Conn{Host: "127.0.0.1", Port: port, User: "root", Password: pw}.DSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DBName = scratch
+	db, err := sql.Open("mysql", cfg.FormatDSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, s := range Statements() {
+		if _, err := db.ExecContext(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := checkCurrent(ctx, db, scratch); err != nil {
+		t.Fatalf("a fresh install: %v", err)
+	}
+
+	if _, err := db.ExecContext(ctx, "ALTER TABLE appointments DROP COLUMN confirmed_at"); err != nil {
+		t.Fatal(err)
+	}
+	err = checkCurrent(ctx, db, scratch)
+	if !errors.Is(err, ErrOutdated) {
+		t.Fatalf("without confirmed_at: err = %v, want ErrOutdated", err)
+	}
+	if !strings.Contains(err.Error(), "appointments.confirmed_at") {
+		t.Errorf("the error %q does not name appointments.confirmed_at", err)
+	}
+	if msg := ErrOutdated.Error(); !strings.Contains(msg, "recreate the local database") || !strings.Contains(msg, "volume") {
+		t.Errorf("ErrOutdated tells the operator %q, not what to do", msg)
+	}
+}

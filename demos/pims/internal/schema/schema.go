@@ -28,7 +28,7 @@ var Tables = []string{"practices", "patients", "appointments", "visits"}
 // ErrOutdated means the database holds tables from an older version of the
 // schema. Install only creates a table that is missing and never alters one, so
 // it refuses to go on.
-var ErrOutdated = errors.New("the database holds tables from an older schema: recreate it")
+var ErrOutdated = errors.New("the database holds tables from an older schema: recreate the local database (for example, remove its volume) and start again")
 
 // newColumns are columns added after the first version of the schema, as
 // table.column.
@@ -125,7 +125,7 @@ func Install(ctx context.Context, db *sql.DB, debeziumPassword string, log *slog
 			return fmt.Errorf("install schema: %w (statement: %.60s...)", err, stmt)
 		}
 	}
-	if err := checkCurrent(ctx, db); err != nil {
+	if err := checkCurrent(ctx, db, Database); err != nil {
 		return err
 	}
 	log.Info("Installed PIMS tables", "database", Database, "tables", Tables)
@@ -173,9 +173,9 @@ func Statements() []string {
 // checkCurrent fails with ErrOutdated when a table that already existed lacks a
 // column the current schema added. In a Launchpad demo MySQL lives and dies with
 // its ECS task, so every task starts empty and this never fires there; it is
-// for a long-lived local database, which must be recreated.
-func checkCurrent(ctx context.Context, db *sql.DB) error {
-	rows, err := db.QueryContext(ctx, `SELECT CONCAT(table_name, '.', column_name) FROM information_schema.columns WHERE table_schema = ?`, Database)
+// for a long-lived local database, which must be recreated. database is the schema to check.
+func checkCurrent(ctx context.Context, db *sql.DB, database string) error {
+	rows, err := db.QueryContext(ctx, `SELECT CONCAT(table_name, '.', column_name) FROM information_schema.columns WHERE table_schema = ?`, database)
 	if err != nil {
 		return fmt.Errorf("check the schema: %w", err)
 	}
