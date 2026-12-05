@@ -232,6 +232,16 @@ func (t *tableStore) rows() [3]int {
 type spyState struct {
 	*simstate.Memory
 	claims, releases atomic.Int32
+	// scnGate, when set, holds every write of the scenario's claim until it is closed, whatever the
+	// caller's context says: a state table that does not answer in time.
+	scnGate atomic.Pointer[chan struct{}]
+}
+
+func (s *spyState) SetScenario(ctx context.Context, expect, next simstate.ScenarioRecord) (bool, error) {
+	if g := s.scnGate.Load(); g != nil {
+		<-*g
+	}
+	return s.Memory.SetScenario(ctx, expect, next)
 }
 
 func (s *spyState) Claim(ctx context.Context) (bool, error) {

@@ -431,8 +431,10 @@ func (p *Pipeline) scenarioEnded(sr *scnRun, store simstate.ScenarioStore, finis
 	p.emitScenario(EventScenario, nil)
 }
 
-// stopScenario stops a scenario and waits a little for it to wind down, and reports whether one was
-// running and whether its end was recorded.
+// stopScenario stops a scenario and waits at most wait in all for it to wind down (one deadline for the
+// run's stop and for the check loop's end, not one each), and reports whether one was running. When it
+// was, the error is ErrStateNotRecorded unless the run's end was handled and its write to the state
+// table succeeded: a stop that outran the wait has stopped the run, but nobody saw the record change.
 func (p *Pipeline) stopScenario(wait time.Duration) (was bool, err error) {
 	p.mu.Lock()
 	sr := p.scn
@@ -441,23 +443,29 @@ func (p *Pipeline) stopScenario(wait time.Duration) (was bool, err error) {
 		return false, nil
 	}
 	p.mu.Unlock()
-	done := make(chan struct{})
-	go func() { sr.run.Stop(); close(done) }()
-	t := time.NewTimer(wait)
-	defer t.Stop()
+	ctx, cancel := context.WithTimeout(context.Background(), wait)
+	defer cancel()
+	go sr.run.Stop() // cancels the run and waits for its end handler, which records the stop and cancels the loop
 	select {
-	case <-done:
-	case <-t.C:
+	case <-sr.endOnce:
+	case <-ctx.Done():
 	}
-	// The run's end handler has recorded the stop by the time Stop returns, and has cancelled the
-	// check loop, which ends with the query it is in.
+	// The loop ends with the query it is in; it only matters that it was told to, so it gets what is left.
 	select {
 	case <-sr.loopDone:
-	case <-t.C:
+	case <-ctx.Done():
+	}
+	select {
+	case <-sr.endOnce:
+	default:
+		return true, ErrStateNotRecorded
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return true, sr.recErr
+	if sr.recErr != nil {
+		return true, ErrStateNotRecorded
+	}
+	return true, nil
 }
 
 // SetScenarioFail turns the demo practice's failure at 08:00 on or off, for everyone. It is recorded

@@ -602,6 +602,13 @@ const releaseTimeout = 2 * time.Second
 // its own; the wait only keeps the two from interleaving when it ends at once.
 var stopLockWait = time.Second
 
+// stopWaitBudget (a variable for tests) is the most time a stop spends in all on waiting: for the
+// history load to wind down, for the scenario, and for a start in flight to let go of simMu. Each wait
+// has its own limit too, but they share this one, so the worst case is the budget and then the write
+// of the record (releaseTimeout), 7 seconds in all, inside the 9 the control hook allows. Stopping the
+// engine itself is not waited on by a clock: it ends within an event's time limit once cancelled.
+var stopWaitBudget = 5 * time.Second
+
 // release records that no simulation runs, as best it can: it is for paths that have
 // something else to report.
 func (p *Pipeline) release(failure string) {
@@ -651,6 +658,9 @@ func (p *Pipeline) StopSimulation() (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	// Every wait draws on one budget, so the sum of them cannot pass the control hook's deadline.
+	until := time.Now().Add(stopWaitBudget)
+	budget := func(limit time.Duration) time.Duration { return max(min(limit, time.Until(until)), 0) }
 	p.mu.Lock()
 	abandon := p.starting
 	p.mu.Unlock()
@@ -660,25 +670,25 @@ func (p *Pipeline) StopSimulation() (bool, error) {
 	}
 	// A history load is long work too. It and a simulation never run together, so at most one
 	// of the two stops takes any time.
-	if p.stopInit(initStopWait) {
+	if p.stopInit(budget(initStopWait)) {
 		was = true
 	}
 	// The scenario is a simulation too, and the Stop button and the control hook stop it for everyone.
-	scnWas, scnErr := p.stopScenario(scenarioStopWait)
+	scnWas, scnErr := p.stopScenario(budget(scenarioStopWait))
 	was = was || scnWas
 	s.Stop() // cancels a load in progress, and stops a running engine
-	if p.lockSim(stopLockWait) {
+	if p.lockSim(budget(stopLockWait)) {
 		defer p.simMu.Unlock()
 		// A start that was between its claim and the engine when the stop came has finished by
 		// now, and may have started the engine: stop it too.
 		was = was || s.Stats().Running
 		s.Stop()
 		// A load whose start had not installed it when the first look was made is in by now.
-		if p.stopInit(initStopWait) {
+		if p.stopInit(budget(initStopWait)) {
 			was = true
 		}
 		// A scenario whose start had not installed it when the first look was made is in by now.
-		if w, err := p.stopScenario(scenarioStopWait); w {
+		if w, err := p.stopScenario(budget(scenarioStopWait)); w {
 			was, scnErr = true, errors.Join(scnErr, err)
 		}
 	}

@@ -768,3 +768,95 @@ func TestFirstTuesday(t *testing.T) {
 		}
 	}
 }
+
+// holdScenarioWrites makes the state table stop answering about the scenario until the test ends.
+func (r *scnRig) holdScenarioWrites(t *testing.T) {
+	t.Helper()
+	gate := make(chan struct{})
+	r.state.scnGate.Store(&gate)
+	r.p.mu.Lock()
+	sr := r.p.scn
+	r.p.mu.Unlock()
+	// Before the rig puts the package's variables back: the run's end handler is waiting on the gate.
+	t.Cleanup(func() { close(gate); sr.run.Stop() })
+}
+
+// A stop waits for the run and then for the check loop on one deadline: a check that will not end
+// (a DuckDB query that does not answer) cannot keep it past its wait.
+func TestStopScenarioHasOneDeadlineForTheRunAndTheLoop(t *testing.T) {
+	r := newScnRig(t, nil)
+	AnomalyEvery = 5 * time.Millisecond
+	gate := make(chan struct{})
+	r.result.Store(func() (query.Result, error) { <-gate; return query.Result{}, nil }) // ignores its context
+	if _, err := r.p.StartScenario(context.Background(), false, 6); err != nil {
+		t.Fatal(err)
+	}
+	r.p.mu.Lock()
+	sr := r.p.scn
+	r.p.mu.Unlock()
+	t.Cleanup(func() { close(gate); <-sr.loopDone }) // before the rig puts the package's variables back
+	r.wall.add(5 * time.Minute)
+	for r.queries.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	begun := time.Now()
+	was, err := r.p.stopScenario(300 * time.Millisecond)
+	if took := time.Since(begun); took > 1500*time.Millisecond {
+		t.Fatalf("the stop took %v with a wait of 300ms: the loop's wait began again", took)
+	}
+	if !was || err != nil {
+		t.Fatalf("stopScenario = %v, %v: the run's end was recorded", was, err)
+	}
+}
+
+// A stop whose record could not be written in time says so, instead of that it was recorded.
+func TestStopScenarioSaysWhenTheStopWasNotRecorded(t *testing.T) {
+	r := newScnRig(t, nil)
+	if _, err := r.p.StartScenario(context.Background(), false, 6); err != nil {
+		t.Fatal(err)
+	}
+	r.holdScenarioWrites(t)
+	begun := time.Now()
+	was, err := r.p.stopScenario(200 * time.Millisecond)
+	if !was || !errors.Is(err, ErrStateNotRecorded) {
+		t.Fatalf("stopScenario = %v, %v, want true and ErrStateNotRecorded", was, err)
+	}
+	if took := time.Since(begun); took > time.Second {
+		t.Fatalf("took %v", took)
+	}
+}
+
+// StopSimulation spends one budget on all its waits, so a load, a scenario and a start that will not let
+// go cannot add up to more than the control hook allows.
+func TestStopSimulationWaitsOnOneBudget(t *testing.T) {
+	r := newScnRig(t, nil)
+	if _, err := r.p.StartScenario(context.Background(), false, 6); err != nil {
+		t.Fatal(err)
+	}
+	oldBudget, oldScn, oldInit, oldLock := stopWaitBudget, scenarioStopWait, stopLockWait, stopLockWait
+	stopWaitBudget, scenarioStopWait, stopLockWait = 400*time.Millisecond, time.Hour, time.Hour
+	t.Cleanup(func() { stopWaitBudget, scenarioStopWait, stopLockWait = oldBudget, oldScn, oldLock; _ = oldInit })
+	r.holdScenarioWrites(t)
+	// A start in flight that never lets go of simMu, and a load that will not end.
+	r.p.simMu.Lock()
+	defer r.p.simMu.Unlock()
+	r.p.mu.Lock()
+	r.p.init.run = &initRun{cancel: func() {}, done: make(chan struct{})}
+	r.p.mu.Unlock()
+	begun := time.Now()
+	_, err := r.p.StopSimulation()
+	took := time.Since(begun)
+	r.p.mu.Lock()
+	r.p.init.run = nil
+	r.p.mu.Unlock()
+	if !errors.Is(err, ErrStateNotRecorded) {
+		t.Fatalf("err = %v, want ErrStateNotRecorded", err)
+	}
+	// The budget, and then the write of the record (up to releaseTimeout, which the in-memory store does at once).
+	if took > 400*time.Millisecond+releaseTimeout {
+		t.Fatalf("the stop took %v with a budget of 400ms", took)
+	}
+	if took < 350*time.Millisecond {
+		t.Fatalf("the stop took %v: it gave up before its budget", took)
+	}
+}
