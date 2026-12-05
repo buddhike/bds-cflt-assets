@@ -1,6 +1,7 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
 import {api, AppState, errorText, LatencyResult, LogEntry, Step} from './api';
 import {ConsoleFlow, ConsolePanel} from './components/console/ConsolePanel';
+import {InitPanel} from './components/InitPanel';
 import {Icon} from './components/Icon';
 import {Page} from './components/Page';
 import {QueryPanel} from './components/QueryPanel';
@@ -46,6 +47,8 @@ export default function App() {
       events.onLog((e) => setLogs((l) => [...l.slice(-(MAX_LOGS - 1)), e])),
       events.onStep((step: Step) => setState((s) => s && {...s, steps: s.steps.map((x) => (x.id === step.id ? step : x))})),
       events.onSim((sim) => setState((s) => s && {...s, sim})),
+      // Each init event is the whole state of the step, so it replaces the last one.
+      events.onInit((init) => setState((s) => s && {...s, init})),
       // Each event is the whole current reading, so it replaces the last one.
       events.onLatency(setLatency),
       events.onSetupDone((r) => { setActionError(r.error); refresh(); }),
@@ -126,6 +129,7 @@ export default function App() {
           logs={logs}
           latency={latency}
           simRunning={state.sim.running}
+          initLoading={state.init?.status === 'loading'}
           errorCount={errorCount}
           warnCount={warnCount}
         />
@@ -135,6 +139,9 @@ export default function App() {
           </Page>
           <Page id="resources" current={page} card>
             <ResourcesPanel/>
+          </Page>
+          <Page id="initialise" current={page} card>
+            <InitPanel init={state.init} simRunning={state.sim.running}/>
           </Page>
           <Page id="duckdb" current={page}>
             <QueryPanel info={state.query ?? {}} ready={queryReady} active={page === 'duckdb'}/>

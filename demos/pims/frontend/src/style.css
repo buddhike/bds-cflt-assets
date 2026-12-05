@@ -59,6 +59,10 @@ tr.is-selected td { background: color-mix(in srgb, var(--accent) 8%, transparent
 /* A KPI that holds a name or a time, not a number, is set smaller so it fits. */
 .kpi-text { font-size: var(--fs-body); font-weight: 600; }
 
+/* Initialise: how much of the history is written. */
+.init-meter { height: 8px; border-radius: 4px; background: var(--grid); overflow: hidden; }
+.init-meter > i { display: block; height: 100%; background: var(--accent); transition: width .3s; }
+
 /* Drag handles. The line only shows on hover, focus and drag. */
 .resizer { position: absolute; z-index: 5; touch-action: none; }
 .resizer::after { content: ""; position: absolute; background: var(--accent); opacity: 0; transition: opacity .12s; }

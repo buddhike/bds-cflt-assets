@@ -6,7 +6,7 @@ import {DataFlow} from './DataFlow';
 import {LatencyChart} from './LatencyChart';
 
 /** A page fills the main area; exactly one shows at a time. */
-export type PageId = 'console' | 'resources' | 'duckdb' | 'simulate';
+export type PageId = 'console' | 'resources' | 'initialise' | 'duckdb' | 'simulate';
 
 /** A drawer opens beside the page, and can stay open while the page changes. */
 export type SideSection = 'metrics' | 'logs' | 'flow';
@@ -17,10 +17,12 @@ const icon = (paths: ReactNode) => (
   </svg>
 );
 
-// Console and Resources come first, as in every Launchpad demo; the pages only PIMS has follow.
+// Console and Resources come first, as in every Launchpad demo; the pages only PIMS has follow. Initialise
+// is before the pages that use its data: an administrator presses it once, before the demo is published.
 const PAGES: {id: PageId; label: string; icon: ReactNode}[] = [
   {id: 'console', label: 'Console', icon: icon(<><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 10l3 2-3 2"/><path d="M13 15h4"/></>)},
   {id: 'resources', label: 'Resources', icon: icon(<><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></>)},
+  {id: 'initialise', label: 'Initialise', icon: icon(<><path d="M12 3v12"/><path d="M7 11l5 5 5-5"/><path d="M5 20h14"/></>)},
   {id: 'duckdb', label: 'DuckDB', icon: icon(<><ellipse cx="12" cy="6" rx="7" ry="3"/><path d="M5 6v6c0 1.7 3.1 3 7 3s7-1.3 7-3V6"/><path d="M5 12v6c0 1.7 3.1 3 7 3s7-1.3 7-3v-6"/></>)},
   {id: 'simulate', label: 'Simulate', icon: icon(<><circle cx="12" cy="12" r="9"/><path d="M10 8.5l5 3.5-5 3.5z"/></>)},
 ];
@@ -44,6 +46,8 @@ interface Props {
   logs: LogEntry[];
   latency: LatencyResult;
   simRunning: boolean;
+  /** The history is loading, which the rail shows as it does a running simulation. */
+  initLoading: boolean;
   errorCount: number;
   warnCount: number;
 }
@@ -52,7 +56,7 @@ interface Props {
  * SidePanel is a rail of buttons: the pages first, then the drawers, which it
  * draws out from the left edge beside the page.
  */
-export function SidePanel({page, onPage, section, onSelect, logs, latency, simRunning, errorCount, warnCount}: Props) {
+export function SidePanel({page, onPage, section, onSelect, logs, latency, simRunning, initLoading, errorCount, warnCount}: Props) {
   return (
     <>
       <nav className="rail" aria-label="Pages and panels">
@@ -69,6 +73,7 @@ export function SidePanel({page, onPage, section, onSelect, logs, latency, simRu
             >
               {p.icon}
               <span>{p.label}</span>
+              {p.id === 'initialise' && initLoading && <span className="dot busy rail-dot" role="img" aria-label="loading"/>}
               {p.id === 'simulate' && simRunning && <span className="dot ok rail-dot" role="img" aria-label="running"/>}
             </button>
           );

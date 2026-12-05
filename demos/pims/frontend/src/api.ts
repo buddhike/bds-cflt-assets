@@ -155,6 +155,30 @@ export interface StartResult {
   running: boolean;
 }
 
+/**
+ * Where the Initialise step is (server.State.Init, pipeline.InitState). It loads five years of
+ * clinic history into MySQL, once, when a person presses Initialise. `stopped` and `failed` are
+ * unfinished: pressing Initialise again carries on from the last month that was written.
+ */
+export interface InitState {
+  status: 'not_started' | 'loading' | 'stopped' | 'failed' | 'done';
+  /** Setup has finished (Debezium registered, Tableflow on), so the step may be started. */
+  ready: boolean;
+  /** `planning` while the history is counted, then `loading`. */
+  phase?: 'planning' | 'loading';
+  rows: number;
+  total: number;
+  month: number;
+  months: number;
+  /** Time spent loading over every run of it; it grows while one runs. */
+  elapsedMs: number;
+  /** First and last day of the history, like 2021-12-05, once known. */
+  from?: string;
+  to?: string;
+  /** A fixed sentence for a stopped or failed load. */
+  message?: string;
+}
+
 export interface AppState {
   awsRegion: string;
   /**
@@ -169,6 +193,7 @@ export interface AppState {
   latency: LatencyResult;
   limits: {minRate: number; maxRate: number; defaultRate: number};
   query: QueryInfo;
+  init: InitState;
   /** Who the console can book appointments with. */
   providers: Provider[];
 }
@@ -199,6 +224,8 @@ export const api = {
   startSimulation: (rate: number) => http<StartResult>('POST', '/api/simulation/start', {rate}),
   setRate: async (rate: number) => { await http('POST', '/api/simulation/rate', {rate}); },
   stopSimulation: async () => { await http('POST', '/api/simulation/stop'); },
+  /** Starts loading the history, once. Answers 409 with a sentence if it was already loaded or is loading. */
+  initialise: () => http<InitState>('POST', '/api/init'),
   runQuery: (sql: string) => http<QueryResult>('POST', '/api/query', {sql}),
   resources: () => http<Resource[]>('GET', '/api/resources'),
 };
@@ -249,6 +276,11 @@ export const events = {
   onStep: (fn: (s: Step) => void) => subscribe('step', fn),
   onLatency: (fn: (r: LatencyResult) => void) => subscribe('latency', fn),
   onSim: (fn: (s: SimStats) => void) => subscribe('sim', fn),
+  /** The load's progress, its end and its failure or stop each carry the whole state. */
+  onInit: (fn: (s: InitState) => void) => {
+    const offs = ['init:progress', 'init:done', 'init:failed'].map((name) => subscribe(name, fn));
+    return () => offs.forEach((off) => off());
+  },
   onSetupDone: (fn: (r: {error: string}) => void) => subscribe('setup:done', fn),
   /** Called when the event stream reconnects after a break. */
   onReconnect: (fn: () => void) => {
