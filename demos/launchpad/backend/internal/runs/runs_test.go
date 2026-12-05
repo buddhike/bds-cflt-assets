@@ -114,7 +114,7 @@ func TestUnknownAndInvalidDemos(t *testing.T) {
 
 func TestASecondLaunchIsRefusedWhileRunning(t *testing.T) {
 	env := fixture(t)
-	_, _ = runs.RequestLaunch(ctx, env.Services, runs.DefaultOf("plain"), ann.Email)
+	mustRequest(t)(runs.RequestLaunch(ctx, env.Services, runs.DefaultOf("plain"), ann.Email))
 	_, err := runs.RequestLaunch(ctx, env.Services, runs.DefaultOf("plain"), bob.Email)
 	wantAPIError(t, err, 409, "not_launchable")
 	if n := len(env.Lambda.Calls()); n != 1 {
@@ -124,7 +124,7 @@ func TestASecondLaunchIsRefusedWhileRunning(t *testing.T) {
 
 func TestAFailedLaunchCanBeRetried(t *testing.T) {
 	env := fixture(t)
-	_, _ = runs.RequestLaunch(ctx, env.Services, runs.DefaultOf("plain"), ann.Email)
+	mustRequest(t)(runs.RequestLaunch(ctx, env.Services, runs.DefaultOf("plain"), ann.Email))
 	run := raw(t, env, "plain").RunID
 	if ok, _ := runs.Finish(ctx, env.Services, runs.DefaultOf("plain"), run, runs.LaunchFailed, runs.Outcome{Error: "boom"}); !ok {
 		t.Fatal("finish did not apply")
@@ -175,7 +175,7 @@ func TestTeardownConditions(t *testing.T) {
 	env := fixture(t)
 	_, err := runs.RequestTeardown(ctx, env.Services, runs.DefaultOf("plain"), ann)
 	wantAPIError(t, err, 404, "")
-	_, _ = runs.RequestLaunch(ctx, env.Services, runs.DefaultOf("plain"), ann.Email) // still launching
+	mustRequest(t)(runs.RequestLaunch(ctx, env.Services, runs.DefaultOf("plain"), ann.Email)) // still launching
 	_, err = runs.RequestTeardown(ctx, env.Services, runs.DefaultOf("plain"), ann)
 	wantAPIError(t, err, 409, "not_tearable")
 }
@@ -191,7 +191,7 @@ func TestTeardownUsesTheLaunchersCredentialsOrFallsBackToTheRequester(t *testing
 		t.Fatalf("credentials of %q", got)
 	}
 	run := raw(t, env, "pims").RunID
-	_, _ = runs.Finish(ctx, env.Services, runs.DefaultOf("pims"), run, runs.TeardownFailed, runs.Outcome{Error: "x"})
+	mustFinishRaw(t)(runs.Finish(ctx, env.Services, runs.DefaultOf("pims"), run, runs.TeardownFailed, runs.Outcome{Error: "x"}))
 	_ = credentials.Delete(ctx, env.Services, ann.Email)
 	_, err := runs.RequestTeardown(ctx, env.Services, runs.DefaultOf("pims"), boss)
 	wantAPIError(t, err, 409, "credentials_required")
@@ -206,10 +206,10 @@ func TestTeardownUsesTheLaunchersCredentialsOrFallsBackToTheRequester(t *testing
 
 func TestAStaleRunnerCannotChangeANewerRun(t *testing.T) {
 	env := fixture(t)
-	_, _ = runs.RequestLaunch(ctx, env.Services, runs.DefaultOf("plain"), ann.Email)
+	mustRequest(t)(runs.RequestLaunch(ctx, env.Services, runs.DefaultOf("plain"), ann.Email))
 	old := raw(t, env, "plain").RunID
-	_, _ = runs.Finish(ctx, env.Services, runs.DefaultOf("plain"), old, runs.LaunchFailed, runs.Outcome{Error: "x"})
-	_, _ = runs.RequestLaunch(ctx, env.Services, runs.DefaultOf("plain"), ann.Email)
+	mustFinishRaw(t)(runs.Finish(ctx, env.Services, runs.DefaultOf("plain"), old, runs.LaunchFailed, runs.Outcome{Error: "x"}))
+	mustRequest(t)(runs.RequestLaunch(ctx, env.Services, runs.DefaultOf("plain"), ann.Email))
 	if ok, err := runs.Finish(ctx, env.Services, runs.DefaultOf("plain"), old, runs.Running, runs.Outcome{URL: "http://stale"}); ok || err != nil {
 		t.Fatalf("a stale finish applied: %v, %v", ok, err)
 	}
@@ -227,7 +227,7 @@ func TestAStaleRunnerCannotChangeANewerRun(t *testing.T) {
 func TestFinishingATeardownRemovesTheState(t *testing.T) {
 	env := fixture(t)
 	launched(t, env, "plain", ann.Email)
-	_, _ = runs.RequestTeardown(ctx, env.Services, runs.DefaultOf("plain"), ann)
+	mustRequest(t)(runs.RequestTeardown(ctx, env.Services, runs.DefaultOf("plain"), ann))
 	run := raw(t, env, "plain").RunID
 	if ok, err := runs.FinishGone(ctx, env.Services, runs.DefaultOf("plain"), run); !ok || err != nil {
 		t.Fatalf("%v, %v", ok, err)
@@ -243,7 +243,7 @@ func TestFinishingATeardownRemovesTheState(t *testing.T) {
 
 func TestResumesAndLogAreRecorded(t *testing.T) {
 	env := fixture(t)
-	_, _ = runs.RequestLaunch(ctx, env.Services, runs.DefaultOf("plain"), ann.Email)
+	mustRequest(t)(runs.RequestLaunch(ctx, env.Services, runs.DefaultOf("plain"), ann.Email))
 	run := raw(t, env, "plain").RunID
 	if ok, err := runs.UpdateLogAndResumes(ctx, env.Services, runs.DefaultOf("plain"), run, "tail", 3); !ok || err != nil {
 		t.Fatalf("%v, %v", ok, err)
@@ -256,7 +256,7 @@ func TestResumesAndLogAreRecorded(t *testing.T) {
 func TestTheTeardownClearsTheLastError(t *testing.T) {
 	env := fixture(t)
 	run := launched(t, env, "plain", ann.Email)
-	_, _ = runs.Finish(ctx, env.Services, runs.DefaultOf("plain"), run, runs.Running, runs.Outcome{Error: "old trouble"})
+	mustFinishRaw(t)(runs.Finish(ctx, env.Services, runs.DefaultOf("plain"), run, runs.Running, runs.Outcome{Error: "old trouble"}))
 	if _, err := runs.RequestTeardown(ctx, env.Services, runs.DefaultOf("plain"), ann); err != nil {
 		t.Fatal(err)
 	}
@@ -267,7 +267,7 @@ func TestTheTeardownClearsTheLastError(t *testing.T) {
 
 func TestThePublicViewHidesInternals(t *testing.T) {
 	env := fixture(t)
-	_, _ = runs.RequestLaunch(ctx, env.Services, runs.DefaultOf("plain"), ann.Email)
+	mustRequest(t)(runs.RequestLaunch(ctx, env.Services, runs.DefaultOf("plain"), ann.Email))
 	pub := raw(t, env, "plain").Public()
 	if pub.Status != "launching" || pub.LaunchedBy != ann.Email || pub.Ref != testenv.SHA {
 		t.Fatalf("%+v", pub)
@@ -333,13 +333,13 @@ func TestUpdateConditions(t *testing.T) {
 	_, err := runs.RequestUpdate(ctx, env.Services, runs.DefaultOf("plain"), ann)
 	wantAPIError(t, err, 404, "")
 
-	_, _ = runs.RequestLaunch(ctx, env.Services, runs.DefaultOf("plain"), ann.Email) // still launching
+	mustRequest(t)(runs.RequestLaunch(ctx, env.Services, runs.DefaultOf("plain"), ann.Email)) // still launching
 	push(env, pushed)
 	_, err = runs.RequestUpdate(ctx, env.Services, runs.DefaultOf("plain"), ann)
 	wantAPIError(t, err, 409, "not_updatable")
 
 	run := raw(t, env, "plain").RunID
-	_, _ = runs.Finish(ctx, env.Services, runs.DefaultOf("plain"), run, runs.LaunchFailed, runs.Outcome{Error: "x"})
+	mustFinishRaw(t)(runs.Finish(ctx, env.Services, runs.DefaultOf("plain"), run, runs.LaunchFailed, runs.Outcome{Error: "x"}))
 	_, err = runs.RequestUpdate(ctx, env.Services, runs.DefaultOf("plain"), ann)
 	wantAPIError(t, err, 409, "not_updatable")
 }
@@ -366,7 +366,7 @@ func TestASecondUpdateIsRefusedWhileOneRuns(t *testing.T) {
 	env := fixture(t)
 	launched(t, env, "plain", ann.Email)
 	push(env, pushed)
-	_, _ = runs.RequestUpdate(ctx, env.Services, runs.DefaultOf("plain"), ann)
+	mustRequest(t)(runs.RequestUpdate(ctx, env.Services, runs.DefaultOf("plain"), ann))
 	env.Lambda.Clear()
 	_, err := runs.RequestUpdate(ctx, env.Services, runs.DefaultOf("plain"), ann)
 	wantAPIError(t, err, 409, "not_updatable")
@@ -379,7 +379,7 @@ func TestAFailedUpdateKeepsTheAddressAndCanBeRetriedAtTheSameCommit(t *testing.T
 	env := fixture(t)
 	launched(t, env, "plain", ann.Email)
 	push(env, pushed)
-	_, _ = runs.RequestUpdate(ctx, env.Services, runs.DefaultOf("plain"), ann)
+	mustRequest(t)(runs.RequestUpdate(ctx, env.Services, runs.DefaultOf("plain"), ann))
 	run := raw(t, env, "plain").RunID
 	if ok, _ := runs.Finish(ctx, env.Services, runs.DefaultOf("plain"), run, runs.UpdateFailed, runs.Outcome{URL: "http://x", Error: "boom"}); !ok {
 		t.Fatal("finish did not apply")
@@ -401,8 +401,8 @@ func TestAFailedUpdateCanBeTornDown(t *testing.T) {
 	env := fixture(t)
 	launched(t, env, "plain", ann.Email)
 	push(env, pushed)
-	_, _ = runs.RequestUpdate(ctx, env.Services, runs.DefaultOf("plain"), ann)
-	_, _ = runs.Finish(ctx, env.Services, runs.DefaultOf("plain"), raw(t, env, "plain").RunID, runs.UpdateFailed, runs.Outcome{Error: "boom"})
+	mustRequest(t)(runs.RequestUpdate(ctx, env.Services, runs.DefaultOf("plain"), ann))
+	mustFinishRaw(t)(runs.Finish(ctx, env.Services, runs.DefaultOf("plain"), raw(t, env, "plain").RunID, runs.UpdateFailed, runs.Outcome{Error: "boom"}))
 	out, err := runs.RequestTeardown(ctx, env.Services, runs.DefaultOf("plain"), ann)
 	if err != nil || out.Status != "tearing_down" {
 		t.Fatalf("%+v, %v", out, err)
@@ -532,7 +532,7 @@ func TestUpdateUsesTheLaunchersCredentialsAndNoOnesElse(t *testing.T) {
 	if got := raw(t, env, "pims").CredsOwner; got != ann.Email {
 		t.Fatalf("credentials of %q", got)
 	}
-	_, _ = runs.Finish(ctx, env.Services, runs.DefaultOf("pims"), raw(t, env, "pims").RunID, runs.UpdateFailed, runs.Outcome{Error: "x"})
+	mustFinishRaw(t)(runs.Finish(ctx, env.Services, runs.DefaultOf("pims"), raw(t, env, "pims").RunID, runs.UpdateFailed, runs.Outcome{Error: "x"}))
 
 	// The launcher's key is gone. The admin's would run against resources in the launcher's account.
 	_ = credentials.Delete(ctx, env.Services, ann.Email)
@@ -611,34 +611,87 @@ func TestADemoLaunchedBeforeVersionsWereKeptIsComparedByCommit(t *testing.T) {
 	}
 }
 
-func TestPublishNeedsARunningDemoAndAnAdmin(t *testing.T) {
+// mustFinish ends the current run of the default instance of a demo in a status, and fails the test if it does not.
+func mustFinish(t *testing.T, env *testenv.Env, demo, status string, out runs.Outcome) {
+	t.Helper()
+	target := runs.DefaultOf(demo)
+	if ok, err := runs.Finish(ctx, env.Services, target, raw(t, env, demo).RunID, status, out); !ok || err != nil {
+		t.Fatalf("finish as %s: %v, %v", status, ok, err)
+	}
+}
+
+// mustFinishRaw fails the test if Finish failed or did not apply.
+func mustFinishRaw(t *testing.T) func(bool, error) {
+	return func(ok bool, err error) {
+		t.Helper()
+		if !ok || err != nil {
+			t.Fatalf("finish: %v, %v", ok, err)
+		}
+	}
+}
+
+// mustRequest fails the test if a request to the runs package failed, and is called as
+// mustRequest(t)(runs.RequestUpdate(...)).
+func mustRequest(t *testing.T) func(*runs.Public, error) {
+	return func(_ *runs.Public, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func mustPublish(t *testing.T, env *testenv.Env, user *users.User, visible bool) *runs.Public {
+	t.Helper()
+	out, err := runs.SetPublished(ctx, env.Services, runs.DefaultOf("plain"), user, visible)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestPublishNeedsARunningDemo(t *testing.T) {
 	env := fixture(t)
 	target := runs.DefaultOf("plain")
 	_, err := runs.SetPublished(ctx, env.Services, target, ann, true)
 	wantAPIError(t, err, 404, "")
 
-	_, _ = runs.RequestLaunch(ctx, env.Services, target, ann.Email) // still launching
+	mustRequest(t)(runs.RequestLaunch(ctx, env.Services, target, ann.Email)) // still launching
 	_, err = runs.SetPublished(ctx, env.Services, target, ann, true)
 	wantAPIError(t, err, 409, "not_publishable")
-	run := raw(t, env, "plain").RunID
-	_, _ = runs.Finish(ctx, env.Services, target, run, runs.LaunchFailed, runs.Outcome{Error: "x"})
+	mustFinish(t, env, "plain", runs.LaunchFailed, runs.Outcome{Error: "x"})
 	_, err = runs.SetPublished(ctx, env.Services, target, ann, true)
 	wantAPIError(t, err, 409, "not_publishable")
+}
 
-	env = fixture(t)
+func TestOnlyAnAdminCanPublishOrUnpublish(t *testing.T) {
+	env := fixture(t)
+	target := runs.DefaultOf("plain")
 	launched(t, env, "plain", ann.Email)
-	_, err = runs.SetPublished(ctx, env.Services, target, bob, true)
+	_, err := runs.SetPublished(ctx, env.Services, target, bob, true)
 	wantAPIError(t, err, 403, "")
+	mustPublish(t, env, ann, true)
 	_, err = runs.SetPublished(ctx, env.Services, target, bob, false)
+	wantAPIError(t, err, 403, "")
+	if !raw(t, env, "plain").Published() {
+		t.Fatal("unpublished by a member")
+	}
+	mustPublish(t, env, ann, false)
+	_, err = runs.SetPublished(ctx, env.Services, target, bob, true)
 	wantAPIError(t, err, 403, "")
 	if raw(t, env, "plain").Published() {
 		t.Fatal("published by a member")
 	}
 }
 
+func TestUnpublishOfAnInstanceThatIsNotDeployedIsA404(t *testing.T) {
+	env := fixture(t)
+	_, err := runs.SetPublished(ctx, env.Services, runs.DefaultOf("plain"), ann, false)
+	wantAPIError(t, err, 404, "")
+}
+
 func TestPublishIsRecordedAndRepeatable(t *testing.T) {
 	env := fixture(t)
-	target := runs.DefaultOf("plain")
 	launched(t, env, "plain", ann.Email)
 	if raw(t, env, "plain").Published() {
 		t.Fatal("a launched demo is unpublished")
@@ -646,23 +699,103 @@ func TestPublishIsRecordedAndRepeatable(t *testing.T) {
 	before := raw(t, env, "plain").UpdatedAt
 	env.Advance(time.Minute)
 	publishedAt := env.Now()
-	out, err := runs.SetPublished(ctx, env.Services, target, ann, true)
-	if err != nil || !out.Published {
-		t.Fatalf("%+v, %v", out, err)
+	out := mustPublish(t, env, ann, true)
+	if !out.Published {
+		t.Fatalf("%+v", out)
 	}
 	st := raw(t, env, "plain")
 	if st.PublishedAt != publishedAt || st.UpdatedAt != before {
 		t.Fatalf("state %+v", st)
 	}
+	// Published and running: a second publish succeeds and changes nothing.
 	env.Advance(time.Minute)
-	if _, err := runs.SetPublished(ctx, env.Services, target, ann, true); err != nil || raw(t, env, "plain").PublishedAt != publishedAt {
-		t.Fatalf("a second publish changed the time: %v", err)
+	if out := mustPublish(t, env, ann, true); !out.Published || raw(t, env, "plain").PublishedAt != publishedAt {
+		t.Fatalf("a second publish changed the time: %+v", out)
 	}
 	for range 2 {
-		out, err = runs.SetPublished(ctx, env.Services, target, boss, false)
-		if err != nil || out.Published || raw(t, env, "plain").Published() {
-			t.Fatalf("%+v, %v", out, err)
+		if out := mustPublish(t, env, boss, false); out.Published || raw(t, env, "plain").Published() {
+			t.Fatalf("%+v", out)
 		}
+	}
+}
+
+func TestUnpublishOfAnUnpublishedInstanceWritesNothingAndCountsNothing(t *testing.T) {
+	env := fixture(t)
+	launched(t, env, "plain", ann.Email)
+	env.Advance(time.Minute)
+	if out := mustPublish(t, env, ann, false); out.Published {
+		t.Fatalf("%+v", out)
+	}
+	if strings.Contains(env.Emitted(), "DemoUnpublished") {
+		t.Fatalf("counted: %s", env.Emitted())
+	}
+	mustPublish(t, env, ann, true)
+	mustPublish(t, env, ann, false)
+	if n := strings.Count(env.Emitted(), `"DemoUnpublished":1`); n != 1 {
+		t.Fatalf("%d counts: %s", n, env.Emitted())
+	}
+	mustPublish(t, env, ann, false)
+	if n := strings.Count(env.Emitted(), `"DemoUnpublished":1`); n != 1 {
+		t.Fatalf("%d counts after a repeat", n)
+	}
+}
+
+func TestPublishIsRefusedWhileTheUpdateHasFailed(t *testing.T) {
+	env := fixture(t)
+	target := runs.DefaultOf("plain")
+	launched(t, env, "plain", ann.Email)
+	mustPublish(t, env, ann, true)
+	push(env, pushed)
+	mustRequest(t)(runs.RequestUpdate(ctx, env.Services, target, ann))
+	mustFinish(t, env, "plain", runs.UpdateFailed, runs.Outcome{Error: "boom"})
+	// Even though it is published, a publish while the update has failed is refused.
+	_, err := runs.SetPublished(ctx, env.Services, target, ann, true)
+	wantAPIError(t, err, 409, "not_publishable")
+	if !raw(t, env, "plain").Published() {
+		t.Fatal("the refused publish changed it")
+	}
+}
+
+// beforeFirstUpdate runs a function before the first Update reaches the table, which is how a test makes
+// another request come between a read and the write that follows it.
+type beforeFirstUpdate struct {
+	db.DB
+	hook func()
+}
+
+func (b *beforeFirstUpdate) Update(ctx context.Context, pk, sk string, u db.Update, cond db.Cond) (db.Item, error) {
+	if b.hook != nil {
+		hook := b.hook
+		b.hook = nil
+		hook()
+	}
+	return b.DB.Update(ctx, pk, sk, u, cond)
+}
+
+func TestPublishFromAStaleReadIsRefusedWhenARunBeganMeanwhile(t *testing.T) {
+	for name, begin := range map[string]func(t *testing.T, env *testenv.Env){
+		"update": func(t *testing.T, env *testenv.Env) {
+			push(env, pushed)
+			mustRequest(t)(runs.RequestUpdate(ctx, env.Services, runs.DefaultOf("plain"), ann))
+		},
+		"teardown": func(t *testing.T, env *testenv.Env) {
+			mustRequest(t)(runs.RequestTeardown(ctx, env.Services, runs.DefaultOf("plain"), ann))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := fixture(t)
+			launched(t, env, "plain", ann.Email)
+			slow := *env.Services
+			slow.DB = &beforeFirstUpdate{DB: env.Services.DB, hook: func() { begin(t, env) }}
+
+			// SetPublished has read a running instance; the run begins; then its write comes.
+			_, err := runs.SetPublished(ctx, &slow, runs.DefaultOf("plain"), ann, true)
+			wantAPIError(t, err, 409, "not_publishable")
+			got := raw(t, env, "plain")
+			if got.Published() || got.Status == runs.Running {
+				t.Fatalf("the stale publish went through: %+v", got)
+			}
+		})
 	}
 }
 
@@ -670,39 +803,44 @@ func TestPublishIsKeptByUpdatesAndClearedByTeardown(t *testing.T) {
 	env := fixture(t)
 	target := runs.DefaultOf("plain")
 	launched(t, env, "plain", ann.Email)
-	if _, err := runs.SetPublished(ctx, env.Services, target, ann, true); err != nil {
-		t.Fatal(err)
-	}
+	mustPublish(t, env, ann, true)
 	push(env, pushed)
-	if _, err := runs.RequestUpdate(ctx, env.Services, target, ann); err != nil {
-		t.Fatal(err)
-	}
+	mustRequest(t)(runs.RequestUpdate(ctx, env.Services, target, ann))
 	if !raw(t, env, "plain").Published() {
 		t.Fatal("the update request cleared it")
 	}
-	run := raw(t, env, "plain").RunID
-	_, _ = runs.Finish(ctx, env.Services, target, run, runs.UpdateFailed, runs.Outcome{Error: "boom"})
+	mustFinish(t, env, "plain", runs.UpdateFailed, runs.Outcome{Error: "boom"})
 	if !raw(t, env, "plain").Published() {
 		t.Fatal("a failed update cleared it")
 	}
 	// Unpublish works whatever the status.
-	if out, err := runs.SetPublished(ctx, env.Services, target, ann, false); err != nil || out.Published {
-		t.Fatalf("%+v, %v", out, err)
+	if out := mustPublish(t, env, ann, false); out.Published {
+		t.Fatalf("%+v", out)
 	}
 	_, err := runs.SetPublished(ctx, env.Services, target, ann, true)
 	wantAPIError(t, err, 409, "not_publishable")
 
 	// A finished update goes back to running, and the instance can be published again; the teardown clears it.
-	_, _ = runs.RequestUpdate(ctx, env.Services, target, ann)
-	run = raw(t, env, "plain").RunID
-	_, _ = runs.Finish(ctx, env.Services, target, run, runs.Running, runs.Outcome{URL: "http://x"})
-	if _, err := runs.SetPublished(ctx, env.Services, target, ann, true); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := runs.RequestTeardown(ctx, env.Services, target, ann); err != nil {
-		t.Fatal(err)
-	}
+	mustRequest(t)(runs.RequestUpdate(ctx, env.Services, target, ann))
+	mustFinish(t, env, "plain", runs.Running, runs.Outcome{URL: "http://x"})
+	mustPublish(t, env, ann, true)
+	mustRequest(t)(runs.RequestTeardown(ctx, env.Services, target, ann))
 	if raw(t, env, "plain").Published() {
 		t.Fatal("the teardown request kept it")
 	}
+}
+
+func TestAFailedTeardownLeavesTheInstanceUnpublishedAndItCannotBePublishedAgain(t *testing.T) {
+	env := fixture(t)
+	target := runs.DefaultOf("plain")
+	launched(t, env, "plain", ann.Email)
+	mustPublish(t, env, ann, true)
+	mustRequest(t)(runs.RequestTeardown(ctx, env.Services, target, ann))
+	mustFinish(t, env, "plain", runs.TeardownFailed, runs.Outcome{Error: "x"})
+	got := raw(t, env, "plain")
+	if got.Status != runs.TeardownFailed || got.Published() {
+		t.Fatalf("state %+v", got)
+	}
+	_, err := runs.SetPublished(ctx, env.Services, target, ann, true)
+	wantAPIError(t, err, 409, "not_publishable")
 }

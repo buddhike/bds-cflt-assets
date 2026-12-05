@@ -15,9 +15,11 @@ import (
 	"launchpad/internal/db"
 	"launchpad/internal/runs"
 	"launchpad/internal/testenv"
+	"launchpad/internal/users"
 )
 
-// deployed makes an instance of the plain demo that is in the status given, as the runner would have left it.
+// deployed makes an instance of the plain demo that is in the status given, as the runner would have left it,
+// and publishes it, so that members see it whatever its status. A test that is about publishing hides it again.
 func (a *app) deployed(instance, status, link string, applied *runs.ApplyResult) runs.Target {
 	a.t.Helper()
 	var t runs.Target
@@ -46,15 +48,24 @@ func (a *app) deployed(instance, status, link string, applied *runs.ApplyResult)
 	return t
 }
 
-// publish makes an instance visible to members whatever its status, which is how the tests that are not about
-// publishing keep their instances in view.
+// publish makes an instance visible to members. A running instance is published as an admin would, through
+// runs.SetPublished. Any other status cannot be published that way, so the state is read and written back with
+// its publishedAt set, which is how a test gets a published instance that is updating or has failed.
 func (a *app) publish(t runs.Target) {
 	a.t.Helper()
-	sk := "STATE"
-	if !t.IsDefault() {
-		sk += "#" + t.Instance
+	state, err := runs.GetRaw(ctx, a.Services, t)
+	if err != nil || state == nil {
+		a.t.Fatal(state, err)
 	}
-	if _, err := a.DB.Update(ctx, "DEMO#"+t.Demo, sk, db.Update{Set: map[string]any{"publishedAt": a.Now()}}, db.Equal("sk", sk)); err != nil {
+	if state.Status == runs.Running {
+		admin := &users.User{Email: testenv.OwnerEmail, Role: users.Admin}
+		if _, err := runs.SetPublished(ctx, a.Services, t, admin, true); err != nil {
+			a.t.Fatal(err)
+		}
+		return
+	}
+	state.PublishedAt = a.Now()
+	if err := db.PutAs(ctx, a.DB, *state, db.Equal("runId", state.RunID)); err != nil {
 		a.t.Fatal(err)
 	}
 }

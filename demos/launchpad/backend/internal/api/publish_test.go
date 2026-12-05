@@ -5,11 +5,12 @@ import (
 	"testing"
 
 	"launchpad/internal/runs"
+	"launchpad/internal/testenv"
 )
 
 const publishBase = "/demos/plain/instances/"
 
-// hide is an instance as the runner leaves it before an admin publishes it.
+// hide unpublishes an instance as an admin would, which leaves it as the runner does before anyone publishes it.
 func (a *app) hide(t *testing.T, token string, target runs.Target) {
 	t.Helper()
 	if r := a.call("POST", publishBase+target.ID()+"/unpublish", nil, token); r.Status != 200 {
@@ -131,5 +132,113 @@ func TestTheTeardownRequestHidesTheInstanceFromMembersAtOnce(t *testing.T) {
 	}
 	if r := a.call("GET", "/demos/plain/instances/default", nil, user); r.Status != 404 {
 		t.Fatalf("%d %v", r.Status, r.body)
+	}
+}
+
+func TestAMemberCannotPublishOrUnpublish(t *testing.T) {
+	a := newApp(t)
+	user := a.userToken(ana)
+	target := a.deployed("default", runs.Running, "https://x.example/", &runs.ApplyResult{SignedLinks: true})
+	for _, action := range []string{"publish", "unpublish"} {
+		if r := a.call("POST", publishBase+"default/"+action, nil, user); r.Status != 403 {
+			t.Fatalf("%s: %d %v", action, r.Status, r.body)
+		}
+	}
+	state, err := runs.GetRaw(ctx, a.Services, target)
+	if err != nil || !state.Published() {
+		t.Fatalf("a member changed it: %+v, %v", state, err)
+	}
+	a.hide(t, a.token(), target)
+	if r := a.call("POST", publishBase+"default/publish", nil, user); r.Status != 403 {
+		t.Fatalf("publish: %d", r.Status)
+	}
+	state, err = runs.GetRaw(ctx, a.Services, target)
+	if err != nil || state.Published() {
+		t.Fatalf("a member published it: %+v, %v", state, err)
+	}
+}
+
+func TestUnpublishOfAnInstanceThatIsNotDeployedIsA404(t *testing.T) {
+	a := newApp(t)
+	if r := a.call("POST", publishBase+"nope00/unpublish", nil, a.token()); r.Status != 404 {
+		t.Fatalf("%d %v", r.Status, r.body)
+	}
+}
+
+func TestPublishOfAPublishedRunningInstanceSucceedsAndOfAFailedUpdateIsRefused(t *testing.T) {
+	a := newApp(t)
+	admin := a.token()
+	a.deployed("default", runs.Running, "https://x.example/", &runs.ApplyResult{SignedLinks: true})
+	if r := a.call("POST", publishBase+"default/publish", nil, admin); r.Status != 200 {
+		t.Fatalf("repeat: %d %v", r.Status, r.body)
+	}
+	failed := a.deployed("a1b2c3", runs.UpdateFailed, "https://y.example/", &runs.ApplyResult{SignedLinks: true})
+	if r := a.call("POST", publishBase+failed.ID()+"/publish", nil, admin); r.Status != 409 || errorCode(r) != "not_publishable" {
+		t.Fatalf("%d %v", r.Status, r.body)
+	}
+}
+
+func TestAMemberSeesAPublishedInstanceThatIsUpdatingOrHasFailedItsUpdate(t *testing.T) {
+	a := newApp(t)
+	admin := a.token()
+	user := a.userToken(ana)
+	target := a.deployed("default", runs.Running, "https://x.example/", &runs.ApplyResult{SignedLinks: true})
+
+	const newSHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	a.GitHub.AddRepoAt("owner/repo", newSHA, map[string]string{"demos/pims/tf/main.tf": testenv.CloudTF, "demos/plain/tf/main.tf": testenv.GoodTF + "# changed\n"})
+	if r := a.call("POST", "/demos/refresh", nil, admin); r.Status != 200 {
+		t.Fatalf("refresh: %d", r.Status)
+	}
+	if r := a.call("POST", "/demos/plain/update", nil, admin); r.Status != 200 {
+		t.Fatalf("update: %d %v", r.Status, r.body)
+	}
+	check := func(status string) {
+		t.Helper()
+		got := instanceOf(t, a.call("GET", "/demos/plain", nil, user))
+		if got["status"] != status || got["published"] != true || got["canPublish"] != false || got["canUpdate"] != false {
+			t.Fatalf("%s: member view %v", status, got)
+		}
+		if _, ok := got["logTail"]; ok && got["logTail"] != nil {
+			t.Fatalf("%s: a member sees the log %v", status, got["logTail"])
+		}
+		if r := a.call("GET", "/demos/plain/instances/default", nil, user); r.Status != 200 {
+			t.Fatalf("%s: instance route %d", status, r.Status)
+		}
+	}
+	check(runs.Updating)
+	run, err := runs.GetRaw(ctx, a.Services, target)
+	if err != nil || run == nil {
+		t.Fatal(run, err)
+	}
+	if ok, err := runs.Finish(ctx, a.Services, target, run.RunID, runs.UpdateFailed, runs.Outcome{Error: "boom"}); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	check(runs.UpdateFailed)
+}
+
+func TestAFailedTeardownKeepsTheInstanceHiddenFromMembers(t *testing.T) {
+	a := newApp(t)
+	admin := a.token()
+	user := a.userToken(ana)
+	target := a.deployed("default", runs.Running, "https://x.example/", &runs.ApplyResult{SignedLinks: true})
+	if r := a.call("POST", "/demos/plain/teardown", nil, admin); r.Status != 200 {
+		t.Fatalf("%d %v", r.Status, r.body)
+	}
+	run, err := runs.GetRaw(ctx, a.Services, target)
+	if err != nil || run == nil {
+		t.Fatal(run, err)
+	}
+	if ok, err := runs.Finish(ctx, a.Services, target, run.RunID, runs.TeardownFailed, runs.Outcome{Error: "x"}); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if r := a.call("GET", "/demos/plain/instances/default", nil, user); r.Status != 404 {
+		t.Fatalf("member: %d %v", r.Status, r.body)
+	}
+	if got := instancesOf(t, a.call("GET", "/demos/plain", nil, user)); len(got) != 0 {
+		t.Fatalf("a member sees %v", got)
+	}
+	view := instanceOf(t, a.call("GET", "/demos/plain", nil, admin))
+	if view["status"] != runs.TeardownFailed || view["published"] != false || view["canPublish"] != false {
+		t.Fatalf("admin view %v", view)
 	}
 }
