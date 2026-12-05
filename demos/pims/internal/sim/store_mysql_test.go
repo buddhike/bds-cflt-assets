@@ -193,20 +193,42 @@ func TestPracticesAndConfirmationAgainstMySQL(t *testing.T) {
 	// The times are the ones given, on the simulator's clock, not the time of the write.
 	remindedAt := time.Date(2041, 2, 1, 8, 30, 0, 0, time.UTC)
 	confirmedAt := time.Date(2041, 2, 1, 10, 0, 0, 0, time.UTC)
-	if err := store.SendReminder(ctx, a.ID, remindedAt); err != nil {
+	if err := store.SendReminder(ctx, a.ID, a.ScheduledAt, remindedAt); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SendReminder(ctx, a.ID, remindedAt); !errors.Is(err, ErrConflict) {
+	if err := store.SendReminder(ctx, a.ID, a.ScheduledAt, remindedAt); !errors.Is(err, ErrConflict) {
 		t.Fatalf("a second reminder: %v, want ErrConflict", err)
 	}
-	if err := store.ConfirmAppointment(ctx, a.ID, confirmedAt); err != nil {
+	if err := store.ConfirmAppointment(ctx, a.ID, a.ScheduledAt, confirmedAt); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.ConfirmAppointment(ctx, a.ID, confirmedAt); !errors.Is(err, ErrConflict) {
+	if err := store.ConfirmAppointment(ctx, a.ID, a.ScheduledAt, confirmedAt); !errors.Is(err, ErrConflict) {
 		t.Fatalf("confirming twice: %v, want ErrConflict", err)
 	}
 	if _, conf, remind, confirmed, _ := row(a.ID); conf != ConfirmationConfirmed || !remind.Time.Equal(remindedAt) || !confirmed.Time.Equal(confirmedAt) {
 		t.Fatalf("after confirming: %s reminded %v confirmed %v", conf, remind, confirmed)
+	}
+
+	// A copy of an appointment that has since moved is stale: it is refused, and nothing is
+	// written. The row is c's, moved by someone else (the console) to another start.
+	moved := c.ScheduledAt.Add(30 * time.Minute)
+	if _, err := db.ExecContext(ctx, `UPDATE appointments SET scheduled_at = ? WHERE id = ?`, moved, c.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SendReminder(ctx, c.ID, c.ScheduledAt, remindedAt); !errors.Is(err, ErrConflict) {
+		t.Fatalf("a reminder for a stale start: %v, want ErrConflict", err)
+	}
+	if err := store.ConfirmAppointment(ctx, c.ID, c.ScheduledAt, confirmedAt); !errors.Is(err, ErrConflict) {
+		t.Fatalf("confirming a stale start: %v, want ErrConflict", err)
+	}
+	if _, conf, remind, _, _ := row(c.ID); conf != ConfirmationPending || remind.Valid {
+		t.Fatalf("a stale copy wrote %s %v", conf, remind)
+	}
+	if err := store.SendReminder(ctx, c.ID, moved, remindedAt); err != nil {
+		t.Fatalf("a reminder for the current start: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE appointments SET reminder_sent_at = NULL WHERE id = ?`, c.ID); err != nil {
+		t.Fatal(err)
 	}
 
 	// A patient's cancellation sets both; it does not reach one that is no longer scheduled.
@@ -219,10 +241,10 @@ func TestPracticesAndConfirmationAgainstMySQL(t *testing.T) {
 	if err := store.CancelAppointment(ctx, b.ID); !errors.Is(err, ErrConflict) {
 		t.Fatalf("cancelling twice: %v, want ErrConflict", err)
 	}
-	if err := store.SendReminder(ctx, b.ID, remindedAt); !errors.Is(err, ErrConflict) {
+	if err := store.SendReminder(ctx, b.ID, b.ScheduledAt, remindedAt); !errors.Is(err, ErrConflict) {
 		t.Fatalf("a reminder for a cancelled appointment: %v, want ErrConflict", err)
 	}
-	if err := store.ConfirmAppointment(ctx, b.ID, confirmedAt); !errors.Is(err, ErrConflict) {
+	if err := store.ConfirmAppointment(ctx, b.ID, b.ScheduledAt, confirmedAt); !errors.Is(err, ErrConflict) {
 		t.Fatalf("confirming a cancelled appointment: %v, want ErrConflict", err)
 	}
 	// A no-show keeps the confirmation it had.

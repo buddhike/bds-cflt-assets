@@ -68,11 +68,14 @@ type Store interface {
 	// CancelAppointment is the patient cancelling: the appointment becomes CANCELLED and its
 	// confirmation CANCELLED_BY_PATIENT.
 	CancelAppointment(ctx context.Context, id int64) error
-	// SendReminder records the time a reminder went out, once, on a SCHEDULED appointment.
-	SendReminder(ctx context.Context, id int64, at time.Time) error
-	// ConfirmAppointment marks a SCHEDULED, PENDING appointment CONFIRMED at the time given.
-	// Both times are the simulator's clock, never the wall clock.
-	ConfirmAppointment(ctx context.Context, id int64, at time.Time) error
+	// SendReminder records the time a reminder went out, once, on a SCHEDULED appointment
+	// that still starts at scheduledAt, the start the simulator knows: a console reschedule
+	// makes the simulator's copy stale, and the call an ErrConflict.
+	SendReminder(ctx context.Context, id int64, scheduledAt, at time.Time) error
+	// ConfirmAppointment marks a SCHEDULED, PENDING appointment that still starts at
+	// scheduledAt CONFIRMED at the time given. Both times are the simulator's clock, never
+	// the wall clock.
+	ConfirmAppointment(ctx context.Context, id int64, scheduledAt, at time.Time) error
 	// CheckIn inserts the visit and, when it is for an appointment, marks
 	// the appointment CHECKED_IN in the same transaction.
 	CheckIn(ctx context.Context, v Visit) (int64, error)
@@ -518,7 +521,7 @@ func (s *Simulator) sendReminder(ctx context.Context, m *model) error {
 	}
 	a := m.scheduled[i]
 	at := m.now.Truncate(time.Second)
-	if err := s.store.SendReminder(ctx, a.ID, at); err != nil {
+	if err := s.store.SendReminder(ctx, a.ID, a.ScheduledAt, at); err != nil {
 		s.forget(m, a.ID, err)
 		return fmt.Errorf("send reminder for appointment %d: %w", a.ID, err)
 	}
@@ -537,7 +540,7 @@ func (s *Simulator) confirmAppointment(ctx context.Context, m *model) error {
 	}
 	a := m.scheduled[i]
 	at := m.now.Truncate(time.Second)
-	if err := s.store.ConfirmAppointment(ctx, a.ID, at); err != nil {
+	if err := s.store.ConfirmAppointment(ctx, a.ID, a.ScheduledAt, at); err != nil {
 		s.forget(m, a.ID, err)
 		return fmt.Errorf("confirm appointment %d: %w", a.ID, err)
 	}

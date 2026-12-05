@@ -155,7 +155,7 @@ func (f *fakeStore) CancelAppointment(_ context.Context, id int64) error {
 	return nil
 }
 
-func (f *fakeStore) SendReminder(_ context.Context, id int64, at time.Time) error {
+func (f *fakeStore) SendReminder(_ context.Context, id int64, scheduledAt, at time.Time) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := f.call(); err != nil {
@@ -165,7 +165,7 @@ func (f *fakeStore) SendReminder(_ context.Context, id int64, at time.Time) erro
 	if err != nil {
 		return err
 	}
-	if !a.ReminderSentAt.IsZero() {
+	if !a.ReminderSentAt.IsZero() || !a.ScheduledAt.Equal(scheduledAt) {
 		f.conflicts++
 		return ErrConflict
 	}
@@ -173,7 +173,7 @@ func (f *fakeStore) SendReminder(_ context.Context, id int64, at time.Time) erro
 	return nil
 }
 
-func (f *fakeStore) ConfirmAppointment(_ context.Context, id int64, at time.Time) error {
+func (f *fakeStore) ConfirmAppointment(_ context.Context, id int64, scheduledAt, at time.Time) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := f.call(); err != nil {
@@ -183,7 +183,7 @@ func (f *fakeStore) ConfirmAppointment(_ context.Context, id int64, at time.Time
 	if err != nil {
 		return err
 	}
-	if a.Confirmation != ConfirmationPending {
+	if a.Confirmation != ConfirmationPending || !a.ScheduledAt.Equal(scheduledAt) {
 		f.conflicts++
 		return ErrConflict
 	}

@@ -576,7 +576,7 @@ func TestCheckSlotRefusesAStartACancelledAppointmentHolds(t *testing.T) {
 
 // The appointment is at the practice of its provider, which the console adds first if the
 // simulator has not yet, and a change of provider moves it. The patient the console registers
-// belongs to the first practice. A cancellation still changes the status and nothing else.
+// belongs to the first practice. A cancellation sets the confirmation as the simulator's does.
 func TestAppointmentsFollowTheirProvidersPractice(t *testing.T) {
 	f := newFixture(t)
 	p := f.createPatient(validPatient())
@@ -629,5 +629,57 @@ func TestAppointmentsFollowTheirProvidersPractice(t *testing.T) {
 	}
 	if conf != sim.ConfirmationPending {
 		t.Errorf("a console cancellation set the confirmation to %s: it writes the status and nothing else", conf)
+	}
+}
+
+// A reminder and an answer belong to the start and the provider they were sent for. A
+// change of either starts the appointment again; any other edit leaves them.
+func TestRescheduleResetsReminderAndConfirmation(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	p := f.createPatient(validPatient())
+	a := f.book(p, at(0, "09:00"))
+
+	state := func() (conf string, remind, confirmed sql.NullTime) {
+		t.Helper()
+		if err := f.db.QueryRow(`SELECT confirmation_status, reminder_sent_at, confirmed_at FROM appointments WHERE id = ?`, a.ID).
+			Scan(&conf, &remind, &confirmed); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	answered := func() {
+		t.Helper()
+		if _, err := f.db.Exec(`UPDATE appointments SET reminder_sent_at = '2041-01-01 08:00:00', confirmation_status = 'CONFIRMED', confirmed_at = '2041-01-01 09:00:00' WHERE id = ?`, a.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The reason is not part of what was confirmed.
+	answered()
+	edit := at(0, "09:00")
+	edit.Reason = "Something else"
+	if _, err := f.m.UpdateAppointment(ctx, a.ID, edit); err != nil {
+		t.Fatal(err)
+	}
+	if conf, remind, confirmed := state(); conf != sim.ConfirmationConfirmed || !remind.Valid || !confirmed.Valid {
+		t.Fatalf("a new reason reset the confirmation: %s %v %v", conf, remind, confirmed)
+	}
+
+	// A new start does.
+	if _, err := f.m.UpdateAppointment(ctx, a.ID, at(0, "10:00")); err != nil {
+		t.Fatal(err)
+	}
+	if conf, remind, confirmed := state(); conf != sim.ConfirmationPending || remind.Valid || confirmed.Valid {
+		t.Fatalf("a new start left %s %v %v", conf, remind, confirmed)
+	}
+
+	// So does a new provider.
+	answered()
+	if _, err := f.m.UpdateAppointment(ctx, a.ID, at(1, "10:00")); err != nil {
+		t.Fatal(err)
+	}
+	if conf, remind, confirmed := state(); conf != sim.ConfirmationPending || remind.Valid || confirmed.Valid {
+		t.Fatalf("a new provider left %s %v %v", conf, remind, confirmed)
 	}
 }

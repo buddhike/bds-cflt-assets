@@ -389,10 +389,17 @@ func (m *MySQL) changeAppointment(ctx context.Context, id int64, b booking, canc
 			return err
 		}
 		// The practice follows the provider.
-		_, err = tx.ExecContext(ctx, `
-			UPDATE appointments SET practice_id = ?, provider = ?, department = ?, scheduled_at = ?, appointment_date = ?, duration_minutes = ?, reason = ?
-			WHERE id = ?`,
-			b.practice, b.provider, b.department, b.start, b.start.Format(time.DateOnly), int(b.duration/time.Minute), nullString(b.reason), id)
+		const update = `
+			UPDATE appointments SET practice_id = ?, provider = ?, department = ?, scheduled_at = ?, appointment_date = ?, duration_minutes = ?, reason = ?`
+		args := []any{b.practice, b.provider, b.department, b.start, b.start.Format(time.DateOnly), int(b.duration / time.Minute), nullString(b.reason)}
+		query := update
+		if !sameStart || b.provider != cur.provider {
+			// A reminder and an answer belong to the time and the provider they were
+			// sent for: a moved appointment starts again, as a new booking does.
+			query += `, reminder_sent_at = NULL, confirmation_status = ?, confirmed_at = NULL`
+			args = append(args, sim.ConfirmationPending)
+		}
+		_, err = tx.ExecContext(ctx, query+` WHERE id = ?`, append(args, id)...)
 	}
 	if err != nil {
 		if c := bookingConflict(err); c != nil {

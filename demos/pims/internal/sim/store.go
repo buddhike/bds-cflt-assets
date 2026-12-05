@@ -118,9 +118,9 @@ func (s *MySQLStore) CancelAppointment(ctx context.Context, id int64) error {
 
 // SendReminder implements Store. The reminder is recorded once: a second one, or one for an
 // appointment that is no longer scheduled, is a conflict.
-func (s *MySQLStore) SendReminder(ctx context.Context, id int64, at time.Time) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE appointments SET reminder_sent_at = ? WHERE id = ? AND status = ? AND reminder_sent_at IS NULL`,
-		at, id, StatusScheduled)
+func (s *MySQLStore) SendReminder(ctx context.Context, id int64, scheduledAt, at time.Time) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE appointments SET reminder_sent_at = ? WHERE id = ? AND status = ? AND reminder_sent_at IS NULL AND scheduled_at = ?`,
+		at, id, StatusScheduled, scheduledAt)
 	if err != nil {
 		return classify(err)
 	}
@@ -128,9 +128,9 @@ func (s *MySQLStore) SendReminder(ctx context.Context, id int64, at time.Time) e
 }
 
 // ConfirmAppointment implements Store.
-func (s *MySQLStore) ConfirmAppointment(ctx context.Context, id int64, at time.Time) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE appointments SET confirmation_status = ?, confirmed_at = ? WHERE id = ? AND status = ? AND confirmation_status = ?`,
-		ConfirmationConfirmed, at, id, StatusScheduled, ConfirmationPending)
+func (s *MySQLStore) ConfirmAppointment(ctx context.Context, id int64, scheduledAt, at time.Time) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE appointments SET confirmation_status = ?, confirmed_at = ? WHERE id = ? AND status = ? AND confirmation_status = ? AND scheduled_at = ?`,
+		ConfirmationConfirmed, at, id, StatusScheduled, ConfirmationPending, scheduledAt)
 	if err != nil {
 		return classify(err)
 	}
