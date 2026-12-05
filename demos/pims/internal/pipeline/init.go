@@ -22,6 +22,8 @@ var (
 	ErrInitNotReady = errors.New("initialise is available once setup has finished")
 	// ErrSimulationRunning is the answer to an Initialise while the simulator runs.
 	ErrSimulationRunning = errors.New("stop the simulation before you initialise")
+	// ErrInitUnfinished is the answer to a simulation start while a history was begun and not finished.
+	ErrInitUnfinished = errors.New("finish the history first: press Initialise to carry on loading it before you start a simulation")
 	// ErrInitStateUnavailable is returned when the claim cannot be recorded. Nothing is loaded
 	// that was not recorded. Fixed on purpose, as ErrStateUnavailable is: the cause names AWS resources.
 	ErrInitStateUnavailable = errors.New("the history was not loaded: the simulation state table could not be reached")
@@ -208,6 +210,31 @@ func (p *Pipeline) emitInit(name string) {
 	if fn != nil {
 		fn(InitEvent{Name: name, State: st})
 	}
+}
+
+// checkHistoryFinished refuses a simulation start while the claim is usable here and not done: a
+// load that is stopped, failed or cut off by a restart is part written, and the simulator's numbers
+// would meet the rest of it. The claim is read from the store, not from memory, so a read that
+// failed at setup cannot let one through; a store that cannot be read fails the start closed.
+func (p *Pipeline) checkHistoryFinished(ctx context.Context) error {
+	store, ok := p.initStore()
+	if !ok {
+		return nil
+	}
+	rec, err := store.InitRecord(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ErrStartCancelled
+		}
+		return p.stateDown()
+	}
+	p.mu.Lock()
+	gen := p.generation
+	p.mu.Unlock()
+	if rec.Usable(gen) && rec.Status != simstate.InitDone {
+		return ErrInitUnfinished
+	}
+	return nil
 }
 
 // initActive reports whether a load runs here. Guarded by simMu by whoever decides on it.

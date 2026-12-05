@@ -174,7 +174,7 @@ func (m *model) restore(s Snapshot) {
 	for _, id := range s.Practices {
 		m.practices[id] = true
 	}
-	m.mrnSeq = max(m.mrnSeq, s.MaxMRN)
+	m.mrnSeq = max(m.mrnSeq, reserveHistoryMRNs(s.MaxMRN))
 	for _, a := range s.Booked {
 		m.book(a)
 	}
@@ -382,4 +382,20 @@ func (m *model) idlePatient(pick func(n int) int) int64 {
 		}
 	}
 	return -1
+}
+
+// The history's medical record numbers (the Initialise step) are HistoryMRNBase plus the patient's
+// number in it, and a history never has a million patients. A simulator that finds a number in that
+// range, from a history that is half loaded, carries on above the whole range, so its numbers can
+// never be the ones the load writes later (INSERT IGNORE would drop those without a word).
+const (
+	HistoryMRNBase int64 = 1_000_000
+	HistoryMRNEnd  int64 = 2_000_000
+)
+
+func reserveHistoryMRNs(maxMRN int64) int64 {
+	if maxMRN > HistoryMRNBase && maxMRN < HistoryMRNEnd {
+		return HistoryMRNEnd
+	}
+	return maxMRN
 }

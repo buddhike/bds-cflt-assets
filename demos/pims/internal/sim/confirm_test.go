@@ -265,3 +265,17 @@ func TestUrgentAppointmentsAreBookedForTodayOrTomorrow(t *testing.T) {
 		}
 	}
 }
+
+func TestASimulatorFindingAHalfLoadedHistoryNumbersAboveTheWholeRange(t *testing.T) {
+	for _, tc := range []struct{ max, want int64 }{
+		{12, 12},                               // the seed's and the simulator's own
+		{HistoryMRNBase + 4000, HistoryMRNEnd}, // inside the history's range: part written
+		{HistoryMRNEnd + 7, HistoryMRNEnd + 7}, // already above it
+	} {
+		m := newModel(time.Date(2026, 12, 5, 9, 0, 0, 0, time.UTC))
+		m.restore(Snapshot{MaxMRN: tc.max})
+		if m.mrnSeq != tc.want {
+			t.Errorf("max mrn %d: next numbers follow %d, want %d", tc.max, m.mrnSeq, tc.want)
+		}
+	}
+}

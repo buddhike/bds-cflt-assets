@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"pims/internal/sim"
 )
 
 // The scale of the history. Everything that sets how much is written is a named constant here,
@@ -58,8 +60,9 @@ const (
 	AppointmentIDBase int64 = 1_000_000
 	VisitIDBase       int64 = 1_000_000
 	// MRNBase is where the history's medical record numbers start, above the seed's and the
-	// console's, so none collides. The simulator carries on after the highest.
-	MRNBase int64 = 1_000_000
+	// console's, so none collides. The simulator, which would otherwise carry on after the highest, jumps above
+	// the whole range once it finds one of these (sim.HistoryMRNEnd), so a half-loaded history is safe.
+	MRNBase int64 = sim.HistoryMRNBase
 )
 
 // Config says what to generate.

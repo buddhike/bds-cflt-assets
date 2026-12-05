@@ -619,3 +619,37 @@ func TestClosingStopsTheLoadAndLeavesItResumable(t *testing.T) {
 		t.Fatal("a closed pipeline started a load")
 	}
 }
+
+func TestASimulationIsRefusedWhileTheHistoryIsPartWrittenAndStartsOnceItIsDone(t *testing.T) {
+	r, _ := newInitRig(t, "g1", nil, func(s *loadSink) { s.sleep = 3 * time.Millisecond })
+	pl := tinyTotal(t, 1, time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC))
+	if err := r.p.StartInit(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for r.p.InitState().Rows < pl.Total/4 {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if was, err := stopWithin(t, r.p, 5*time.Second); !was || err != nil {
+		t.Fatalf("stop = %v %v", was, err)
+	}
+	if st := r.p.InitState(); st.Status != InitStopped {
+		t.Fatalf("status = %q, want stopped", st.Status)
+	}
+	// Stopped, with no load running: the claim alone must refuse the simulator.
+	if started, err := r.p.StartSimulation(context.Background(), 5); started || !errors.Is(err, ErrInitUnfinished) {
+		t.Fatalf("start beside a stopped history = %v %v, want ErrInitUnfinished", started, err)
+	}
+	if r.p.SimStats().Running {
+		t.Fatal("the simulator started")
+	}
+	if rec, _ := r.state.Running(context.Background()); rec {
+		t.Fatal("the refused start left a simulation claim")
+	}
+	if err := r.p.StartInit(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	r.waitStatus(t, InitDone)
+	if started, err := r.p.StartSimulation(context.Background(), 5); !started || err != nil {
+		t.Fatalf("start after the history is done = %v %v", started, err)
+	}
+}

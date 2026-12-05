@@ -526,6 +526,12 @@ func (p *Pipeline) StartSimulation(ctx context.Context, rate float64) (bool, err
 		abandon()
 	}()
 
+	// A history that is begun and not finished is not for the simulator to write beside: its
+	// numbers would meet the rest of the history's, which the load would then drop.
+	if err := p.checkHistoryFinished(cctx); err != nil {
+		return false, err
+	}
+
 	store := p.deps.SimState
 	won, err := store.Claim(cctx)
 	if cctx.Err() == nil && err != nil {

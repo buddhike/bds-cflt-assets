@@ -252,7 +252,7 @@ func statusFor(err error) int {
 	switch {
 	case errors.Is(err, pipeline.ErrNotReady), errors.Is(err, ErrNotStarted):
 		return http.StatusConflict
-	case errors.Is(err, pipeline.ErrInitialised), errors.Is(err, pipeline.ErrInitRunning), errors.Is(err, pipeline.ErrInitNotReady), errors.Is(err, pipeline.ErrSimulationRunning):
+	case errors.Is(err, pipeline.ErrInitialised), errors.Is(err, pipeline.ErrInitRunning), errors.Is(err, pipeline.ErrInitNotReady), errors.Is(err, pipeline.ErrSimulationRunning), errors.Is(err, pipeline.ErrInitUnfinished):
 		return http.StatusConflict
 	case errors.Is(err, pipeline.ErrInitStateUnavailable), errors.Is(err, pipeline.ErrInitDatabase):
 		return http.StatusServiceUnavailable
