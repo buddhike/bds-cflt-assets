@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"time"
 
@@ -247,6 +249,12 @@ func firstTuesday(day time.Time) time.Time {
 // the instance's state item first, so of many presses one wins and the rest are told
 // (ErrScenarioRunning). It plays the first Tuesday on or after the simulator's start date that no
 // earlier run played.
+//
+// A start that fails or is stopped while it books still consumes its Tuesday: the claim keeps the day
+// (releaseScenario), so the next press plays the following one. The rows it had written stay in the
+// tables, and being a Tuesday of the clinic's own they are part of the baseline (the median of the
+// prior 26 same-weekday days) of every later scenario Tuesday. A handful of half-booked days among
+// twenty-six moves a median not at all, and a scenario never rewrites a day it did not finish.
 func (p *Pipeline) StartScenario(ctx context.Context, fail bool, speed float64) (ScenarioState, error) {
 	p.simMu.Lock()
 	defer p.simMu.Unlock()
@@ -711,7 +719,7 @@ func (p *Pipeline) doCheck(ctx context.Context, sr *scnRun) (anomaly.Report, err
 		return anomaly.Report{}, ErrNotReady
 	}
 	sql := anomaly.Render(anomaly.SQL(params), func(table string) string {
-		return fmt.Sprintf(`%s."%s".%s`, info.Catalog, info.Namespace, table)
+		return quoteIdent(info.Catalog) + "." + quoteName(info.Namespace) + "." + table
 	})
 	res, err := p.Query(ctx, sql)
 	if err != nil {
@@ -743,8 +751,44 @@ func (p *Pipeline) doCheck(ctx context.Context, sr *scnRun) (anomaly.Report, err
 		p.decorate(sr, &rep, wall)
 		return rep, ErrCheckFailed
 	}
+	// A Tableflow commit that delivered only part of the day would be judged on a thin n, and a block that
+	// has not all arrived looks like one that did not confirm: the day is judged once it is (nearly) all
+	// there. The scenario booked every appointment before its clock began and cancelled none, so it knows
+	// how many to expect.
+	if want := sr.run.Stats().Appointments; rep.Status == "ok" && want > 0 {
+		got := 0
+		for _, pr := range rep.Practices {
+			for _, b := range pr.Blocks {
+				got += b.Appointments
+			}
+		}
+		if float64(got) < scenarioCommitShare*float64(want) {
+			rep.Status, rep.Flagged, rep.Practices = "waiting", 0, []anomaly.Practice{}
+			rep.Message = fmt.Sprintf("Tableflow has delivered %d of today's %d appointments so far. The check waits for the rest.", got, want)
+		}
+	}
 	p.decorate(sr, &rep, wall)
 	return rep, nil
+}
+
+// scenarioCommitShare is how much of the day's appointments the tables must hold before the check judges
+// the day. Below it the answer is "waiting", as in the warm-up.
+const scenarioCommitShare = 0.9
+
+var plainIdent = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// quoteName writes a schema name as a quoted DuckDB identifier, with any double quote inside doubled so that
+// no name can end the identifier early (the namespace is a Kafka cluster id, `lkc-…`, which needs the quotes).
+func quoteName(name string) string {
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+}
+
+// quoteIdent writes a catalog name as it is when it is a plain word, and quoted (and escaped) when it is not.
+func quoteIdent(name string) string {
+	if plainIdent.MatchString(name) {
+		return name
+	}
+	return quoteName(name)
 }
 
 // decorate adds what the page needs beside the query's rows: the clocks, the freshness note, when the

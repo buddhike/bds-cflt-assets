@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -83,7 +84,9 @@ func scenarioRig(t *testing.T) (*scnRig, *http.Client) {
 	}
 	deps.RunQuery = func(_ context.Context, _ terraform.Outputs, sql string) (query.Result, error) {
 		sr.queries.Add(1)
-		return flaggedRows(), nil
+		// The tables hold the whole day, as they do once Tableflow has committed it: the seed's one appointment
+		// is not the scenario's.
+		return padTo(flaggedRows(), int(sr.store.appts.Load())-1), nil
 	}
 	sr.rig = newRigWith(t, deps)
 	sr.svc.Start(context.Background())
@@ -92,6 +95,23 @@ func scenarioRig(t *testing.T) (*scnRig, *http.Client) {
 		return st.Busy == "" && len(st.Steps) > 0 && st.Steps[len(st.Steps)-1].Status == "done"
 	})
 	return sr, sr.signedIn(t)
+}
+
+// padTo adds the rest of the day's appointments to a result, in a block of another practice that is not flagged.
+func padTo(res query.Result, want int) query.Result {
+	s := func(v string) *string { return &v }
+	have := 0
+	for _, row := range res.Rows {
+		if *row[0] == "block" {
+			n, _ := strconv.Atoi(*row[4])
+			have += n
+		}
+	}
+	if rest := want - have; rest > 0 {
+		res.Rows = append(res.Rows, []*string{s("block"), s("2"), s("Lakeshore Medical"), s("720"), s(strconv.Itoa(rest)), s(strconv.Itoa(rest * 4 / 5)), s("0.8"), s("24"), s("false"), s("false"), s("false"), nil, nil, nil, nil})
+		res.TotalRows = len(res.Rows)
+	}
+	return res
 }
 
 func flaggedRows() query.Result {

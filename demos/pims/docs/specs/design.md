@@ -635,6 +635,10 @@ weekday's history, every few seconds, by one SQL query over the Iceberg tables.
   practice's. It is chosen before the start (`fail`), and `POST /api/scenario/fail` changes it for
   everyone until the scenario clock reaches 08:00 (`409` after). With it off the day goes as the history's
   does.
+* **A start that fails still uses its Tuesday.** One that fails or is stopped while it books keeps its day in
+  the claim, so the next press plays the following Tuesday; the rows it had written stay, and, being a
+  Tuesday of the clinic's own, sit among the prior 26 same-weekday days that make the baseline of every
+  later scenario Tuesday. A few half-booked days among 26 do not move a median.
 * **Database errors.** A write that conflicts (a console edit moved the appointment) is counted and
   skipped; twenty failures in a row end the scenario as `failed` with a fixed sentence, and the cause goes
   to the process log only.
@@ -664,7 +668,9 @@ weekday's history, every few seconds, by one SQL query over the Iceberg tables.
   the day the Iceberg tables hold. It is passed to the SQL as a literal, with the day: the SQL never calls
   `now()` or `current_date`. For the first four minutes after the start the answer is `waiting` without a
   query: the day's appointments are written in a burst, and a Tableflow commit that took half of it
-  would show patients as unreminded.
+  would show patients as unreminded. After the warm-up the check is also `waiting` while the tables hold
+  under 90% of the appointments the scenario booked (`scenarioCommitShare`; a Tableflow commit that has
+  delivered part of the day), with how many have come in the message, and takes no first flag from it.
 * **The query** (`anomaly.SQL`, one statement, `{appointments}`, `{patients}` and `{practices}` for the
   tables as `renderSql` fills them in): per practice and half hour block of today, the appointments not
   `CANCELLED_BY_PATIENT` and those `CONFIRMED` with `confirmed_at <= as-of`, against the **median over

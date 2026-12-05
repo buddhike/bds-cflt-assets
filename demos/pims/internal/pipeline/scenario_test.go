@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -470,7 +471,7 @@ func TestScenarioEndedByDatabaseErrorsSaysSo(t *testing.T) {
 	}
 	r.store.fail.Store(true)
 	r.wall.add(2 * time.Hour) // far past the batch
-	st := r.waitEnded(t) // fails if the scenario keeps playing against a database that fails
+	st := r.waitEnded(t)      // fails if the scenario keeps playing against a database that fails
 	if st.Status != ScenarioFailed || st.Message != ScenarioFailedMessage || !st.Available {
 		t.Fatalf("state = %+v", st)
 	}
@@ -496,11 +497,38 @@ func flaggedResult() query.Result {
 	return query.Result{Columns: cols, Rows: rows, TotalRows: len(rows), ElapsedMs: 40}
 }
 
+// flagged is flaggedResult with the rest of the day's appointments in a block of another practice, so the
+// tables hold as many as the scenario booked, as they do once Tableflow has committed the lot.
+func (r *scnRig) flagged() query.Result {
+	res := flaggedResult()
+	r.p.mu.Lock()
+	want := r.p.scn.run.Stats().Appointments
+	r.p.mu.Unlock()
+	return padTo(res, want)
+}
+
+func padTo(res query.Result, want int) query.Result {
+	s := func(v string) *string { return &v }
+	have := 0
+	for _, row := range res.Rows {
+		if *row[0] == "block" {
+			n, _ := strconv.Atoi(*row[4])
+			have += n
+		}
+	}
+	if rest := want - have; rest > 0 {
+		confirmed := rest * 4 / 5
+		res.Rows = append(res.Rows, []*string{s("block"), s("2"), s("Lakeshore Medical"), s("720"), s(strconv.Itoa(rest)), s(strconv.Itoa(confirmed)), s("0.8"), s("24"), s("false"), s("false"), s("false"), nil, nil, nil, nil})
+		res.TotalRows = len(res.Rows)
+	}
+	return res
+}
+
 func TestTheCheckLoopRunsOneQueryAtATimeAndSharesItsResult(t *testing.T) {
 	r := newScnRig(t, nil)
 	AnomalyEvery = 20 * time.Millisecond // before the start: the loop reads it once
 	gate := make(chan struct{})
-	r.result.Store(func() (query.Result, error) { <-gate; return flaggedResult(), nil })
+	r.result.Store(func() (query.Result, error) { <-gate; return r.flagged(), nil })
 	if _, err := r.p.StartScenario(context.Background(), true, 6); err != nil {
 		t.Fatal(err)
 	}
@@ -557,7 +585,7 @@ func TestTheCheckLoopRunsOneQueryAtATimeAndSharesItsResult(t *testing.T) {
 
 func TestCheckReportsWhatTheScenarioKnows(t *testing.T) {
 	r := newScnRig(t, nil)
-	r.result.Store(func() (query.Result, error) { return flaggedResult(), nil })
+	r.result.Store(func() (query.Result, error) { return r.flagged(), nil })
 	if _, err := r.p.StartScenario(context.Background(), true, 6); err != nil {
 		t.Fatal(err)
 	}
@@ -609,7 +637,7 @@ func TestCheckReportsWhatTheScenarioKnows(t *testing.T) {
 
 func TestContrastUsesTheNextWholeHour(t *testing.T) {
 	r := newScnRig(t, nil)
-	r.result.Store(func() (query.Result, error) { return flaggedResult(), nil })
+	r.result.Store(func() (query.Result, error) { return r.flagged(), nil })
 	if _, err := r.p.StartScenario(context.Background(), true, 6); err != nil {
 		t.Fatal(err)
 	}
@@ -698,7 +726,7 @@ func TestACheckThatCannotRunKeepsTheCauseOutOfTheClient(t *testing.T) {
 	}
 	// A failed check is handed back for a few seconds without another scan, and then asked again.
 	queries := r.queries.Load()
-	r.result.Store(func() (query.Result, error) { return flaggedResult(), nil })
+	r.result.Store(func() (query.Result, error) { return r.flagged(), nil })
 	for range 5 {
 		if rep, err := r.p.CheckAnomaly(context.Background()); !errors.Is(err, ErrCheckFailed) || rep.Status != "error" {
 			t.Fatalf("a press after the failure: %+v, %v, want the failure again", rep, err)
@@ -716,7 +744,7 @@ func TestACheckThatCannotRunKeepsTheCauseOutOfTheClient(t *testing.T) {
 func TestStopEndsTheCheckLoopAndKeepsTheLastResult(t *testing.T) {
 	r := newScnRig(t, nil)
 	AnomalyEvery = 10 * time.Millisecond
-	r.result.Store(func() (query.Result, error) { return flaggedResult(), nil })
+	r.result.Store(func() (query.Result, error) { return r.flagged(), nil })
 	if _, err := r.p.StartScenario(context.Background(), false, 6); err != nil {
 		t.Fatal(err)
 	}
@@ -993,7 +1021,7 @@ func TestACheckThatPanicsReleasesItsFlight(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("a joiner is still waiting on the dead check")
 	}
-	r.result.Store(func() (query.Result, error) { return flaggedResult(), nil })
+	r.result.Store(func() (query.Result, error) { return r.flagged(), nil })
 	if rep, err := r.p.runCheck(context.Background(), sr); err != nil || rep.Status != "ok" {
 		t.Fatalf("the next check: %+v, %v", rep, err)
 	}
@@ -1140,7 +1168,7 @@ func TestAJoinerOfACancelledCheckAsksAgain(t *testing.T) {
 			<-gate
 			return query.Result{}, context.Canceled // what the query says once its context is gone
 		}
-		return flaggedResult(), nil
+		return r.flagged(), nil
 	})
 	leadCtx, cancel := context.WithCancel(context.Background())
 	led := make(chan error, 1)
@@ -1182,7 +1210,7 @@ func TestAJoinerThatIsCancelledGetsAFixedSentence(t *testing.T) {
 	gate, ended := make(chan struct{}), make(chan struct{})
 	t.Cleanup(func() { close(gate); <-ended }) // before the rig puts the package's variables back
 	var started atomic.Bool
-	r.result.Store(func() (query.Result, error) { started.Store(true); <-gate; return flaggedResult(), nil })
+	r.result.Store(func() (query.Result, error) { started.Store(true); <-gate; return r.flagged(), nil })
 	go func() { defer close(ended); _, _ = r.p.runCheck(context.Background(), sr) }()
 	for !started.Load() {
 		time.Sleep(time.Millisecond)
@@ -1206,7 +1234,10 @@ func TestACheckThatRunsOutOfTimeIsAFailedCheck(t *testing.T) {
 	old := anomalyTimeout
 	anomalyTimeout = 30 * time.Millisecond
 	t.Cleanup(func() { anomalyTimeout = old })
-	r.result.Store(func() (query.Result, error) { time.Sleep(80 * time.Millisecond); return query.Result{}, context.DeadlineExceeded })
+	r.result.Store(func() (query.Result, error) {
+		time.Sleep(80 * time.Millisecond)
+		return query.Result{}, context.DeadlineExceeded
+	})
 	if _, err := r.p.StartScenario(context.Background(), false, 6); err != nil {
 		t.Fatal(err)
 	}
@@ -1239,4 +1270,62 @@ func TestABusySkipIsLoggedAtDebug(t *testing.T) {
 		time.Sleep(2 * time.Millisecond)
 	}
 	r.p.queryBusy.Unlock()
+}
+
+func TestQuotingTheNamesInTheCheck(t *testing.T) {
+	for in, want := range map[string]string{`lkc-1`: `"lkc-1"`, `a"b`: `"a""b"`, `x"; DROP TABLE y; --`: `"x""; DROP TABLE y; --"`} {
+		if got := quoteName(in); got != want {
+			t.Errorf("quoteName(%q) = %s, want %s", in, got, want)
+		}
+	}
+	for in, want := range map[string]string{`tableflow`: `tableflow`, `table flow`: `"table flow"`, `a"b`: `"a""b"`, ``: `""`} {
+		if got := quoteIdent(in); got != want {
+			t.Errorf("quoteIdent(%q) = %s, want %s", in, got, want)
+		}
+	}
+}
+
+// A cluster id with a double quote in it cannot end the identifier the check's tables are named by.
+func TestAQuoteInTheNamespaceIsEscapedInTheCheck(t *testing.T) {
+	r := newScnRig(t, nil)
+	r.p.mu.Lock()
+	r.p.outputs.KafkaClusterID = `lkc"x`
+	r.p.mu.Unlock()
+	if _, err := r.p.StartScenario(context.Background(), false, 6); err != nil {
+		t.Fatal(err)
+	}
+	r.wall.add(5 * time.Minute)
+	if _, err := r.p.CheckAnomaly(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	sql := <-r.sqls
+	if !strings.Contains(sql, `tableflow."lkc""x".appointments`) || strings.Contains(sql, `"lkc"x"`) {
+		t.Fatalf("the namespace was not escaped: %s", sql[:min(len(sql), 600)])
+	}
+}
+
+// A Tableflow commit that delivered part of the day is not judged: the answer is waiting, with how much
+// has come, and the first flag is not taken from it.
+func TestAHalfCommittedDayIsNotJudged(t *testing.T) {
+	r := newScnRig(t, nil)
+	if _, err := r.p.StartScenario(context.Background(), true, 6); err != nil {
+		t.Fatal(err)
+	}
+	want := r.p.ScenarioState().Appointments
+	r.wall.add(5 * time.Minute)
+	r.result.Store(func() (query.Result, error) { return padTo(flaggedResult(), want/2), nil })
+	rep, err := r.p.CheckAnomaly(context.Background())
+	if err != nil || rep.Status != "waiting" || rep.Flagged != 0 || len(rep.Practices) != 0 || !strings.Contains(rep.Message, fmt.Sprintf("of today's %d appointments", want)) {
+		t.Fatalf("a half-committed day: %+v, %v", rep, err)
+	}
+	if rep.Contrast.LiveFlaggedAt != nil {
+		t.Fatalf("a half-committed day gave the first flag: %+v", rep.Contrast)
+	}
+	// Once the day is nearly all there it is judged.
+	r.wall.add(10 * time.Second)
+	r.result.Store(func() (query.Result, error) { return padTo(flaggedResult(), want*95/100), nil })
+	rep, err = r.p.CheckAnomaly(context.Background())
+	if err != nil || rep.Status != "ok" || rep.Flagged != 1 {
+		t.Fatalf("a day that is 95%% there: %+v, %v", rep, err)
+	}
 }
