@@ -1,5 +1,6 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
-import {api, AppState, errorText, LatencyResult, LogEntry, Step} from './api';
+import {api, AppState, errorText, LatencyResult, LogEntry, ScenarioState, Step} from './api';
+import {AnomalyPanel} from './components/AnomalyPanel';
 import {ConsoleFlow, ConsolePanel} from './components/console/ConsolePanel';
 import {InitPanel} from './components/InitPanel';
 import {Icon} from './components/Icon';
@@ -53,6 +54,7 @@ export default function App() {
       events.onLatency(setLatency),
       events.onSetupDone((r) => { setActionError(r.error); refresh(); }),
       // Events sent while the browser was disconnected are gone: start from the server's state again.
+      events.onScenario((scenario) => setState((s) => s && {...s, scenario})),
       events.onReconnect(refresh),
     ];
     return () => offs.forEach((off) => off());
@@ -129,6 +131,7 @@ export default function App() {
           logs={logs}
           latency={latency}
           simRunning={state.sim.running}
+          scenarioRunning={!!state.scenario?.running}
           initLoading={state.init?.status === 'loading'}
           errorCount={errorCount}
           warnCount={warnCount}
@@ -148,6 +151,13 @@ export default function App() {
           </Page>
           <Page id="simulate" current={page} card>
             <SimulatePanel sim={state.sim} limits={state.limits} ready={schemaReady}/>
+          </Page>
+          <Page id="anomaly" current={page} card>
+            <AnomalyPanel
+              scenario={state.scenario}
+              onScenario={(scenario: ScenarioState) => setState((s) => s && {...s, scenario})}
+              onRefresh={() => { refresh().catch(() => undefined); }}
+            />
           </Page>
         </main>
       </div>

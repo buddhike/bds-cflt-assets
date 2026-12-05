@@ -63,6 +63,12 @@ tr.is-selected td { background: color-mix(in srgb, var(--accent) 8%, transparent
 .init-meter { height: 8px; border-radius: 4px; background: var(--grid); overflow: hidden; }
 .init-meter > i { display: block; height: 100%; background: var(--accent); transition: width .3s; }
 
+/* Normal day?: the scenario's controls and clock. */
+.anomaly-toggle { display: inline-flex; align-items: center; gap: .5rem; min-height: var(--ctl-h); font-weight: 600; cursor: pointer; }
+.anomaly-toggle:has(input:disabled) { cursor: default; color: var(--text-2); }
+.anomaly-controls { gap: .5rem 1.2rem; }
+.anomaly-hint { margin: -.3rem 0 0; }
+
 /* Drag handles. The line only shows on hover, focus and drag. */
 .resizer { position: absolute; z-index: 5; touch-action: none; }
 .resizer::after { content: ""; position: absolute; background: var(--accent); opacity: 0; transition: opacity .12s; }
