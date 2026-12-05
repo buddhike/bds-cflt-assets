@@ -18,15 +18,15 @@ const icon = (paths: ReactNode) => (
 );
 
 // Console and Resources come first, as in every Launchpad demo; the pages only PIMS has follow. Initialise
-// is before the pages that use its data: an administrator presses it once, before the demo is published. Normal day?
-// is last: it needs the history and plays on its own clock, beside nothing else.
+// is before the pages that use its data: an administrator presses it once, before the demo is published. Normal day
+// (the rail is 64 px wide, so its label has no question mark; the page's own title keeps it) is last: it needs the history and plays on its own clock, beside nothing else.
 const PAGES: {id: PageId; label: string; icon: ReactNode}[] = [
   {id: 'console', label: 'Console', icon: icon(<><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 10l3 2-3 2"/><path d="M13 15h4"/></>)},
   {id: 'resources', label: 'Resources', icon: icon(<><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></>)},
   {id: 'initialise', label: 'Initialise', icon: icon(<><path d="M12 3v12"/><path d="M7 11l5 5 5-5"/><path d="M5 20h14"/></>)},
   {id: 'duckdb', label: 'DuckDB', icon: icon(<><ellipse cx="12" cy="6" rx="7" ry="3"/><path d="M5 6v6c0 1.7 3.1 3 7 3s7-1.3 7-3V6"/><path d="M5 12v6c0 1.7 3.1 3 7 3s7-1.3 7-3v-6"/></>)},
   {id: 'simulate', label: 'Simulate', icon: icon(<><circle cx="12" cy="12" r="9"/><path d="M10 8.5l5 3.5-5 3.5z"/></>)},
-  {id: 'anomaly', label: 'Normal day?', icon: icon(<><path d="M3 12h4l3-7 4 14 3-7h4"/></>)},
+  {id: 'anomaly', label: 'Normal day', icon: icon(<><path d="M3 12h4l3-7 4 14 3-7h4"/></>)},
 ];
 
 const SECTIONS: {id: SideSection; label: string; icon: ReactNode; width: number}[] = [
