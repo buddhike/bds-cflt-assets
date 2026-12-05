@@ -271,11 +271,13 @@ func checkConfirmation(t *testing.T, a Appointment) {
 			t.Fatalf("appointment %d: cancelled by the patient, but %s, confirmed at %s", a.ID, a.Status, a.ConfirmedAt)
 		}
 	case sim.ConfirmationConfirmed:
-		if a.Status == sim.StatusCancelled || a.ReminderSentAt.IsZero() || !a.ConfirmedAt.After(a.ReminderSentAt) || a.ConfirmedAt.After(a.ScheduledAt.Add(-time.Hour)) {
+		if a.Status == sim.StatusCancelled || a.ReminderSentAt.IsZero() || !a.ConfirmedAt.After(a.ReminderSentAt) || a.ConfirmedAt.After(a.ScheduledAt.Add(-10*time.Minute)) {
 			t.Fatalf("appointment %d: confirmed at %s, reminded at %s, due %s", a.ID, a.ConfirmedAt, a.ReminderSentAt, a.ScheduledAt)
 		}
-		if a.ConfirmedAt.After(midnight(a.ScheduledAt).Add(7 * time.Hour)) {
-			t.Fatalf("appointment %d is confirmed after 07:00 on the day", a.ID)
+		// An answer comes before the day, or within the hour after the practice's same-day batch.
+		day := midnight(a.ScheduledAt)
+		if !a.ConfirmedAt.Before(day) && (!sim.InSameDayBatch(a.PracticeID, a.ScheduledAt) || a.ConfirmedAt.After(day.Add(sim.SameDayBatch(a.PracticeID)+time.Hour))) {
+			t.Fatalf("appointment %d (practice %d, due %s) is confirmed at %s", a.ID, a.PracticeID, a.ScheduledAt, a.ConfirmedAt)
 		}
 	case sim.ConfirmationPending:
 		if !a.ConfirmedAt.IsZero() || a.Status == sim.StatusCancelled {
@@ -285,8 +287,17 @@ func checkConfirmation(t *testing.T, a Appointment) {
 		t.Fatalf("appointment %d has confirmation %q", a.ID, a.Confirmation)
 	}
 	if !a.ReminderSentAt.IsZero() {
+		// The latest reminder: the batch of the day, for an appointment in it that was not answered
+		// before the day, or else the one of two days before.
 		want := midnight(a.ScheduledAt).Add(-ReminderLead).Add(ReminderHour * time.Hour)
-		if d := a.ReminderSentAt.Sub(want); d < 0 || d >= 15*time.Minute {
+		span := 15 * time.Minute
+		if !a.ReminderSentAt.Before(midnight(a.ScheduledAt)) {
+			if !sim.InSameDayBatch(a.PracticeID, a.ScheduledAt) {
+				t.Fatalf("appointment %d is reminded on the day but is not in the batch", a.ID)
+			}
+			want, span = midnight(a.ScheduledAt).Add(sim.SameDayBatch(a.PracticeID)), 2*time.Minute
+		}
+		if d := a.ReminderSentAt.Sub(want); d < 0 || d >= span {
 			t.Fatalf("appointment %d: reminder at %s, want about %s", a.ID, a.ReminderSentAt, want)
 		}
 		if a.Type == sim.TypeUrgent {
@@ -377,10 +388,16 @@ type fullStats struct {
 	storm                          map[time.Time][3]int // appointments, cancelled, confirmed
 	dayAppts                       map[time.Time]int
 	practiceBlocks                 map[string][2]int // the demo practice's Tuesday 09:00 and 09:30 blocks: not cancelled, confirmed
-	badDays                        []BadDay
-	months                         int
-	first, last                    time.Time
-	maxPerDay                      map[[2]int64]int
+	// blockAsOf is the same blocks as they stood at 07:30, 08:00, 08:10 and 08:20 on the day: the
+	// count, then those confirmed by each of the times.
+	blockAsOf map[string][5]int
+	// earlyShare is, per practice, those who confirmed an appointment of 10:00 or later before the
+	// day, and all who confirmed one.
+	earlyShare  map[int64][2]int
+	badDays     []BadDay
+	months      int
+	first, last time.Time
+	maxPerDay   map[[2]int64]int
 }
 
 var (
@@ -398,7 +415,7 @@ func fullHistory(t *testing.T) *fullStats {
 		cal := newCalendar()
 		full = fullStats{
 			byWeekday: map[time.Weekday]int{}, perMonthDay: map[time.Month]float64{}, perYear: map[int]int{}, regsPerYear: map[int]int{},
-			byPracticeConf: map[int64][2]int{}, storm: map[time.Time][3]int{}, dayAppts: map[time.Time]int{}, practiceBlocks: map[string][2]int{},
+			byPracticeConf: map[int64][2]int{}, storm: map[time.Time][3]int{}, dayAppts: map[time.Time]int{}, practiceBlocks: map[string][2]int{}, blockAsOf: map[string][5]int{}, earlyShare: map[int64][2]int{},
 			badDays: g.BadDays(), months: g.Months(), first: g.First(), last: g.Last(), maxPerDay: map[[2]int64]int{},
 		}
 		openDays := map[time.Month]map[time.Time]bool{}
@@ -509,6 +526,22 @@ func fullHistory(t *testing.T) *fullStats {
 						b[1]++
 					}
 					full.practiceBlocks[k] = b
+					as := full.blockAsOf[k]
+					as[0]++
+					for i, at := range []time.Duration{7*time.Hour + 30*time.Minute, 8 * time.Hour, 8*time.Hour + 10*time.Minute, 8*time.Hour + 20*time.Minute} {
+						if a.Confirmation == sim.ConfirmationConfirmed && !a.ConfirmedAt.After(dt.Add(at)) {
+							as[i+1]++
+						}
+					}
+					full.blockAsOf[k] = as
+				}
+				if h >= 10 && a.Confirmation == sim.ConfirmationConfirmed {
+					e := full.earlyShare[a.PracticeID]
+					e[1]++
+					if a.ConfirmedAt.Before(dt) {
+						e[0]++
+					}
+					full.earlyShare[a.PracticeID] = e
 				}
 			}
 		}
@@ -714,6 +747,89 @@ func TestDemoPracticeTuesdayMorningsAreStable(t *testing.T) {
 	}
 	if mn := withOutlier[0]; mn > 0.5 {
 		t.Errorf("the worst block confirmed %.2f: the history has no genuine outlier", mn)
+	}
+}
+
+// The reminder two days before is answered by about 31% of the demo practice's morning blocks
+// before the day starts, and the batch at 08:00 brings the rest to 78% by about 08:10: so a page
+// that asks, at a time of the morning, whether today is as it usually is at that time has a real
+// curve to compare with. On the day the batch never goes the block stays at about 31%.
+func TestDemoPracticeBlocksFollowTheReminderBatch(t *testing.T) {
+	f := fullHistory(t)
+	bad := map[string]bool{}
+	for _, b := range f.badDays {
+		bad[b.Date.Format(time.DateOnly)] = true
+	}
+	var at [4][]float64
+	var badRates []float64
+	for k, b := range f.blockAsOf {
+		if b[0] < 6 {
+			continue
+		}
+		for i := range at {
+			r := float64(b[i+1]) / float64(b[0])
+			if bad[k[:10]] {
+				if i == 3 {
+					badRates = append(badRates, r)
+				}
+				continue
+			}
+			at[i] = append(at[i], r)
+		}
+	}
+	median := func(xs []float64) float64 { sort.Float64s(xs); return xs[len(xs)/2] }
+	want := []struct {
+		name     string
+		got, exp float64
+		tol      float64
+	}{
+		{"07:30", median(at[0]), 0.31, 0.03},
+		{"08:00", median(at[1]), 0.31, 0.03},
+		{"08:10", median(at[2]), 0.78, 0.04},
+		{"08:20", median(at[3]), 0.78, 0.02},
+	}
+	for _, w := range want {
+		if math.Abs(w.got-w.exp) > w.tol {
+			t.Errorf("at %s the demo practice's morning blocks have a median of %.3f confirmed, want %.2f", w.name, w.got, w.exp)
+		}
+	}
+	if len(badRates) == 0 {
+		t.Fatal("no measurable block on the bad Tuesday")
+	}
+	for _, r := range badRates {
+		if r > 0.45 || r < 0.15 {
+			t.Errorf("on the day of the outage a block is at %.2f at 08:20, want about 0.31", r)
+		}
+	}
+}
+
+// Other practices answer in much the same shape, a little differently each, so the baseline by
+// weekday and half hour is a real one and not the demo practice's alone.
+func TestPracticesAnswerTheBatchEachInTheirWay(t *testing.T) {
+	f := fullHistory(t)
+	lo, hi := 1.0, 0.0
+	for id, e := range f.earlyShare {
+		r := float64(e[0]) / float64(e[1])
+		if r < 0.3 || r > 0.55 {
+			t.Errorf("practice %d: %.3f of its confirmations come before the day", id, r)
+		}
+		if id == DemoPracticeID {
+			if math.Abs(r-sim.DemoPreDayRate/sim.DemoConfirmedRate) > 0.03 {
+				t.Errorf("the demo practice: %.3f come before the day, want 0.40", r)
+			}
+			continue
+		}
+		lo, hi = min(lo, r), max(hi, r)
+	}
+	if hi-lo < 0.03 {
+		t.Errorf("the other practices differ by %.3f in how many confirm before the day: want some spread", hi-lo)
+	}
+	batches := map[time.Duration]bool{}
+	for _, pr := range sim.Practices() {
+		batches[sim.SameDayBatch(pr.ID)] = true
+	}
+	if len(batches) < 3 || sim.SameDayBatch(DemoPracticeID) != 8*time.Hour {
+		t.Errorf("batch times %v: want the demo practice at 08:00 and three different times in all", batches)
 	}
 }
 

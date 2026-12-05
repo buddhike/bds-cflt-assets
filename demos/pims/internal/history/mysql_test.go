@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"pims/internal/schema"
+	"pims/internal/sim"
 )
 
 // TestMySQLSinkWritesTheWholeHistoryOnceAndOnlyOnce needs a real MySQL, as the other opt-in tests do
@@ -291,5 +292,47 @@ func TestDemoPracticeBaselineInMySQL(t *testing.T) {
 	}
 	if ordinary[0] < DemoConfirmRate-0.2 {
 		t.Errorf("an ordinary block confirmed %.2f: it should be indistinguishable from the baseline", ordinary[0])
+	}
+
+	// The as-of rate, the way the page's check computes it: the share of the day's blocks confirmed
+	// by a time of the morning. Before the 08:00 batch it is the reminder of two days before's
+	// share, and by 08:20 the day's. The median is over the ordinary days.
+	asOf := func(clock string) float64 {
+		rows, err := db.QueryContext(ctx, `SELECT DATE_FORMAT(scheduled_at, '%Y-%m-%d'), COUNT(*),
+			SUM(confirmation_status = 'CONFIRMED' AND confirmed_at <= TIMESTAMP(DATE(scheduled_at), ?)) / COUNT(*)
+			FROM appointments
+			WHERE id > ? AND id <= ? AND practice_id = ? AND DAYOFWEEK(scheduled_at) = 3 AND HOUR(scheduled_at) = 9
+			  AND confirmation_status != 'CANCELLED_BY_PATIENT'
+			GROUP BY DATE(scheduled_at)`, clock, AppointmentIDBase, AppointmentIDBase+plan.Appointments, DemoPracticeID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var rates []float64
+		for rows.Next() {
+			var date string
+			var n int
+			var r float64
+			if err := rows.Scan(&date, &n, &r); err != nil {
+				t.Fatal(err)
+			}
+			if n >= 10 && !bad[date] {
+				rates = append(rates, r)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		if len(rates) < 50 {
+			t.Fatalf("%d ordinary Tuesdays measurable at %s", len(rates), clock)
+		}
+		sort.Float64s(rates)
+		return rates[len(rates)/2]
+	}
+	if r := asOf("08:00:00"); math.Abs(r-sim.DemoPreDayRate) > 0.05 {
+		t.Errorf("at 08:00 the median day is %.3f confirmed, want about 0.31", r)
+	}
+	if r := asOf("08:20:00"); math.Abs(r-DemoConfirmRate) > 0.04 {
+		t.Errorf("at 08:20 the median day is %.3f confirmed, want about 0.78", r)
 	}
 }

@@ -43,7 +43,16 @@ type appt struct {
 	person int
 	block  int // the half hour of the day, from 0 at 08:00
 	remind bool
+	// yes is whether the patient will confirm. timing is when: 0 for chance, timeEarly for before the
+	// day and timeBatch for after the same-day batch, which the demo practice's quota fixes.
+	yes    bool
+	timing int8
 }
+
+const (
+	timeEarly int8 = iota + 1
+	timeBatch
+)
 
 // New returns a Generator for cfg.
 func New(cfg Config) (*Generator, error) {
@@ -341,8 +350,10 @@ func (g *Generator) durationFor(dept, typ string) int {
 func (g *Generator) settle(pi int, date time.Time, storm, outage bool, win float64, m *Month) {
 	pr := g.practices[pi]
 	wd := date.Weekday()
-	// The quota of the demo practice's Tuesday mornings does not hold on a day that went wrong.
-	quota := pr.ID == DemoPracticeID && wd == time.Tuesday && !storm && !outage
+	// The quota of the demo practice's Tuesday mornings does not hold in a storm. On the day of its
+	// reminder outage it does, but only the answers before the day are written (see answer): the
+	// block ends at DemoPreDayRate, which is what the page that looks for an abnormal day should find.
+	quota := pr.ID == DemoPracticeID && wd == time.Tuesday && !storm
 	dayRate := ConfirmRate + g.offset[pi] + g.rng.NormFloat64()*0.02
 	var blocks [2][]int // the appointments of each of the quota's half hours that are not cancelled
 	for k := range g.pending {
@@ -359,9 +370,6 @@ func (g *Generator) settle(pi int, date time.Time, storm, outage bool, win float
 		}
 		inQuota := quota && hour == 9
 		a.remind = a.Type != sim.TypeUrgent && (inQuota || !g.chance(0.04))
-		if outage {
-			a.remind = a.remind && g.chance(0.2)
-		}
 		if a.remind {
 			day := midnight(a.ScheduledAt).Add(-ReminderLead)
 			a.ReminderSentAt = day.Add(ReminderHour*time.Hour + time.Duration(g.rng.IntN(15))*time.Minute)
@@ -389,20 +397,29 @@ func (g *Generator) settle(pi int, date time.Time, storm, outage bool, win float
 			p *= 0.6
 		}
 		if a.remind && g.chance(min(max(p, 0.05), 0.97)) {
-			g.confirm(a)
+			a.yes = true
 		}
 	}
 	for _, idx := range blocks {
 		// The nearest whole number to DemoConfirmRate of the block, whoever they are, so a block is
-		// never more than half an appointment off 78%.
+		// never more than half an appointment off 78%, and of the block DemoPreDayRate answer the
+		// reminder of two days before: the rest of those who confirm wait for the same-day batch.
 		n := min(max(int(math.Round(DemoConfirmRate*float64(len(idx)))), 0), len(idx))
+		early := min(int(math.Round(sim.DemoPreDayRate*float64(len(idx)))), n)
 		g.rng.Shuffle(len(idx), func(x, y int) { idx[x], idx[y] = idx[y], idx[x] })
-		for _, k := range idx[:n] {
-			g.confirm(&g.pending[k])
+		for i, k := range idx[:n] {
+			a := &g.pending[k]
+			a.yes, a.timing = true, timeBatch
+			if i < early {
+				a.timing = timeEarly
+			}
 		}
 	}
 	for k := range g.pending {
 		a := &g.pending[k]
+		if a.remind && a.Status != sim.StatusCancelled {
+			g.answer(a, pi, outage)
+		}
 		if a.Status != sim.StatusCancelled {
 			g.outcome(a, storm, win, m)
 		}
@@ -410,32 +427,56 @@ func (g *Generator) settle(pi int, date time.Time, storm, outage bool, win float
 	}
 }
 
-// confirm marks the appointment confirmed after its reminder. Most answer within hours, some
-// the next day, and a few the morning of the appointment, but never later than 07:00 on the day
-// or an hour before, so all the day's confirmations are in by the time the clinic opens.
-func (g *Generator) confirm(a *appt) {
-	a.Confirmation = sim.ConfirmationConfirmed
-	latest := midnight(a.ScheduledAt).Add(7 * time.Hour)
-	if l := a.ScheduledAt.Add(-time.Hour); l.Before(latest) {
-		latest = l
+// answer gives a reminded appointment its reminders and, if the patient will confirm, the time
+// they do. The reminder of two days before is already on it. A patient either answers that, before
+// the day, or waits for the batch of same-day reminders that goes out at the practice's batch time and
+// answers it within minutes (sim.shape). Only an appointment that starts SameDayLead after the batch
+// is in it; the others can only be answered before the day. Those in the batch who did not answer
+// before are reminded again, and the reminder's time is then the batch's, the latest one sent. On a
+// day the practice's reminder service was out the batch never goes: nobody is reminded again and
+// nobody answers after the day begins, which is the dip the page looks for.
+func (g *Generator) answer(a *appt, pi int, outage bool) {
+	pr := g.practices[pi]
+	inBatch := sim.InSameDayBatch(pr.ID, a.ScheduledAt)
+	early := !inBatch || a.timing == timeEarly
+	if a.timing == 0 && inBatch && a.yes {
+		early = g.chance(sim.PreDayShare(pr.ID, a.ScheduledAt.Hour()))
+	}
+	if early {
+		if a.yes {
+			g.confirmEarly(a)
+		}
+		return
+	}
+	if outage {
+		return // the batch did not go
+	}
+	day := midnight(a.ScheduledAt)
+	a.ReminderSentAt = day.Add(sim.SameDayBatch(pr.ID) + time.Duration(g.rng.Int64N(int64(2*time.Minute))))
+	if !a.yes {
+		return
 	}
 	var delay time.Duration
-	switch r := g.rng.Float64(); {
-	case r < 0.55:
+	if g.chance(0.96) {
+		delay = time.Minute + time.Duration(g.rng.Int64N(int64(7*time.Minute)))
+	} else {
+		delay = 10*time.Minute + time.Duration(g.rng.Int64N(int64(35*time.Minute)))
+	}
+	a.Confirmation = sim.ConfirmationConfirmed
+	a.ConfirmedAt = a.ReminderSentAt.Add(delay)
+}
+
+// confirmEarly marks the appointment confirmed in answer to the reminder of two days before: most
+// within hours, the rest by the evening before the day, so none is after midnight.
+func (g *Generator) confirmEarly(a *appt) {
+	var delay time.Duration
+	if g.chance(0.6) {
 		delay = time.Duration(5+g.rng.IntN(235)) * time.Minute
-	case r < 0.85:
-		delay = 4*time.Hour + time.Duration(g.rng.IntN(26*60))*time.Minute
-	default:
-		delay = latest.Sub(a.ReminderSentAt)*6/10 + time.Duration(g.rng.Int64N(int64(latest.Sub(a.ReminderSentAt))*4/10+1))
+	} else {
+		delay = 4*time.Hour + time.Duration(g.rng.IntN(30*60))*time.Minute
 	}
-	at := a.ReminderSentAt.Add(delay)
-	if !at.Before(latest) {
-		at = latest.Add(-time.Duration(g.rng.IntN(120)) * time.Minute)
-	}
-	if !at.After(a.ReminderSentAt) {
-		at = a.ReminderSentAt.Add(time.Minute)
-	}
-	a.ConfirmedAt = at
+	a.Confirmation = sim.ConfirmationConfirmed
+	a.ConfirmedAt = a.ReminderSentAt.Add(delay)
 }
 
 // outcome decides whether a patient who did not cancel came, and writes the visit if they did.

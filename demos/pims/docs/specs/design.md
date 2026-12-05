@@ -423,9 +423,9 @@ Shape of the data, which tests check:
 | Trend | Demand rises about 4% a year, and providers join. |
 | Types | `FOLLOW_UP` is commonest, then `ANNUAL`, `TELEHEALTH`, `URGENT` and `NEW_PATIENT`. A patient registered during the history has a `NEW_PATIENT` first appointment. |
 | Outcomes | No-shows and cancellations rise through the day, and are higher for new patients. A confirmed patient rarely misses. |
-| Reminders | `reminder_sent_at` is 09:00 UTC, two days before. `URGENT` appointments and about 4% of the others get none. |
-| Confirmations | About 77% of appointments not cancelled are `CONFIRMED`, with each practice within a few points of that. `confirmed_at` is spread over the two days, and always at least an hour before the appointment and never after 07:00 UTC on the day. |
-| Bad days | Five. Two storms (every practice: fewer, many cancellations, low confirmation) and three reminder outages (one practice: few reminders sent, so few confirmations). One outage is on a Tuesday of the demo practice. A robust median ignores them. |
+| Reminders | Two a day apart in time. The first is 09:00 UTC, two days before. `URGENT` appointments and about 4% of the others get none. A *same-day batch* then goes out at the practice's batch time (`sim.SameDayBatch`: 08:00 for the demo practice, 07:30, 08:00 or 08:30 for the others) to the appointments that start at least an hour after it and were not confirmed before the day, and `reminder_sent_at` becomes the batch's time, the latest reminder sent. |
+| Confirmations | About 77% of appointments not cancelled are `CONFIRMED`, with each practice within a few points of that. About 40% of those who confirm do so before the day, within hours of the first reminder (`sim.PreDayShare`: the demo practice's is exactly 31 points of the 78; the others vary by practice and a little by hour). The rest answer the same-day batch, within about ten minutes of it. An appointment too early for the batch (08:00, or 09:00 at a practice whose batch is 08:30) is answered before the day only. `confirmed_at` is therefore never after the practice's batch time plus an hour, and always before the appointment. |
+| Bad days | Five. Two storms (every practice: fewer, many cancellations, low confirmation) and three reminder outages (one practice: the same-day batch never goes, so nobody is reminded again and nobody confirms on the day: the rate stays at the share answered before the day). One outage is on a Tuesday of the demo practice. A robust median ignores them. |
 
 The **demo practice** is Riverside Family Practice, id `1` (`history.DemoPracticeID`). Its Tuesday
 mornings are the stable baseline the "normal day" page measures against:
@@ -435,6 +435,12 @@ mornings are the stable baseline the "normal day" page measures against:
   are `CONFIRMED`. A block is never more than half an appointment off 78%.
 * A test asserts the median and mean within two points of 78%, no ordinary block more than eight
   points away, and a standard deviation under 3.5 points, over about 250 Tuesdays.
+* Of a block, the nearest whole number to 31% are confirmed before the day starts (the reminder of two
+  days before) and the others who confirm do so after the 08:00 batch, within about ten minutes. At
+  07:30 and at 08:00 a block is at 31%, and by about 08:10 to 08:20 at 78%. The page's check compares
+  today's rate *as of* a time with the baseline's rate as of the same time, so it never sees a normal
+  morning's wait for the batch as a failure. On the demo Tuesday that is an outage the batch never
+  goes and the block stays at 31%.
 * A *confirmation rate* means `CONFIRMED` divided by appointments whose `confirmation_status` is not
   `CANCELLED_BY_PATIENT`. Queries on the baseline must use the same denominator.
 
@@ -455,7 +461,10 @@ The generator keeps the simulator's domain rules, and tests check each:
 ### Ids, start date and determinism
 
 * The same seed and start date always give the same rows with the same ids, which is what makes a
-  resume safe. The seed is the simulator's (set when setup attaches the database), and the start
+  resume safe. That holds for one build of the generator: **a database loaded by an older build
+  (before the same-day batch changed when `confirmed_at` is) must be initialised again**, because a
+  resume would write the months that are left in the new shape beside the old ones. A fresh Launchpad
+  task starts empty, so nothing is lost by it, and nothing in the demo upgrades a loaded database. The seed is the simulator's (set when setup attaches the database), and the start
   date is fixed at the first claim.
 * The start date is the day the simulator would start now (UTC). If a row is already in
   `appointments` or `visits` (the seed's), the history ends the day before the earliest such row, so

@@ -35,7 +35,7 @@ const (
 	// the appointments that get no reminder it gives about 78% confirmed overall.
 	ConfirmRate = 0.85
 	// DemoConfirmRate is the confirmation rate of the demo practice's Tuesday-morning blocks.
-	DemoConfirmRate = 0.78
+	DemoConfirmRate = sim.DemoConfirmedRate
 	// MonthlyChurn is the share of patients who leave the practice in a month.
 	MonthlyChurn = 0.004
 	// ReminderLead is how far ahead of an appointment its reminder goes out.
