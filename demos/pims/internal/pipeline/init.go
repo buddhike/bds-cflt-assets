@@ -314,7 +314,15 @@ func (p *Pipeline) StartInit(ctx context.Context) error {
 			if cctx.Err() != nil {
 				return ErrStartCancelled
 			}
-			p.log.Warn("Could not read the tables before the history was loaded", "error", err)
+			// The activity log is shown to everyone who opens the demo, and the database's message can
+			// quote what it was given: it gets the error's number, and the cause goes to the process log.
+			attrs := []any{}
+			var me *mysql.MySQLError
+			if errors.As(err, &me) {
+				attrs = append(attrs, "mysql_error", me.Number)
+			}
+			p.log.Warn("Could not read the tables before the history was loaded", attrs...)
+			p.private().Warn("Could not read the tables before the history was loaded", append(attrs, "error", err)...)
 			return ErrInitDatabase
 		}
 		start := midnight(p.now().UTC())

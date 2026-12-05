@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -13,7 +14,9 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/go-sql-driver/mysql"
 
+	"pims/internal/compose"
 	"pims/internal/logging"
 	"pims/internal/pipeline"
 	"pims/internal/simstate"
@@ -110,6 +113,53 @@ func TestNoAWSErrorTextReachesAClientOrTheLogPanel(t *testing.T) {
 	}
 	// The cause is not thrown away: the process log has it, for whoever runs the account.
 	if got := process.String(); !strings.Contains(got, "arn:aws:dynamodb:us-east-1:123456789012:table/pims-abc123-state") {
+		t.Errorf("the process log lost the cause:\n%s", got)
+	}
+}
+
+// A database error can quote what it was given (a host, a user, a value). The tables are read before
+// the history's first claim, and that error must reach the log panel as a number only.
+func TestADatabaseErrorBeforeTheLoadReachesThePanelAsANumberOnly(t *testing.T) {
+	const quoted = "Access denied for user 'root'@'10.0.0.5' (using password: YES) for patient Jane Quotedname"
+	process := &lockedBuffer{}
+	sink := &countingSink{earliestErr: fmt.Errorf("read the earliest appointment: %w", &mysql.MySQLError{Number: 1045, Message: quoted})}
+	deps := fakeDeps(nil)
+	svc, err := New(testConfig(t), slog.NewTextHandler(process, nil), func(l *slog.Logger) (pipeline.Deps, error) {
+		deps.SimState = simstate.NewMemory()
+		deps.PrivateLog = logging.ProcessOnly(l)
+		deps.PrepareDB = func(context.Context, compose.MySQLSecrets) (pipeline.Database, error) {
+			return pipeline.Database{Store: nopStore{}, History: sink, Closer: closer{}}, nil
+		}
+		return deps, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(svc.Handler(assets))
+	t.Cleanup(func() { srv.Close(); svc.Close(5 * time.Second) })
+	r := &rig{svc: svc, srv: srv, cfg: svc.cfg, tok: svc.cfg.AccessToken}
+	svc.Start(context.Background())
+	waitFor(t, "setup", func() bool { st := svc.State(); return st.Busy == "" && st.Steps[len(st.Steps)-1].Status == "done" })
+	c := r.signedIn(t)
+
+	res, body := do(t, c, "POST", srv.URL+"/api/init", "", post)
+	if res.StatusCode != http.StatusServiceUnavailable || strings.Contains(body, "Quotedname") || strings.Contains(body, "10.0.0.5") {
+		t.Errorf("init: %d %s, want 503 and a fixed sentence", res.StatusCode, body)
+	}
+	st := svc.State()
+	panel := st.LastError
+	for _, e := range st.Logs {
+		panel += "\n" + e.Message + " " + e.Attrs
+	}
+	for _, secret := range []string{"Quotedname", "10.0.0.5", "Access denied", "password"} {
+		if strings.Contains(panel, secret) {
+			t.Errorf("the log panel carries %q:\n%s", secret, panel)
+		}
+	}
+	if !strings.Contains(panel, "Could not read the tables") || !strings.Contains(panel, "1045") {
+		t.Errorf("the log panel lost the step or the error number:\n%s", panel)
+	}
+	if got := process.String(); !strings.Contains(got, "Quotedname") {
 		t.Errorf("the process log lost the cause:\n%s", got)
 	}
 }
