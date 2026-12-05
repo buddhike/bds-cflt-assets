@@ -54,7 +54,7 @@ const DemoPracticeID int64 = 1
 // first rows use, which start at 1, and a row's id is its number in this history, so writing it
 // twice is a no-op. The simulator's next id is the highest plus one.
 const (
-	PatientIDBase     int64 = 1_000_000
+	PatientIDBase     int64 = 1_000_000 // the first id is the base plus one
 	AppointmentIDBase int64 = 1_000_000
 	VisitIDBase       int64 = 1_000_000
 	// MRNBase is where the history's medical record numbers start, above the seed's and the

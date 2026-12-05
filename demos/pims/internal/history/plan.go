@@ -168,7 +168,7 @@ func (p *plan) planPeople(rng *rand.Rand) {
 	p.people = make([]person, 0, cfg.TotalPatients)
 	day := 0
 	for n := range cfg.TotalPatients {
-		pe := person{id: PatientIDBase + int64(n), practice: pickPractice(), churn: math.MaxInt, pos: -1}
+		pe := person{id: PatientIDBase + int64(n) + 1, practice: pickPractice(), churn: math.MaxInt, pos: -1}
 		regDate := p.first
 		if n >= cfg.InitialPatients {
 			// Stratified, so the days come out in order: the n-th new patient registers when the
