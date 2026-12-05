@@ -14,7 +14,7 @@ import (
 
 var linkOutputs = terraform.Outputs{
 	EnvironmentID: "env-abc12", KafkaClusterID: "lkc-xyz34", SchemaRegistryClusterID: "lsrc-q9w8e",
-	Topics: []string{"appointments", "patients", "visits"},
+	Topics: []string{"appointments", "patients", "practices", "visits"},
 }
 
 func TestConsoleLinksHaveTheShapeEachPatternPromises(t *testing.T) {

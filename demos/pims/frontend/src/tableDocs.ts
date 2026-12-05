@@ -28,10 +28,23 @@ const audit: ColumnDoc[] = [
 
 export const TABLE_DOCS: TableDoc[] = [
   {
+    name: 'practices',
+    summary: 'One row per clinic in the group. Providers, patients, appointments and visits belong to one.',
+    columns: [
+      {name: 'id', type: 'BIGINT', primaryKey: true, note: 'Fixed by the roster, not generated'},
+      {name: 'name', type: 'VARCHAR(100)', unique: true},
+      {name: 'city', type: 'VARCHAR(100)'},
+      {name: 'timezone', type: 'VARCHAR(64)', note: 'IANA name. Business times are this practice\'s wall clock'},
+      {name: 'opened_at', type: 'DATE'},
+      ...audit,
+    ],
+  },
+  {
     name: 'patients',
     summary: 'One row per registered patient.',
     columns: [
       {name: 'id', type: 'BIGINT', primaryKey: true},
+      {name: 'practice_id', type: 'BIGINT', references: 'practices.id', note: 'The practice the patient is registered at'},
       {name: 'mrn', type: 'VARCHAR(16)', unique: true, note: 'Medical record number'},
       {name: 'first_name', type: 'VARCHAR(100)'},
       {name: 'last_name', type: 'VARCHAR(100)'},
@@ -52,13 +65,18 @@ export const TABLE_DOCS: TableDoc[] = [
     columns: [
       {name: 'id', type: 'BIGINT', primaryKey: true},
       {name: 'patient_id', type: 'BIGINT', references: 'patients.id'},
+      {name: 'practice_id', type: 'BIGINT', references: 'practices.id', note: 'The practice of the provider'},
       {name: 'provider', type: 'VARCHAR(100)'},
       {name: 'department', type: 'VARCHAR(64)'},
       {name: 'scheduled_at', type: 'DATETIME', note: 'Clinic clock'},
       {name: 'appointment_date', type: 'DATE', note: 'The date of scheduled_at'},
       {name: 'duration_minutes', type: 'SMALLINT'},
       {name: 'reason', type: 'VARCHAR(255)', nullable: true},
+      {name: 'appointment_type', type: 'VARCHAR(16)', values: ['NEW_PATIENT', 'FOLLOW_UP', 'ANNUAL', 'URGENT', 'TELEHEALTH']},
       {name: 'status', type: 'VARCHAR(16)', values: ['SCHEDULED', 'CHECKED_IN', 'COMPLETED', 'CANCELLED', 'NO_SHOW']},
+      {name: 'reminder_sent_at', type: 'DATETIME', nullable: true, note: 'Clinic clock. NULL until a reminder is sent'},
+      {name: 'confirmation_status', type: 'VARCHAR(24)', values: ['PENDING', 'CONFIRMED', 'CANCELLED_BY_PATIENT']},
+      {name: 'confirmed_at', type: 'DATETIME', nullable: true, note: 'Clinic clock. Set when the patient confirms'},
       ...audit,
     ],
   },
@@ -68,6 +86,7 @@ export const TABLE_DOCS: TableDoc[] = [
     columns: [
       {name: 'id', type: 'BIGINT', primaryKey: true},
       {name: 'patient_id', type: 'BIGINT', references: 'patients.id'},
+      {name: 'practice_id', type: 'BIGINT', references: 'practices.id', note: 'Where the visit took place'},
       {name: 'appointment_id', type: 'BIGINT', nullable: true, unique: true, references: 'appointments.id', note: 'NULL for walk-in visits'},
       {name: 'visit_type', type: 'VARCHAR(16)', values: ['SCHEDULED', 'WALK_IN', 'EMERGENCY']},
       {name: 'provider', type: 'VARCHAR(100)'},

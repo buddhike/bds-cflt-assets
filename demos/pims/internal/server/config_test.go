@@ -50,7 +50,7 @@ func TestLoadConfigDefaultsAndOutputs(t *testing.T) {
 	if c.ConnectURL != "http://127.0.0.1:8083" || c.AgentURL != "http://127.0.0.1:8081" {
 		t.Errorf("urls: %s %s", c.ConnectURL, c.AgentURL)
 	}
-	if got := strings.Join(c.Outputs.Topics, ","); got != "patients,appointments,visits" {
+	if got := strings.Join(c.Outputs.Topics, ","); got != "practices,patients,appointments,visits" {
 		t.Errorf("topics default = %s", got)
 	}
 	if c.Outputs.KafkaClusterID != "lkc-1" || c.Outputs.TableflowEnabled {

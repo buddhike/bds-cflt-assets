@@ -74,7 +74,11 @@ func TestInstallAgainstMySQL(t *testing.T) {
 	}
 
 	mrn := fmt.Sprintf("T%d", time.Now().UnixNano()%1e12)
-	res, err := db.ExecContext(ctx, `INSERT INTO patients (mrn, first_name, last_name, date_of_birth, sex) VALUES (?, 'Test', 'Patient', '1980-01-01', 'F')`, mrn)
+	const practice = 900001
+	if _, err := db.ExecContext(ctx, `INSERT INTO practices (id, name, city, timezone, opened_at) VALUES (?, 'Schema Test Practice', 'Testville', 'UTC', '2000-01-01') ON DUPLICATE KEY UPDATE id = id`, practice); err != nil {
+		t.Fatal(err)
+	}
+	res, err := db.ExecContext(ctx, `INSERT INTO patients (practice_id, mrn, first_name, last_name, date_of_birth, sex) VALUES (?, ?, 'Test', 'Patient', '1980-01-01', 'F')`, practice, mrn)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,11 +86,12 @@ func TestInstallAgainstMySQL(t *testing.T) {
 	t.Cleanup(func() {
 		_, _ = db.ExecContext(ctx, `DELETE FROM appointments WHERE patient_id = ?`, pid)
 		_, _ = db.ExecContext(ctx, `DELETE FROM patients WHERE id = ?`, pid)
+		_, _ = db.ExecContext(ctx, `DELETE FROM practices WHERE id = ?`, practice)
 	})
 
 	book := func(at string, provider string) error {
-		_, err := db.ExecContext(ctx, `INSERT INTO appointments (patient_id, provider, department, scheduled_at, appointment_date, duration_minutes)
-			VALUES (?, ?, 'General Practice', ?, DATE(?), 15)`, pid, provider, at, at)
+		_, err := db.ExecContext(ctx, `INSERT INTO appointments (patient_id, practice_id, provider, department, scheduled_at, appointment_date, duration_minutes)
+			VALUES (?, ?, ?, 'General Practice', ?, DATE(?), 15)`, pid, practice, provider, at, at)
 		return err
 	}
 	if err := book("2030-01-07 09:00:00", "Dr Test A "+mrn); err != nil {
@@ -104,5 +109,17 @@ func TestInstallAgainstMySQL(t *testing.T) {
 	}
 	if !created.Valid || time.Since(created.Time).Abs() > time.Minute {
 		t.Fatalf("created_at = %v, want close to now in UTC", created.Time)
+	}
+
+	var typ, conf string
+	var remind, confirmed sql.NullTime
+	if err := db.QueryRowContext(ctx, `SELECT appointment_type, confirmation_status, reminder_sent_at, confirmed_at FROM appointments WHERE patient_id = ?`, pid).Scan(&typ, &conf, &remind, &confirmed); err != nil {
+		t.Fatal(err)
+	}
+	if typ != "FOLLOW_UP" || conf != "PENDING" || remind.Valid || confirmed.Valid {
+		t.Fatalf("a new appointment is %s %s reminded %v confirmed %v, want FOLLOW_UP PENDING with neither time set", typ, conf, remind, confirmed)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE appointments SET confirmation_status = 'MAYBE' WHERE patient_id = ?`, pid); err == nil {
+		t.Fatal("a confirmation status outside the list was accepted")
 	}
 }

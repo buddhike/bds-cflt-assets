@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"pims/internal/schema"
 	"strings"
 	"sync"
 	"testing"
@@ -179,5 +180,26 @@ func TestDisableGivesEachTopicItsOwnTimeToTry(t *testing.T) {
 	}
 	if !seen["/tableflow/v1/tableflow-topics/patients"] || !seen["/tableflow/v1/tableflow-topics/visits"] {
 		t.Errorf("the second topic was never tried: %v", seen)
+	}
+}
+
+// Every table of the schema gets its own Tableflow topic, practices among them.
+func TestEnableAndDisableCoverEveryTableOfTheSchema(t *testing.T) {
+	c, calls := server(t, []int{202}, []int{204})
+	if err := c.Enable(context.Background(), schema.Tables); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Disable(context.Background(), schema.Tables); err != nil {
+		t.Fatal(err)
+	}
+	if len(*calls) != 2*len(schema.Tables) {
+		t.Fatalf("%d calls, want %d", len(*calls), 2*len(schema.Tables))
+	}
+	seen := map[string]bool{}
+	for _, cl := range (*calls)[len(schema.Tables):] {
+		seen[cl.path] = true
+	}
+	if !seen["/tableflow/v1/tableflow-topics/practices"] {
+		t.Errorf("practices was not disabled: %v", seen)
 	}
 }

@@ -18,11 +18,11 @@ export interface SampleQuery {
   category: SampleCategory;
   /** What the query shows, in plain English, for the audience. */
   title: string;
-  /** DuckDB SQL. `{patients}`, `{appointments}` and `{visits}` stand for the tables' full names. */
+  /** DuckDB SQL. `{practices}`, `{patients}`, `{appointments}` and `{visits}` stand for the tables' full names. */
   sql: string;
 }
 
-const TABLE_NAME = /\{(patients|appointments|visits)\}/g;
+const TABLE_NAME = /\{(practices|patients|appointments|visits)\}/g;
 
 /** renderSql puts each table's full name, as `nameOf` gives it, where the query has a placeholder. */
 export function renderSql(sql: string, nameOf: (table: string) => string): string {

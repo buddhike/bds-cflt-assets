@@ -121,6 +121,11 @@ run "task_definition" {
   }
 
   assert {
+    condition     = { for c in jsondecode(aws_ecs_task_definition.pims.container_definitions) : c.name => c }["pims-server"].environment != null && [for e in { for c in jsondecode(aws_ecs_task_definition.pims.container_definitions) : c.name => c }["pims-server"].environment : e.value if e.name == "PIMS_TOPICS"][0] == "appointments,patients,practices,visits"
+    error_message = "the topics are the four tables of the schema, practices included"
+  }
+
+  assert {
     condition     = { for c in jsondecode(aws_ecs_task_definition.pims.container_definitions) : c.name => c }["pims-server"].portMappings[0].containerPort == 8080 && length(try({ for c in jsondecode(aws_ecs_task_definition.pims.container_definitions) : c.name => c }["connect"].portMappings, [])) == 0
     error_message = "only the app is published; Connect, MySQL and the agent stay inside the task"
   }

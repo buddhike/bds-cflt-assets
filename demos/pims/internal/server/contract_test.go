@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"pims/internal/schema"
 	"pims/internal/simstate"
 )
 
@@ -182,5 +183,29 @@ func TestTheTaskRoleAllowsExactlyWhatTheStateStoreCallsOnItsOneItem(t *testing.T
 	m := regexp.MustCompile(`state_item_key\s*=\s*"([^"]+)"`).FindStringSubmatch(state)
 	if m == nil || m[1] != simstate.ItemID {
 		t.Errorf("tf/state.tf's state_item_key is %v, the code's simstate.ItemID is %q: the role would not reach the item", m, simstate.ItemID)
+	}
+}
+
+// Terraform creates one compacted topic per table, and the task is told their names. A table
+// in schema.sql that Terraform does not know has no topic for Debezium to write to, and
+// Tableflow is never enabled on it.
+func TestTerraformHasATopicForEveryTable(t *testing.T) {
+	b, err := os.ReadFile("../../tf/confluent.tf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`tables\s*=\s*toset\(\[([^\]]*)\]\)`).FindSubmatch(b)
+	if m == nil {
+		t.Fatal("tf/confluent.tf has no tables set")
+	}
+	var got []string
+	for _, q := range regexp.MustCompile(`"([a-z_]+)"`).FindAllSubmatch(m[1], -1) {
+		got = append(got, string(q[1]))
+	}
+	want := slices.Clone(schema.Tables)
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Errorf("tf tables = %v, schema.Tables = %v", got, want)
 	}
 }

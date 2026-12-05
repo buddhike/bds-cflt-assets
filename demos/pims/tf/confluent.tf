@@ -4,7 +4,7 @@
 
 locals {
   # Debezium routes each MySQL table to the topic of the same name.
-  tables = toset(["patients", "visits", "appointments"])
+  tables = toset(["practices", "patients", "visits", "appointments"])
 
   # Environment and service account names are unique within a Confluent Cloud
   # organisation, so a random suffix lets several people run the demo in one.

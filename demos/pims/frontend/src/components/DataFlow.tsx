@@ -22,7 +22,7 @@ interface NodeSpec {
 
 const NODES: NodeSpec[] = [
   {col: 0, row: ROW1, title: 'Simulator', lines: ['PIMS app', 'clinic events']},
-  {col: 1, row: ROW1, title: 'MySQL', lines: ['patients · visits', 'appointments']},
+  {col: 1, row: ROW1, title: 'MySQL', lines: ['practices · patients', 'appointments · visits']},
   {col: 2, row: ROW1, title: 'Debezium', lines: ['Kafka Connect', 'reads the binlog']},
   {col: 3, row: ROW1, title: 'Kafka topics', lines: ['Avro · compacted', 'Schema Registry']},
   {col: 4, row: ROW1, title: 'Tableflow', lines: ['materialises topics', 'as Iceberg']},
