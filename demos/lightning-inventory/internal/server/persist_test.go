@@ -777,6 +777,17 @@ func TestConcurrentStartsYieldOneLoad(t *testing.T) {
 		t.Fatalf("a second start went through while the first was being kept: %v", err)
 	case <-time.After(200 * time.Millisecond):
 	}
+	// A progress flush queued behind the first start must not write the record from before it.
+	s.mu.Lock()
+	s.dirty = true
+	s.mu.Unlock()
+	flushed := make(chan bool, 1)
+	go func() { flushed <- s.flushProgress() }()
+	select {
+	case <-flushed:
+		t.Fatal("a flush went through while the first start was being kept")
+	case <-time.After(200 * time.Millisecond):
+	}
 	release()
 	if err := settles(t, "the first start", first); err != nil {
 		t.Fatal(err)
@@ -784,8 +795,43 @@ func TestConcurrentStartsYieldOneLoad(t *testing.T) {
 	if err := settles(t, "the second start", second); !errors.Is(err, ErrConflict) {
 		t.Fatalf("%v, want ErrConflict", err)
 	}
-	if rec, saves := st.saved(); saves != 1 || rec.Epoch != epoch0+1 {
-		t.Fatalf("%d writes, epoch %d: want the first load only", saves, rec.Epoch)
+	if failed := <-flushed; failed {
+		t.Fatal("the flush failed")
+	}
+	// The start was written once, and the flush behind it wrote the state after the start.
+	if rec, saves := st.saved(); saves != 2 || !rec.Active || rec.Epoch != epoch0+1 {
+		t.Fatalf("%d writes, active %v, epoch %d: want the start, then a flush of the started load", saves, rec.Active, rec.Epoch)
+	}
+}
+
+// A start whose save fails changes nothing, hands out no epoch, and can be retried.
+func TestStartWithAFailingSaveChangesNothingAndCanBeRetried(t *testing.T) {
+	st := &fakeStore{}
+	s, _ := newStoredSvc(t, st)
+	s.Heartbeat(hb("p1", "producer"))
+	st.failWith(errors.New("throttled"))
+	if err := s.StartSeed(); !errors.Is(err, errSave) {
+		t.Fatalf("%v, want errSave", err)
+	}
+	if c := s.State().Catalogue; c.Status != "not_loaded" || c.SizeLocked {
+		t.Fatalf("%+v: a failed save changed the catalogue", c)
+	}
+	if p, _ := s.Heartbeat(hb("p1", "producer")); p.SeedEpoch != 0 || len(p.SeedShards) != 0 {
+		t.Fatalf("%+v: an epoch was handed out for a load that was not kept", p)
+	}
+	if rec, _ := st.saved(); rec.Active || rec.Epoch != 0 {
+		t.Fatalf("%+v kept", rec)
+	}
+	st.failWith(nil)
+	if err := s.StartSeed(); err != nil {
+		t.Fatalf("the retry: %v", err)
+	}
+	p, _ := s.Heartbeat(hb("p1", "producer"))
+	if p.SeedEpoch != epoch0+1 {
+		t.Fatalf("epoch %d, want %d: the same as a first try would have had", p.SeedEpoch, epoch0+1)
+	}
+	if rec, _ := st.saved(); !rec.Active || rec.Epoch != epoch0+1 {
+		t.Fatalf("%+v", rec)
 	}
 }
 
