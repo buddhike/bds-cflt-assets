@@ -1,10 +1,13 @@
 import {useEffect, useRef, useState} from 'react';
-import {api, errorText, ScenarioState} from '../api';
+import {AnomalyReport, api, errorText, ScenarioState} from '../api';
 import {carriedClock, clockText, dayText, timeText} from '../scenarioTime';
+import {AlertCard, BlocksChart, ContrastLane, practiceOf} from './AnomalyReportView';
 import {Notice} from './Notice';
 
 interface Props {
   scenario: ScenarioState;
+  /** The latest check, null before the first. */
+  report: AnomalyReport | null;
   /** A state the server answered a press with: it is the newest one there is. */
   onScenario: (s: ScenarioState) => void;
   /** Read the state again, for a press that was answered "already running" (the run is everybody's). */
@@ -41,7 +44,7 @@ const PILL: Record<ScenarioState['status'], {tone: string; label: string}> = {
  * same for every viewer, and nothing starts it but the press of Start Tuesday. Opening or reloading the
  * page shows whatever the server is doing (from /api/state and the `scenario` event) and starts nothing.
  */
-export function AnomalyPanel({scenario, onScenario, onRefresh}: Props) {
+export function AnomalyPanel({scenario, report, onScenario, onRefresh}: Props) {
   const running = scenario.running;
   // The choice before a start. Once a run plays, the toggle shows the run's own (and others can change it).
   const [wantFail, setWantFail] = useState(true);
@@ -154,7 +157,31 @@ export function AnomalyPanel({scenario, onScenario, onRefresh}: Props) {
         <Kpi label="Reminders" value={scenario.day ? String(scenario.reminders) : '—'} sub="sent on the 08:00 batch" />
         <Kpi label="Confirmations" value={scenario.day ? String(scenario.confirmations) : '—'} sub={scenario.suppressed > 0 ? `${scenario.suppressed} held back by the failure` : 'after the batch'} />
       </div>
+
+      <Findings scenario={scenario} report={report}/>
     </section>
+  );
+}
+
+/** What the check has found, or what is to come: the chart, the alert and the contrast with an hourly refresh. */
+function Findings({scenario, report}: {scenario: ScenarioState; report: AnomalyReport | null}) {
+  const practice = report?.status === 'ok' ? practiceOf(report) : undefined;
+  const alert = practice?.alert ?? null;
+  return (
+    <>
+      {/* Always on the page, so that an alert appearing in it is announced. */}
+      <div className="anomaly-live" aria-live="polite" aria-atomic="false">
+        {report && practice && alert && <AlertCard alert={alert} practice={practice}/>}
+      </div>
+      {report && practice && !alert && report.status === 'ok' && (
+        <Notice tone="ok" title="Nothing flagged.">
+          {practice.name} is at {practice.rate == null ? '—' : Math.round(practice.rate * 100)}% confirmed as of {timeText(report.asOf)}, in line with a normal Tuesday so far.
+          {scenario.running ? ' The check goes on every few seconds.' : ''}
+        </Notice>
+      )}
+      {report && practice && <BlocksChart practice={practice} report={report}/>}
+      {report && report.status === 'ok' && <ContrastLane report={report}/>}
+    </>
   );
 }
 

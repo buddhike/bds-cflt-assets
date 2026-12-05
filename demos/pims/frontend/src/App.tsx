@@ -1,5 +1,5 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
-import {api, AppState, errorText, LatencyResult, LogEntry, ScenarioState, Step} from './api';
+import {AnomalyReport, api, AppState, errorText, LatencyResult, LogEntry, ScenarioState, Step} from './api';
 import {AnomalyPanel} from './components/AnomalyPanel';
 import {ConsoleFlow, ConsolePanel} from './components/console/ConsolePanel';
 import {InitPanel} from './components/InitPanel';
@@ -35,6 +35,12 @@ export default function App() {
   // The tour asks whether setup is done from outside React's render, so it reads the latest answer here.
   const setupDone = useRef(false);
 
+  const keepNewest = useCallback((anomaly: AnomalyReport) => setState((s) => {
+    if (!s) return s;
+    const old = s.anomaly;
+    return old && Date.parse(old.checkedAt) > Date.parse(anomaly.checkedAt) ? s : {...s, anomaly};
+  }), []);
+
   const refresh = useCallback(async () => {
     const s = await api.getState();
     setState(s);
@@ -55,10 +61,12 @@ export default function App() {
       events.onSetupDone((r) => { setActionError(r.error); refresh(); }),
       // Events sent while the browser was disconnected are gone: start from the server's state again.
       events.onScenario((scenario) => setState((s) => s && {...s, scenario})),
+      // A check pressed in another tab and the loop's own arrive in any order: keep the newest.
+      events.onAnomaly(keepNewest),
       events.onReconnect(refresh),
     ];
     return () => offs.forEach((off) => off());
-  }, [refresh]);
+  }, [refresh, keepNewest]);
 
   useEffect(() => {
     setupDone.current = !!state && !state.busy && state.steps.length > 0 && state.steps.every((s) => s.status === 'done');
@@ -155,6 +163,7 @@ export default function App() {
           <Page id="anomaly" current={page} card>
             <AnomalyPanel
               scenario={state.scenario}
+              report={state.anomaly}
               onScenario={(scenario: ScenarioState) => setState((s) => s && {...s, scenario})}
               onRefresh={() => { refresh().catch(() => undefined); }}
             />
