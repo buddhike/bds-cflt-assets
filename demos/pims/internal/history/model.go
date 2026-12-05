@@ -71,6 +71,9 @@ type Month struct {
 func (m Month) Rows() int { return len(m.Patients) + len(m.Appointments) + len(m.Visits) }
 
 // Sink is where the rows go. Every write is idempotent: a row whose id is there is left alone.
+// RowCounts is a number of rows of each table.
+type RowCounts struct{ Patients, Appointments, Visits int64 }
+
 type Sink interface {
 	// EnsurePractices writes the practices of the roster that are missing.
 	EnsurePractices(ctx context.Context) error
@@ -81,6 +84,10 @@ type Sink interface {
 	// last id the history uses, so a row someone writes while it loads never takes the id of a row it
 	// has still to write: INSERT IGNORE would drop that row without a word. It never lowers a counter.
 	ReserveIDs(ctx context.Context, patients, appointments, visits int64) error
+	// CountRows says how many rows each table holds in the history's id range: the first n ids after
+	// the history's base, n being what the plan has for the table. INSERT IGNORE turns a clash or a
+	// refused row into a warning, so this is how a load learns that it is short.
+	CountRows(ctx context.Context, patients, appointments, visits int64) (RowCounts, error)
 	// Earliest is the earliest business time already in the appointments and visits: zero when
 	// they are empty. The history must end before it, so it never meets a row of the seed.
 	Earliest(ctx context.Context) (time.Time, error)

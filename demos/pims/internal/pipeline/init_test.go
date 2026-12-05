@@ -29,6 +29,7 @@ type loadSink struct {
 	writing  chan struct{} // receives once for the first write
 	once     sync.Once
 	sleep    time.Duration
+	drop     int64 // the id of a patient to skip, as INSERT IGNORE skips a clash
 }
 
 func newLoadSink() *loadSink {
@@ -61,9 +62,11 @@ func (s *loadSink) write(ctx context.Context, table string, ids []int64) error {
 
 func (s *loadSink) EnsurePractices(context.Context) error { return nil }
 func (s *loadSink) WritePatients(ctx context.Context, rows []history.Patient) error {
-	ids := make([]int64, len(rows))
-	for i, r := range rows {
-		ids[i] = r.ID
+	var ids []int64
+	for _, r := range rows {
+		if r.ID != s.drop {
+			ids = append(ids, r.ID)
+		}
 	}
 	return s.write(ctx, "p", ids)
 }
@@ -82,7 +85,23 @@ func (s *loadSink) WriteVisits(ctx context.Context, rows []history.Visit) error 
 	return s.write(ctx, "v", ids)
 }
 func (s *loadSink) ReserveIDs(context.Context, int64, int64, int64) error { return nil }
-func (s *loadSink) Earliest(context.Context) (time.Time, error)           { return s.earliest, nil }
+func (s *loadSink) CountRows(context.Context, int64, int64, int64) (history.RowCounts, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var c history.RowCounts
+	for k := range s.ids {
+		switch k[0] {
+		case 'p':
+			c.Patients++
+		case 'a':
+			c.Appointments++
+		case 'v':
+			c.Visits++
+		}
+	}
+	return c, nil
+}
+func (s *loadSink) Earliest(context.Context) (time.Time, error) { return s.earliest, nil }
 
 func (s *loadSink) written() (distinct, rows int) {
 	s.mu.Lock()
@@ -189,6 +208,17 @@ func newInitRig(t *testing.T, generation string, preload *InitRecord, mod func(*
 	}
 	_ = logs
 	return r, private
+}
+
+// waitEvent waits for the load to announce how it ended: the state flips just before the event is sent.
+func (r *initRig) waitEvent(t *testing.T, name string) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(2 * time.Millisecond) {
+		if _, ok := r.events.last(name); ok {
+			return
+		}
+	}
+	t.Fatalf("no %s event", name)
 }
 
 func (r *initRig) waitStatus(t *testing.T, want ...string) InitState {
@@ -456,13 +486,27 @@ func TestARestartMidLoadResumesFromTheCheckpoint(t *testing.T) {
 	if st := r.p.InitState(); st.Status != InitStopped || st.Rows != rows || st.Month != 5 || st.ElapsedMs != 4000 {
 		t.Fatalf("state after a restart = %+v: a load with no process is a stopped one", st)
 	}
+	// The tables hold what those five months wrote, as a database would.
+	errCut := errors.New("cut")
+	cfg := history.Config{Seed: 77, SimStart: time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)}
+	tiny(&cfg)
+	_, err := history.Run(context.Background(), history.Options{Config: cfg, Sink: r.sink, OnMonth: func(_ context.Context, months int, _ int64) error {
+		if months == 5 {
+			return errCut
+		}
+		return nil
+	}})
+	if !errors.Is(err, errCut) {
+		t.Fatal(err)
+	}
+	_, before := r.sink.written()
 	r.now = time.Date(2026, 12, 6, 9, 0, 0, 0, time.UTC) // a day later: the start date does not move
 	if err := r.p.StartInit(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	st := r.waitStatus(t, InitDone)
-	_, written := r.sink.written()
-	if int64(written) != pl.Total-rows {
+	_, after := r.sink.written()
+	if written := after - before; int64(written) != pl.Total-rows {
 		t.Fatalf("a resumed load wrote %d rows, want the %d after the checkpoint", written, pl.Total-rows)
 	}
 	if st.Rows != pl.Total || st.From != "2025-12-04" || st.To != "2026-12-03" || st.ElapsedMs < 4000 {
@@ -523,6 +567,7 @@ func TestAFailedLoadSaysOnlyAFixedSentenceAndCanBeResumed(t *testing.T) {
 	if st.Message != InitFailedMessage {
 		t.Fatalf("message = %q", st.Message)
 	}
+	r.waitEvent(t, EventInitFailed)
 	e, ok := r.events.last(EventInitFailed)
 	if !ok || e.State.Message != InitFailedMessage || e.State.Status != InitFailed {
 		t.Fatalf("event = %+v", e)
@@ -703,4 +748,35 @@ func TestAStopThatCameBeforeTheLoadWasInstalledStillEndsIt(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestALoadThatEndsShortOfRowsFailsClosedAndTheCauseStaysPrivate(t *testing.T) {
+	r, private := newInitRig(t, "g1", nil, func(s *loadSink) { s.drop = history.PatientIDBase + 3 })
+	if err := r.p.StartInit(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	st := r.waitStatus(t, InitFailed, InitDone)
+	if st.Status != InitFailed || st.Message != InitFailedMessage {
+		t.Fatalf("a load short of rows ended %+v, want failed with the fixed message", st)
+	}
+	rec, _ := r.state.InitRecord(context.Background())
+	if rec.Status == simstate.InitDone || rec.Months != 0 {
+		t.Fatalf("the claim = %+v, want it unfinished and back at month 0", rec)
+	}
+	r.waitEvent(t, EventInitFailed) // the cause is logged before the event
+	if !strings.Contains(private.String(), "short of rows") || !strings.Contains(private.String(), "patients") {
+		t.Errorf("the process log lacks the cause: %q", private.String())
+	}
+	r.waitEvent(t, EventInitFailed)
+	if e, _ := r.events.last(EventInitFailed); strings.Contains(e.State.Message, "patients") {
+		t.Errorf("failed event = %+v", e)
+	}
+	// The gap is gone (the clash cleared): pressing again starts over and reaches done.
+	r.sink.mu.Lock()
+	r.sink.drop = 0
+	r.sink.mu.Unlock()
+	if err := r.p.StartInit(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	r.waitStatus(t, InitDone)
 }

@@ -2,6 +2,7 @@ package history
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -55,6 +56,10 @@ func Count(cfg Config) (Plan, error) {
 		pl.Visits += int64(len(m.Visits))
 	}
 }
+
+// ErrShortfall is the error of a load that finished writing and found fewer rows in the tables
+// than the plan has. INSERT IGNORE skips a row without saying so, so the end of a load counts.
+var ErrShortfall = errors.New("the history is short of rows")
 
 // Options say how Run goes about a load.
 type Options struct {
@@ -145,6 +150,18 @@ func Run(ctx context.Context, o Options) (Plan, error) {
 			}
 		}
 		report(Progress{Phase: PhaseLoading, Rows: rows, Total: pl.Total, Month: i + 1, Months: months})
+	}
+	// Nothing says a row was skipped, so count: a load, a resumed one too, ends only when every table
+	// holds every row of the plan. (A month in flight at a stop is written again whole, so a resume
+	// is held to the same total as a first run.)
+	got, err := o.Sink.CountRows(ctx, pl.Patients, pl.Appointments, pl.Visits)
+	if err != nil {
+		return pl, err
+	}
+	want := RowCounts{pl.Patients, pl.Appointments, pl.Visits}
+	if got != want {
+		return pl, fmt.Errorf("%w: patients %d of %d, appointments %d of %d, visits %d of %d", ErrShortfall,
+			got.Patients, want.Patients, got.Appointments, want.Appointments, got.Visits, want.Visits)
 	}
 	return pl, nil
 }

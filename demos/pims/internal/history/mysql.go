@@ -107,6 +107,22 @@ func (s *MySQL) WriteVisits(ctx context.Context, rows []Visit) error {
 	})
 }
 
+// CountRows implements Sink.
+func (s *MySQL) CountRows(ctx context.Context, patients, appointments, visits int64) (RowCounts, error) {
+	var c RowCounts
+	for _, t := range []struct {
+		table string
+		base  int64
+		n     int64
+		into  *int64
+	}{{"patients", PatientIDBase, patients, &c.Patients}, {"appointments", AppointmentIDBase, appointments, &c.Appointments}, {"visits", VisitIDBase, visits, &c.Visits}} {
+		if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+t.table+" WHERE id > ? AND id <= ?", t.base, t.base+t.n).Scan(t.into); err != nil {
+			return c, fmt.Errorf("count the rows of %s: %w", t.table, err)
+		}
+	}
+	return c, nil
+}
+
 // Earliest implements Sink.
 func (s *MySQL) Earliest(ctx context.Context) (time.Time, error) {
 	var a, v sql.NullTime

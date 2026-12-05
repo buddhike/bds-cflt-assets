@@ -49,7 +49,10 @@ func (s *countingSink) WriteVisits(ctx context.Context, r []history.Visit) error
 	return s.wait(ctx)
 }
 func (s *countingSink) ReserveIDs(context.Context, int64, int64, int64) error { return nil }
-func (s *countingSink) Earliest(context.Context) (time.Time, error)           { return time.Time{}, nil }
+func (s *countingSink) CountRows(_ context.Context, p, a, v int64) (history.RowCounts, error) {
+	return history.RowCounts{Patients: p, Appointments: a, Visits: v}, nil
+}
+func (s *countingSink) Earliest(context.Context) (time.Time, error) { return time.Time{}, nil }
 
 // initRig is a rig after setup whose history sink waits for gate, if there is one.
 func initRig(t *testing.T, gate chan struct{}) (*rig, *simstate.Memory, *http.Client, *countingSink) {

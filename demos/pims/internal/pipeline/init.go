@@ -486,6 +486,12 @@ func (p *Pipeline) loadHistory(ctx context.Context, run *initRun, store simstate
 	default:
 		final.Status = simstate.InitStopped
 		failed = ctx.Err() == nil
+		if errors.Is(err, history.ErrShortfall) {
+			// Every month was written and the tables are still short. A press that resumed from the
+			// last month would only count again; starting over rewrites the lot, which fills a gap
+			// a transient failure left and changes nothing else.
+			final.Months, final.Rows = 0, 0
+		}
 	}
 	p.mu.Lock()
 	p.init.run = nil
@@ -526,6 +532,8 @@ func (p *Pipeline) logInitFailure(err error, months int) {
 		attrs = append(attrs, "mysql_error", me.Number)
 	case errors.Is(err, errInitClaimLost), errors.Is(err, errInitClaimUnwritten):
 		attrs = append(attrs, "reason", err.Error())
+	case errors.Is(err, history.ErrShortfall):
+		attrs = append(attrs, "reason", history.ErrShortfall.Error()) // the counts are in the process log
 	}
 	p.log.Error("Loading the history failed", attrs...)
 	// The cause stays in the process log.

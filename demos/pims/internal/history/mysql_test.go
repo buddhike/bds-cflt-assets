@@ -96,6 +96,9 @@ func TestMySQLSinkWritesTheWholeHistoryOnceAndOnlyOnce(t *testing.T) {
 			t.Errorf("load %d: %d visits, want %d", pass+1, got, pl.Visits)
 		}
 	}
+	if got, err := sink.CountRows(ctx, want.Patients, want.Appointments, want.Visits); err != nil || got != (RowCounts{want.Patients, want.Appointments, want.Visits}) {
+		t.Errorf("CountRows = %+v (%v), want the plan's rows", got, err)
+	}
 	if consoleID <= PatientIDBase+want.Patients {
 		t.Errorf("a patient written during the load got id %d, inside the history's ids (up to %d)", consoleID, PatientIDBase+want.Patients)
 	}

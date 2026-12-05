@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -730,6 +731,8 @@ type memorySink struct {
 	reserved  [3]int64
 	cancel    func()
 	cancelAt  int
+	// dropPatient is the id of a patient the sink skips.
+	dropPatient int64
 }
 
 func newMemorySink() *memorySink {
@@ -760,6 +763,9 @@ func (s *memorySink) WritePatients(_ context.Context, rows []Patient) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, r := range rows {
+		if r.ID == s.dropPatient {
+			continue // as INSERT IGNORE skips a row that clashes, without a word
+		}
 		if _, ok := s.patients[r.ID]; !ok {
 			s.patients[r.ID] = r
 		}
@@ -794,6 +800,28 @@ func (s *memorySink) ReserveIDs(_ context.Context, p, a, v int64) error {
 	defer s.mu.Unlock()
 	s.reserved = [3]int64{p, a, v}
 	return nil
+}
+
+func (s *memorySink) CountRows(_ context.Context, p, a, v int64) (RowCounts, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var c RowCounts
+	for id := range s.patients {
+		if id > PatientIDBase && id <= PatientIDBase+p {
+			c.Patients++
+		}
+	}
+	for id := range s.appts {
+		if id > AppointmentIDBase && id <= AppointmentIDBase+a {
+			c.Appointments++
+		}
+	}
+	for id := range s.visits {
+		if id > VisitIDBase && id <= VisitIDBase+v {
+			c.Visits++
+		}
+	}
+	return c, nil
 }
 
 func (s *memorySink) Earliest(context.Context) (time.Time, error) { return s.earliest, nil }
@@ -944,5 +972,23 @@ func TestCountMatchesTheGenerator(t *testing.T) {
 	}
 	if pl.Patients != p || pl.Appointments != a || pl.Visits != v || pl.Total != p+a+v || len(pl.BadDays) != 5 {
 		t.Errorf("count %+v, generated %d %d %d", pl, p, a, v)
+	}
+}
+
+func TestRunFailsWhenARowWasSkippedWithoutAnError(t *testing.T) {
+	cfg := small(3)
+	sink := newMemorySink()
+	sink.dropPatient = PatientIDBase + 7 // a collision INSERT IGNORE would not report
+	pl, err := Run(context.Background(), Options{Config: cfg, Sink: sink})
+	if !errors.Is(err, ErrShortfall) {
+		t.Fatalf("err = %v, want ErrShortfall", err)
+	}
+	if want := fmt.Sprintf("patients %d of %d", pl.Patients-1, pl.Patients); !strings.Contains(err.Error(), want) {
+		t.Errorf("err = %q, want it to say %q", err, want)
+	}
+	// With the clash gone, a second run over the same sink fills the gap and succeeds.
+	sink.dropPatient = 0
+	if _, err := Run(context.Background(), Options{Config: cfg, Sink: sink}); err != nil {
+		t.Fatalf("second run: %v", err)
 	}
 }
