@@ -225,7 +225,8 @@ func (g *generator) appointmentType(department string) string {
 }
 
 // confirmRate is the share of reminded patients who answer yes. An appointment booked for
-// later the same day gives its patient little time, so about 78 in 100 confirm overall.
+// later the same day gives its patient little time, so 0.80 gives 77 to 78 in 100 confirmed
+// overall (0.773 in TestConfirmationRateIsAboutSeventyEightPercent).
 const confirmRate = 0.80
 
 // maxAnswerTime is the longest a patient takes to answer a reminder, and the answer always

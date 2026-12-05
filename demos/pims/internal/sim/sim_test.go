@@ -642,7 +642,8 @@ func validType(s string) bool {
 	return false
 }
 
-// About 78 in 100 patients who are reminded confirm, counted over the appointments that have
+// About 78 in 100 patients who are reminded confirm (confirmRate is 0.80, and 0.773 is what
+// the run below gives, so the bounds are 0.75 to 0.81), counted over the appointments that have
 // been settled one way or the other: reminded, and no longer open to confirmation (seen, or
 // missed). The ones cancelled by the patient are left out, as they are no answer.
 func TestConfirmationRateIsAboutSeventyEightPercent(t *testing.T) {
