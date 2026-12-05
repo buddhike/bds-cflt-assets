@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"pims/internal/anomaly"
 	"pims/internal/latency"
 	"pims/internal/logging"
 	"pims/internal/pipeline"
@@ -48,6 +49,10 @@ type State struct {
 	Init pipeline.InitState `json:"init"`
 	// Providers are who the console can book appointments with.
 	Providers []sim.Provider `json:"providers"`
+	// Scenario is where the "Normal day?" scenario is, one for the whole instance, and Anomaly the
+	// latest check of it (null before the first).
+	Scenario pipeline.ScenarioState `json:"scenario"`
+	Anomaly  *anomaly.Report        `json:"anomaly"`
 }
 
 // Service is the server's backend: the pipeline plus what the UI shows of it.
@@ -105,6 +110,13 @@ func New(cfg Config, base slog.Handler, mkDeps func(*slog.Logger) (pipeline.Deps
 	}
 	s.pipe = pipeline.New(deps, s.log, func(st pipeline.StepState) { s.hub.publish(eventStep, st) }, s.onLatency)
 	s.pipe.SetInitHook(func(e pipeline.InitEvent) { s.hub.publish(e.Name, e.State) })
+	s.pipe.SetScenarioHook(func(e pipeline.ScenarioEvent) {
+		if e.Name == pipeline.EventAnomalyResult && e.Report != nil {
+			s.hub.publish(e.Name, e.Report)
+			return
+		}
+		s.hub.publish(e.Name, e.State)
+	})
 	return s, nil
 }
 
@@ -201,6 +213,7 @@ func (s *Service) publishSimStats(ctx context.Context) {
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
 	var last sim.Stats
+	var lastScn pipeline.ScenarioState
 	for {
 		select {
 		case <-ctx.Done():
@@ -209,6 +222,18 @@ func (s *Service) publishSimStats(ctx context.Context) {
 			if st := s.pipe.SimStats(); !reflect.DeepEqual(st, last) {
 				s.hub.publish(eventSim, st)
 				last = st
+			}
+			// The scenario's clock moves every second while it plays; a browser may also carry it on
+			// by itself from serverTime and speed, so this is for the ones that do not.
+			if st := s.pipe.ScenarioState(); st.Running || lastScn.Running {
+				cmp, prev := st, lastScn
+				cmp.ServerTime, prev.ServerTime = time.Time{}, time.Time{}
+				if !reflect.DeepEqual(cmp, prev) {
+					s.hub.publish(pipeline.EventScenario, st)
+				}
+				lastScn = st
+			} else {
+				lastScn = st
 			}
 		}
 	}
@@ -282,6 +307,8 @@ func (s *Service) State() State {
 	st.Query = s.pipe.QueryInfo()
 	st.Init = s.pipe.InitState()
 	st.Providers = sim.Providers()
+	st.Scenario = s.pipe.ScenarioState()
+	st.Anomaly = s.pipe.AnomalyReport()
 	return st
 }
 
@@ -304,6 +331,34 @@ func (s *Service) StartInit() error {
 		return err
 	}
 	return s.pipe.StartInit(ctx)
+}
+
+// StartScenario starts the "Normal day?" scenario, for everyone, and says what it is playing. A press
+// while one plays gets pipeline.ErrScenarioRunning (409): the loser joins the run.
+func (s *Service) StartScenario(fail bool, speed float64) (pipeline.ScenarioState, error) {
+	ctx, err := s.context()
+	if err != nil {
+		return pipeline.ScenarioState{}, err
+	}
+	return s.pipe.StartScenario(ctx, fail, speed)
+}
+
+// SetScenarioFail turns the scenario's reminder failure at 08:00 on or off, until 08:00 on its clock.
+func (s *Service) SetScenarioFail(fail bool) (pipeline.ScenarioState, error) {
+	ctx, err := s.context()
+	if err != nil {
+		return pipeline.ScenarioState{}, err
+	}
+	return s.pipe.SetScenarioFail(ctx, fail)
+}
+
+// CheckAnomaly returns a check of the scenario's day: the cached one if it is a few seconds old.
+func (s *Service) CheckAnomaly() (anomaly.Report, error) {
+	ctx, err := s.context()
+	if err != nil {
+		return anomaly.Report{}, err
+	}
+	return s.pipe.CheckAnomaly(ctx)
 }
 
 // SetRate changes the simulator's event rate.

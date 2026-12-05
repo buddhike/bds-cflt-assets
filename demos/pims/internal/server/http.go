@@ -45,6 +45,10 @@ func (s *Service) Handler(assets fs.FS) http.Handler {
 	mux.HandleFunc("POST /api/simulation/rate", s.handleRate(s.SetRate))
 	mux.HandleFunc("POST /api/simulation/stop", s.handleStop)
 	mux.HandleFunc("POST /api/init", s.handleInit)
+	mux.HandleFunc("POST /api/scenario/start", s.handleScenarioStart)
+	mux.HandleFunc("POST /api/scenario/fail", s.handleScenarioFail)
+	mux.HandleFunc("POST /api/scenario/stop", s.handleStop) // the one stop: it ends the scenario too
+	mux.HandleFunc("POST /api/anomaly/check", s.handleAnomalyCheck)
 	mux.HandleFunc("POST /api/query", s.handleQuery)
 	s.registerConsole(mux)
 	// An unknown API path is an error, not the app's page: a mistyped endpoint should not
@@ -254,7 +258,11 @@ func statusFor(err error) int {
 		return http.StatusConflict
 	case errors.Is(err, pipeline.ErrInitialised), errors.Is(err, pipeline.ErrInitRunning), errors.Is(err, pipeline.ErrInitNotReady), errors.Is(err, pipeline.ErrSimulationRunning), errors.Is(err, pipeline.ErrInitUnfinished):
 		return http.StatusConflict
-	case errors.Is(err, pipeline.ErrInitStateUnavailable), errors.Is(err, pipeline.ErrInitDatabase):
+	case errors.Is(err, pipeline.ErrScenarioRunning), errors.Is(err, pipeline.ErrScenarioActive), errors.Is(err, pipeline.ErrScenarioSimulating),
+		errors.Is(err, pipeline.ErrScenarioNoHistory), errors.Is(err, pipeline.ErrNoScenario), errors.Is(err, sim.ErrScenarioTooLate), errors.Is(err, sim.ErrScenarioNoRoom):
+		return http.StatusConflict
+	case errors.Is(err, pipeline.ErrInitStateUnavailable), errors.Is(err, pipeline.ErrInitDatabase),
+		errors.Is(err, pipeline.ErrScenarioStateUnavailable), errors.Is(err, pipeline.ErrScenarioDatabase), errors.Is(err, pipeline.ErrScenarioUnavailable):
 		return http.StatusServiceUnavailable
 	case errors.Is(err, pipeline.ErrBusy), errors.Is(err, pipeline.ErrQueryBusy), errors.Is(err, sim.ErrAlreadyRunning), errors.Is(err, pipeline.ErrStartCancelled):
 		// ErrAlreadyRunning is what a start meets while setup's one-shot seed holds the
@@ -323,6 +331,52 @@ func (s *Service) handleInit(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusAccepted, s.pipe.InitState())
+}
+
+// handleScenarioStart starts the scenario: a person's press of Start Tuesday. It answers 200 with the
+// state of the run it started, 409 when one is already playing (the one run is everybody's: the
+// answer says so) or when the history or the simulator forbids it, and 503 when the claim could not be
+// recorded. Opening the page never calls it.
+func (s *Service) handleScenarioStart(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Fail  bool    `json:"fail"`
+		Speed float64 `json:"speed"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	st, err := s.StartScenario(body.Fail, body.Speed)
+	if err != nil {
+		writeError(w, statusFor(err), err)
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Service) handleScenarioFail(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Fail bool `json:"fail"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	st, err := s.SetScenarioFail(body.Fail)
+	if err != nil {
+		writeError(w, statusFor(err), err)
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+// handleAnomalyCheck answers a "Check now": the cached result if it is under a few seconds old, a
+// fresh one otherwise. 409 when no scenario runs, or the DuckDB page's query is running.
+func (s *Service) handleAnomalyCheck(w http.ResponseWriter, _ *http.Request) {
+	rep, err := s.CheckAnomaly()
+	if err != nil {
+		writeError(w, statusFor(err), err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
 }
 
 func (s *Service) handleResources(w http.ResponseWriter, _ *http.Request) {

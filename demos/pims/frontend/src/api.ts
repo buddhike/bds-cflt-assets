@@ -179,6 +179,124 @@ export interface InitState {
   message?: string;
 }
 
+/**
+ * Where the "Normal day?" scenario is (server.State.Scenario, pipeline.ScenarioState). There is one
+ * scenario per instance, not one per viewer: everybody sees the same run, and a start while one plays
+ * is answered 409 with `already running`. Times are the scenario's clock (UTC), never the wall clock,
+ * except `serverTime` and `startedAt`, which are wall time: a page can carry `clock` on between events as
+ * `clock + (now - serverTime) * speed` minutes.
+ */
+export interface ScenarioState {
+  status: 'idle' | 'running' | 'stopped' | 'finished' | 'failed';
+  running: boolean;
+  /** Start Tuesday would be accepted now; when not, `reason` says why in a sentence. */
+  available: boolean;
+  reason?: string;
+  /** The Tuesday played, like 2026-12-08 (empty while idle). */
+  day: string;
+  /** The scenario's clock, from 07:30 on `day`; it stops where a run ended. */
+  clock: string;
+  /** Scenario minutes per minute of wall time. */
+  speed: number;
+  /** The failure toggle, and whether it is locked (the clock has reached 08:00). */
+  fail: boolean;
+  locked: boolean;
+  /** 08:00 on `day`, when the demo practice's same-day reminders would go out. */
+  failAt?: string;
+  startedAt?: string;
+  serverTime: string;
+  appointments: number;
+  demoAppointments: number;
+  reminders: number;
+  confirmations: number;
+  suppressed: number;
+  conflicts: number;
+  errors: number;
+  checkEverySeconds: number;
+  /** A fixed sentence for a run that failed. */
+  message?: string;
+}
+
+export interface AnomalyBlock {
+  start: string;
+  appointments: number;
+  confirmed: number;
+  rate: number;
+  /** Median rate of the same half hour over the prior weeks, as of the same time of day; null if too few. */
+  baseline: number | null;
+  baselineDays: number;
+  upcoming: boolean;
+  watched: boolean;
+  flagged: boolean;
+}
+
+export interface AtRiskPatient {
+  name: string;
+  phone: string;
+  scheduledAt: string;
+  provider: string;
+}
+
+export interface AnomalyAlert {
+  rate: number;
+  baseline: number;
+  blocks: string[];
+  appointments: number;
+  confirmed: number;
+  unconfirmed: number;
+  /** How many more than a normal day would have. */
+  excess: number;
+  /** "Confirmation rate 32% vs 78% normal; 19 patients at risk for the 9:00 and 9:30 blocks" */
+  message: string;
+  patients: AtRiskPatient[];
+  truncated?: boolean;
+}
+
+export interface AnomalyPractice {
+  id: number;
+  name: string;
+  appointments: number;
+  confirmed: number;
+  rate: number | null;
+  baseline: number | null;
+  flagged: boolean;
+  blocks: AnomalyBlock[];
+  alert: AnomalyAlert | null;
+}
+
+/** One check (anomaly.Report), from `POST /api/anomaly/check`, `AppState.anomaly` or the `anomaly:result` event. */
+export interface AnomalyReport {
+  /** `waiting`: today's rows are not in the tables yet. `error`: the check could not run, `message` says so. */
+  status: 'ok' | 'waiting' | 'error';
+  message?: string;
+  /** Wall time of the check; the scenario's clock then; and the clock the data is read as of. */
+  checkedAt: string;
+  clock: string;
+  asOf: string;
+  lagMinutes: number;
+  /** About Tableflow's commit lag and what time the check reads as of. */
+  freshness: string;
+  day: string;
+  threshold: number;
+  minBlock: number;
+  baselineWeeks: number;
+  horizonMinutes: number;
+  practices: AnomalyPractice[];
+  flagged: number;
+  failureBeganAt?: string;
+  sinceFailureMinutes?: number;
+  contrast: {
+    liveFlaggedAt: string | null;
+    liveAsOf: string | null;
+    hourlyNextAt: string;
+    hourlyFlaggedAt: string | null;
+    gapMinutes: number | null;
+  };
+  /** The check's SQL with {appointments}, {patients} and {practices} for the tables: for `pims:set-query`. */
+  sql: string;
+  elapsedMs: number;
+}
+
 export interface AppState {
   awsRegion: string;
   /**
@@ -196,6 +314,9 @@ export interface AppState {
   init: InitState;
   /** Who the console can book appointments with. */
   providers: Provider[];
+  scenario: ScenarioState;
+  /** The latest check of the scenario, null before the first. */
+  anomaly: AnomalyReport | null;
 }
 
 async function http<T>(method: string, path: string, body?: unknown): Promise<T> {
@@ -226,6 +347,14 @@ export const api = {
   stopSimulation: async () => { await http('POST', '/api/simulation/stop'); },
   /** Starts loading the history, once. Answers 409 with a sentence if it was already loaded or is loading. */
   initialise: () => http<InitState>('POST', '/api/init'),
+  /** Starts the scenario, for everyone. A start while one plays is answered 409 `already running`. */
+  startScenario: (fail: boolean, speed?: number) => http<ScenarioState>('POST', '/api/scenario/start', speed === undefined ? {fail} : {fail, speed}),
+  /** Turns the failure at 08:00 on or off, until 08:00 on the scenario's clock (409 after). */
+  setScenarioFail: (fail: boolean) => http<ScenarioState>('POST', '/api/scenario/fail', {fail}),
+  /** The one stop: it ends the scenario and the simulator for everyone. */
+  stopScenario: async () => { await http('POST', '/api/scenario/stop'); },
+  /** The cached check if it is under 5 seconds old, else a fresh one. 409 when no scenario plays. */
+  checkAnomaly: () => http<AnomalyReport>('POST', '/api/anomaly/check'),
   runQuery: (sql: string) => http<QueryResult>('POST', '/api/query', {sql}),
   resources: () => http<Resource[]>('GET', '/api/resources'),
 };
@@ -281,6 +410,10 @@ export const events = {
     const offs = ['init:progress', 'init:done', 'init:failed'].map((name) => subscribe(name, fn));
     return () => offs.forEach((off) => off());
   },
+  /** The scenario's state: on every change, and once a second while it plays. */
+  onScenario: (fn: (s: ScenarioState) => void) => subscribe('scenario', fn),
+  /** The server's check loop and every "Check now" push their result here. */
+  onAnomaly: (fn: (r: AnomalyReport) => void) => subscribe('anomaly:result', fn),
   onSetupDone: (fn: (r: {error: string}) => void) => subscribe('setup:done', fn),
   /** Called when the event stream reconnects after a break. */
   onReconnect: (fn: () => void) => {

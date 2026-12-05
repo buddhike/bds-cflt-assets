@@ -64,6 +64,10 @@ func TestNoAWSErrorTextReachesAClientOrTheLogPanel(t *testing.T) {
 	deps := fakeDeps(nil)
 	svc, err := New(testConfig(t), slog.NewTextHandler(process, nil), func(l *slog.Logger) (pipeline.Deps, error) {
 		deps.SimState = &simstate.Dynamo{API: deniedAPI{}, Table: "pims-abc123-state", Log: logging.ProcessOnly(l)}
+		// A store the scenario can play on, so its start reaches the state table.
+		deps.PrepareDB = func(context.Context, compose.MySQLSecrets) (pipeline.Database, error) {
+			return pipeline.Database{Store: &scnStore{}, History: &countingSink{}, Closer: closer{}}, nil
+		}
 		return deps, nil
 	})
 	if err != nil {
@@ -77,7 +81,15 @@ func TestNoAWSErrorTextReachesAClientOrTheLogPanel(t *testing.T) {
 	c := r.signedIn(t)
 
 	checks := map[string]string{}
-	res, body := do(t, c, "POST", srv.URL+"/api/simulation/start", `{"rate":2}`, post)
+	res, body := do(t, c, "POST", srv.URL+"/api/scenario/start", `{"fail":true}`, post)
+	checks["scenario start"] = body
+	if res.StatusCode != http.StatusServiceUnavailable || !strings.Contains(body, "not started") {
+		t.Errorf("scenario start: %d %s, want 503 and a fixed sentence the page can show", res.StatusCode, body)
+	}
+	_, checks["scenario stop"] = do(t, c, "POST", srv.URL+"/api/scenario/stop", "", post)
+	_, checks["scenario toggle"] = do(t, c, "POST", srv.URL+"/api/scenario/fail", `{"fail":true}`, post)
+	_, checks["anomaly check"] = do(t, c, "POST", srv.URL+"/api/anomaly/check", "", post)
+	res, body = do(t, c, "POST", srv.URL+"/api/simulation/start", `{"rate":2}`, post)
 	checks["start"] = body
 	if res.StatusCode != http.StatusServiceUnavailable || !strings.Contains(body, "not started") {
 		t.Errorf("start: %d %s, want 503 and a fixed sentence the page can show", res.StatusCode, body)

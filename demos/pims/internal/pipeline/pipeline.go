@@ -146,6 +146,8 @@ type Deps struct {
 	SimState simstate.Store
 	// Now is the clock the Initialise step takes the simulator's start date from; time.Now when nil.
 	Now func() time.Time
+	// Wall is the wall clock that paces the "Normal day?" scenario's own clock; time.Now when nil. Tests move it.
+	Wall func() time.Time
 	// HistoryScale lets a test make the history smaller. It is nil in the server.
 	HistoryScale func(*history.Config)
 	// PrivateLog receives what must stay out of the activity log (the cause of a failed load).
@@ -194,6 +196,11 @@ type Pipeline struct {
 	sink       history.Sink
 	generation string
 	seedValue  uint64
+
+	// The "Normal day?" scenario (scenario.go). Guarded by mu.
+	scn        *scnRun
+	store      sim.Store
+	onScenario func(ScenarioEvent)
 }
 
 // New returns a Pipeline. onStep and onLatency are called from background
@@ -396,7 +403,7 @@ func (p *Pipeline) attachStore(db Database) error {
 		seed = uint64(time.Now().UnixNano())
 	}
 	p.sim = sim.New(db.Store, p.log, seed)
-	p.sink, p.seedValue = db.History, seed
+	p.sink, p.seedValue, p.store = db.History, seed, db.Store
 	// Setup starts nothing, so the rate the Simulate page opens at is the default, not the
 	// simulator's own zero value. A start sets its own.
 	p.sim.SetRate(DefaultRate)
@@ -512,6 +519,9 @@ func (p *Pipeline) StartSimulation(ctx context.Context, rate float64) (bool, err
 	}
 	if p.initActive() {
 		return false, ErrInitRunning
+	}
+	if p.scenarioActive() {
+		return false, ErrScenarioActive
 	}
 	// The claim is made on a context a stop can cancel, and detached from the request's: the
 	// engine outlives the request, and a start that is waiting must not outlive a stop. (A stop
@@ -653,6 +663,9 @@ func (p *Pipeline) StopSimulation() (bool, error) {
 	if p.stopInit(initStopWait) {
 		was = true
 	}
+	// The scenario is a simulation too, and the Stop button and the control hook stop it for everyone.
+	scnWas, scnErr := p.stopScenario(scenarioStopWait)
+	was = was || scnWas
 	s.Stop() // cancels a load in progress, and stops a running engine
 	if p.lockSim(stopLockWait) {
 		defer p.simMu.Unlock()
@@ -664,11 +677,18 @@ func (p *Pipeline) StopSimulation() (bool, error) {
 		if p.stopInit(initStopWait) {
 			was = true
 		}
+		// A scenario whose start had not installed it when the first look was made is in by now.
+		if w, err := p.stopScenario(scenarioStopWait); w {
+			was, scnErr = true, errors.Join(scnErr, err)
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
 	defer cancel()
 	if err := p.deps.SimState.Release(ctx); err != nil {
 		p.log.Warn("The simulation state table did not take the stop")
+		return was, ErrStateNotRecorded
+	}
+	if scnErr != nil {
 		return was, ErrStateNotRecorded
 	}
 	return was, nil
@@ -732,6 +752,11 @@ func (p *Pipeline) queryOutputs() (*terraform.Outputs, error) {
 func (p *Pipeline) QueryInfo() QueryInfo {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.QueryInfoLocked()
+}
+
+// QueryInfoLocked is QueryInfo for a caller that holds p.mu.
+func (p *Pipeline) QueryInfoLocked() QueryInfo {
 	out, err := p.queryOutputs()
 	if err != nil || !out.TableflowEnabled {
 		return QueryInfo{}
@@ -777,6 +802,7 @@ func (p *Pipeline) DisableTableflow(ctx context.Context) error {
 func (p *Pipeline) shutdownLocal() {
 	p.stopLatencyMonitor()
 	p.stopInit(initStopWait)
+	_, _ = p.stopScenario(scenarioStopWait)
 	p.mu.Lock()
 	s, closer := p.sim, p.dbCloser
 	p.sim, p.dbCloser = nil, nil

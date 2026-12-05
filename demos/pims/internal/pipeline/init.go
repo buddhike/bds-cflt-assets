@@ -281,6 +281,8 @@ func (p *Pipeline) StartInit(ctx context.Context) error {
 		return ErrInitNotReady
 	case s.Stats().Running:
 		return ErrSimulationRunning
+	case p.scenarioActive():
+		return ErrScenarioActive
 	}
 	// The claim is made on a context a stop can cancel.
 	cctx, abandon := context.WithCancel(context.WithoutCancel(ctx))
