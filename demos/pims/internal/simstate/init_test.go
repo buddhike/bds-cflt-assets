@@ -62,8 +62,9 @@ func (f *itemTable) UpdateItem(_ context.Context, in *dynamodb.UpdateItemInput, 
 		return v.Value
 	}
 	switch c := *in.ConditionExpression; c {
-	case "attribute_not_exists(#s)":
-		if in.ExpressionAttributeNames["#s"] != "init_status" || str("init_status") != "\x00absent" {
+	case "attribute_not_exists(#s) OR #s = :none":
+		if in.ExpressionAttributeNames["#s"] != "init_status" || in.ExpressionAttributeValues[":none"].(*types.AttributeValueMemberS).Value != "" ||
+			(str("init_status") != "\x00absent" && str("init_status") != "") {
 			return nil, &types.ConditionalCheckFailedException{}
 		}
 	case "#s = :es AND #g = :eg AND (attribute_not_exists(#rn) OR #rn = :er)":
@@ -294,4 +295,27 @@ func TestARecordFromBeforeTheRunFieldIsOwnedByTheEmptyName(t *testing.T) {
 	if won, err := d.SetInit(ctx, loading, next); !won || err != nil {
 		t.Fatalf("a press over a record with no run = %v %v", won, err)
 	}
+}
+
+// A claim given back before its load began is written as the zero record, and the next press claims again.
+func TestAClaimGivenBackToNoneCanBeClaimedAgain(t *testing.T) {
+	d, f := newItemDynamo()
+	ctx := context.Background()
+	if won, err := d.SetInit(ctx, InitRecord{}, loading); !won || err != nil {
+		t.Fatalf("claim: %v %v", won, err)
+	}
+	if won, err := d.SetInit(ctx, loading, InitRecord{}); !won || err != nil {
+		t.Fatalf("give back: %v %v", won, err)
+	}
+	if r, err := d.InitRecord(ctx); err != nil || r.Status != "" || r.Usable("task-1") {
+		t.Fatalf("after the give-back: %+v, %v, want none", r, err)
+	}
+	if won, err := d.SetInit(ctx, InitRecord{}, loading); !won || err != nil {
+		t.Fatalf("a claim over a given-back one: %v %v", won, err)
+	}
+	// A real claim still excludes a second one that expects none.
+	if won, _ := d.SetInit(ctx, InitRecord{}, loading); won {
+		t.Fatal("two claims won")
+	}
+	_ = f
 }

@@ -140,7 +140,10 @@ func (d *Dynamo) SetInit(ctx context.Context, expect, next InitRecord) (bool, er
 		},
 	}
 	if expect.Status == "" {
-		in.ConditionExpression = aws.String("attribute_not_exists(#s)")
+		// None is an item without the attribute, or one a release wrote back as the empty status: a claim
+		// that was given back before its load began is as good as never made.
+		in.ConditionExpression = aws.String("attribute_not_exists(#s) OR #s = :none")
+		in.ExpressionAttributeValues[":none"] = &types.AttributeValueMemberS{Value: ""}
 	} else {
 		// A record with no init_run (from before the field) is owned by the empty name.
 		in.ConditionExpression = aws.String("#s = :es AND #g = :eg AND (attribute_not_exists(#rn) OR #rn = :er)")
