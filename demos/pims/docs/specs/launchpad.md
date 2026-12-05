@@ -283,6 +283,33 @@ attributes that begin `init_`. It adds no table, no call and no permission.
   Stop button and the control hook's `SetSimulatorState Stopped`) ends a load, as it ends a simulation.
 * **Not a simulation.** It never touches `running`.
 
+### The scenario claim
+
+The "Normal day?" scenario (see [design.md](design.md#normal-day)) keeps its claim in the same item,
+in attributes that begin `scn_`. It adds no table, no call and no permission: the same `GetItem` and
+`UpdateItem`, so the role and the contract test are unchanged.
+
+| Attribute | Holds |
+|---|---|
+| `scn_status` | `running` or `stopped`. Absent means never run. |
+| `scn_gen` | The ECS task id whose MySQL holds the scenario's rows. Another task's record counts as none. |
+| `scn_run` | The name of the run that owns the claim, new at each start. Every write is conditional on it. |
+| `scn_day` | The Tuesday played, kept when it ends, so the next run plays the following one. |
+| `scn_fail`, `scn_speed`, `scn_started_ms` | The failure toggle, the clock's speed, and the wall time the clock started at 07:30. |
+
+* **Claim first.** `SetScenario` is a conditional `UpdateItem` on `scn_status` absent, or on the status,
+  generation and run that were read: of two presses one wins and the loser is told (`409`). A record that
+  says `running` with no run in this process is stale (the task ended, or a reply was lost) and is taken
+  over, as the simulator's is.
+* **Stopped everywhere.** The Stop button and the control hook's `SetSimulatorState Stopped` end the
+  scenario as they end a simulation or a load, and record `stopped`. If that cannot be recorded they say
+  so (`500` from the hook). `POST /shutdown` and `Close` stop it too.
+* **Not set by Launchpad.** No hook starts it. It never touches `running` or `init_*`.
+* **No AWS text.** As for the others: `simstate.ErrUnavailable`, then `ErrScenarioStateUnavailable` (`503`,
+  "the scenario was not started: the simulation state table could not be reached").
+* **No new setting.** It needs no environment variable, output or permission; `contract_test.go` is
+  unchanged. The check's queries run in the DuckDB container as any query of the DuckDB page does.
+
 The state is one task's: the service allows one task at a time (`desired_count = 1`,
 `deployment_maximum_percent = 100`). A second task, which the service never makes, would
 see the table's claim and not its engine.
@@ -369,7 +396,7 @@ Authorization: Bearer <control token>
 
 | Answer | When |
 |---|---|
-| `200 {"status": "applied", "message": "…"}` | The simulation was stopped |
+| `200 {"status": "applied", "message": "…"}` | The simulation, the history load or the scenario was stopped |
 | `200 {"status": "noop", "message": "…"}` | None was running, or setup has not got as far as a simulator. A second stop is a `noop` |
 | `400 invalid_body` | The body is not `Stopped` (in particular `Started`, which is never done: starting is a person's choice), or is over 4096 bytes |
 | `400 invalid_request` | Not JSON `{code, body}`, or a code that does not match the pattern |

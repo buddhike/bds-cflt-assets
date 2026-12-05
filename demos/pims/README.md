@@ -69,7 +69,8 @@ The left rail has five pages and three drawers. **Narrate**, in the top bar, wal
 - If someone else starts it first, your Start is ignored.
 - Nothing loads the history but you. Press **Initialise** once, after setup: it writes about 25,000 patients and 1.3 million appointments and visits to MySQL, ending the day before the simulator's clock starts. A second press is refused. If it stops, press it again and it carries on from the last month written.
 - The load into MySQL takes about a minute or two. Debezium and Tableflow then carry the rows to the Iceberg tables, which takes longer. The page shows the elapsed time of the MySQL load.
-- Initialise and the simulator do not run together. The Stop button, and Launchpad's control hook, stop either.
+- Initialise, the simulator and the **Normal day** scenario do not run together. The Stop button, and Launchpad's control hook, stop any of them.
+- The **Normal day** scenario (the page for it is still to come; the server side is in) plays one Tuesday of the clinic group on a clock of its own, starting at 07:30, once the history is loaded. At 08:00 each practice's reminder batch goes out and patients confirm within minutes, unless you switch the demo practice's reminder service off. A check that runs on the server every 20 seconds compares the day's confirmation rate with the same weekday's history, as of the same time of day, over the Tableflow tables, and lists the patients at risk. Nothing starts it but a person pressing Start Tuesday, and there is one scenario for everyone who has the demo open. Tableflow adds about three minutes, so "within about five minutes" is the honest claim. A database loaded by an older build must be initialised again.
 - **Narrate** is a guided tour. It waits for setup, asks you to register a patient and book an appointment for them, and ends with a DuckDB query for that patient. It starts only when you press it.
 
 ## Work the records by hand

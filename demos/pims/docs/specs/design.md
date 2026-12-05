@@ -552,6 +552,126 @@ The claim lives in the instance's DynamoDB item, in attributes of its own (`init
   section corrected.
 * The UI shows the elapsed time of the MySQL load, and says that Debezium and Tableflow take longer.
 
+## Normal day
+
+The "Normal day?" page (its UI comes later; this is the backend) shows how a change in the data is
+found *as it happens*, from the practice's own history. A **scenario** plays one Tuesday of the clinic
+group on a clock of its own, and a **check** compares that Tuesday's confirmation rate with the same
+weekday's history, every few seconds, by one SQL query over the Iceberg tables.
+
+### The scenario
+
+* **A person's action, one for the instance.** `POST /api/scenario/start` (`{"fail": bool, "speed": number}`,
+  access gate and `X-PIMS`) is the only thing that starts it. Setup, a restart, a task start, opening or
+  reloading the page and the control hook never do. There is one scenario per PIMS instance, not one per
+  viewer: the state and the latest check reach every browser through `GET /api/state` (`scenario`,
+  `anomaly`) and SSE.
+* **A simulation, so the simulator's rules.** It starts only when the history is loaded (`init_status =
+  done` for this task's database, read from the store: `409` "initialise the history first" otherwise),
+  and never beside the simulator or the history load: both are decided under `simMu`, as the simulator's
+  start and Initialise are, so a start during either is `409`, and a simulator start or an Initialise
+  during the scenario is `409` too (`ErrScenarioActive`).
+* **Claimed first, once.** The claim is a conditional write in the existing state item, in `scn_`
+  attributes (`scn_status`, `scn_gen`, `scn_run`, `scn_day`, `scn_fail`, `scn_speed`, `scn_started_ms`,
+  [launchpad.md](launchpad.md#the-scenario-claim)): of many presses one wins, and the rest get `409`
+  "already running" and join that run. Another press's `fail` and `speed` are not applied.
+* **Stopped by the one stop.** The Stop button (`/api/simulation/stop`, or `/api/scenario/stop`, which is
+  the same call), Launchpad's control hook (`SetSimulatorState Stopped`), `POST /shutdown` and `Close`
+  stop it for everyone and record it. A scenario never outlives its server.
+* **The day.** The first Tuesday on or after the simulator's start date (`init_start`), and the following
+  Tuesday for each later run (the record keeps the last day played). The clock starts at 07:30 UTC *after* the
+  day's appointments are written, and runs at `speed` scenario minutes per wall minute (default 6, between 1
+  and 30). It is not the simulator's pace (two minutes an event): Tableflow adds about three minutes of
+  *wall* time to every row, so a clock that ran at several minutes a second would be hours ahead of
+  what the tables show. At 6, 07:30 to 08:00 takes five minutes. The day ends by itself at 17:00.
+  Every time written is the scenario's clock, never the wall clock.
+* **What it books** (deterministic from the simulator's seed, the day and the database; it plans with the
+  simulator's model, so one appointment per patient per day and no provider double booked, on patients
+  and providers of the practice): the demo practice gets 132 appointments of 15 minutes, 14 in each of the
+  09:00 and 09:30 blocks, fewer through the rest of the day; each other practice gets about 40, in the
+  eight half hours from 09:00 to 13:00. Every one was reminded two days before. The shape is
+  `sim/shape.go`'s, the generator's: of the demo practice's 14, 4 (31%) answered before the day and 11 (79%)
+  will have confirmed once the 08:00 batch is answered, the rest never; the other practices use their own
+  batch time and share. A block at a practice whose batch cannot reach it (08:00, 08:30 for the demo
+  practice) is answered before the day only.
+* **What it plays.** At each practice's batch time every appointment in the batch that is still pending
+  gets its same-day reminder (`ResendReminder`: `reminder_sent_at` becomes the batch's time, on the
+  scenario's clock), and those who will confirm do so one to eight minutes later (a few, up to 45).
+  Those are the only events after 07:30; there are no visits. The toggle **reminder service fails at
+  08:00** drops the demo practice's batch (its reminders and so its confirmations), and only the demo
+  practice's. It is chosen before the start (`fail`), and `POST /api/scenario/fail` changes it for
+  everyone until the scenario clock reaches 08:00 (`409` after). With it off the day goes as the history's
+  does.
+* **Database errors.** A write that conflicts (a console edit moved the appointment) is counted and
+  skipped; twenty failures in a row end the scenario as `failed` with a fixed sentence, and the cause goes
+  to the process log only.
+
+### The check
+
+* **`POST /api/anomaly/check`** (gate and `X-PIMS`) and **one server-side loop** while a scenario is
+  live. The loop checks every `AnomalyEvery` (20 s) *after the previous check ended*, one query at a time
+  (`Pipeline.Query`'s `ErrQueryBusy` still guards the DuckDB page's own queries). A press returns the
+  cached result if it is under 5 s old, and joins a check already running, so any number of viewers make
+  one query. The loop skips a check that meets a query of the DuckDB page (`ErrQueryBusy`); a press in
+  that moment is `409`. Each result is pushed as `anomaly:result` and kept for `GET /api/state`. Browsers
+  never poll the query. A press with no scenario is `409`.
+* **As-of time.** The check reads the clinic as of the scenario clock *less Tableflow's lag* (3 minutes
+  of wall time, `pipeline.TableflowLag`, so 18 scenario minutes at speed 6), because that is how much of
+  the day the Iceberg tables hold. It is passed to the SQL as a literal, with the day: the SQL never calls
+  `now()` or `current_date`. For the first four minutes after the start the answer is `waiting` without a
+  query: the day's appointments are written in a burst, and a Tableflow commit that took half of it
+  would show patients as unreminded.
+* **The query** (`anomaly.SQL`, one statement, `{appointments}`, `{patients}` and `{practices}` for the
+  tables as `renderSql` fills them in): per practice and half hour block of today, the appointments not
+  `CANCELLED_BY_PATIENT` and those `CONFIRMED` with `confirmed_at <= as-of`, against the **median over
+  the prior 26 same-weekday days** of the same block's rate *as of the same time of day* (days whose
+  block held at least `MinBlock` = 6 appointments; a baseline needs at least 5 such days). A block is
+  *watched* if it starts after the as-of time and less than 90 minutes after it (earlier ones cannot be
+  saved, later ones are not yet a worry), and *flagged* if it is watched, holds at least 6 appointments,
+  has a baseline, and its rate is below **0.6 of the baseline**. Then the patients of flagged blocks not
+  confirmed as of that time: name, phone, scheduled time, provider. Timestamps are cast to `TIMESTAMP`
+  (Tableflow picks `TIMESTAMP` or `TIMESTAMPTZ`), it returns the blocks (with no baseline and no flag) on
+  thin data, and an empty day gives no rows (`waiting`). It ran against DuckDB 1.5.2 with both types
+  (`internal/anomaly`'s tests, which need a DuckDB CLI, `PIMS_TEST_DUCKDB`). The scan of the Iceberg
+  tables on a real Tableflow was **not timed**: the check's time limit is 3 minutes, and the loop waits
+  `AnomalyEvery` after a check that took long.
+* **Comparing at one time of day** is what makes the check honest: at 08:05 a normal morning has not
+  yet been answered either, so only a morning whose batch never went falls below 0.6 of it. The first flag on
+  the demo day comes at about 08:05 as-of (08:23 on the clock, at speed 6, with the lag).
+* **The report** (`anomaly.Report`, JSON):
+
+| Field | Meaning |
+|---|---|
+| `status` | `ok`, `waiting` (no rows of today yet, or inside the warm-up), `error` (`message` is a fixed sentence, the cause is in the process log) |
+| `checkedAt`, `clock`, `asOf`, `lagMinutes`, `freshness`, `day` | Wall time of the check; the scenario clock then; the clock the data is read as of; the difference; a sentence on Tableflow's lag; the Tuesday |
+| `threshold`, `minBlock`, `baselineWeeks`, `horizonMinutes` | The rules |
+| `practices[]` | Every practice with appointments today, by id: `id`, `name`, `appointments`, `confirmed`, `rate`, `baseline` (over its watched blocks, the baseline weighted by appointments), `flagged`, `blocks[]` (`start`, `appointments`, `confirmed`, `rate`, `baseline`, `baselineDays`, `upcoming`, `watched`, `flagged`), `alert` |
+| `practices[].alert` | For a flagged practice: `rate`, `baseline` (over the flagged blocks), `blocks[]`, `appointments`, `confirmed`, `unconfirmed`, `excess` (more unconfirmed than a normal day), `message`, `patients[]` (`name`, `phone`, `scheduledAt`, `provider`; at most 200, `truncated`) |
+| `flagged` | How many practices are flagged |
+| `failureBeganAt`, `sinceFailureMinutes` | Scenario knowledge, not the check's: when the failure began (08:00) and how many scenario minutes ago. Absent without a failure or before 08:00 |
+| `contrast` | `liveFlaggedAt` and `liveAsOf` (the scenario clock at the first check that flagged, and the time its data was as of), `hourlyNextAt` (the next whole hour), `hourlyFlaggedAt` (the first whole hour at or after `liveAsOf`: the refresh once an hour that would first have seen it) and `gapMinutes` (`hourlyFlaggedAt` less `liveFlaggedAt`). Null until a flag |
+| `sql`, `elapsedMs` | The SQL with `{table}` placeholders, for the DuckDB page; how long the query took |
+
+  The demo day gives "Confirmation rate 32% vs 78% normal; 19 patients at risk for the 9:00 and 9:30
+  blocks" (`alert.message`): 28 appointments, 9 confirmed before the day, 19 not. 13 is the *excess*
+  over a normal day's 6.
+* **No AWS text.** A query that fails gives the report `error` and `ErrCheckFailed` (`502`, "the check
+  could not run: the tables did not answer, and it will try again"); DuckDB's own text goes to the
+  process log (it can name the catalog). `errortext_test.go` covers the scenario routes with a state
+  table that refuses.
+
+### API and events
+
+| Route or event | Behaviour |
+|---|---|
+| `POST /api/scenario/start` | `{"fail": bool, "speed": number?}`. `200` with the state of the run it started. `409` already running, history not loaded, simulator or load running, too few free appointments at the demo practice. `503` when the claim could not be recorded or the database did not answer. |
+| `POST /api/scenario/fail` | `{"fail": bool}`. `200` with the state. `409` with no scenario, or after 08:00 on its clock. |
+| `POST /api/scenario/stop` | The same call as `POST /api/simulation/stop`. |
+| `POST /api/anomaly/check` | `200` with the report; `409` with no scenario or while the DuckDB page's query runs; `502` when the tables did not answer. |
+| `GET /api/state` | Has `scenario` (`status` `idle`, `running`, `stopped`, `finished` or `failed`; `available`, `reason`, `day`, `clock`, `speed`, `fail`, `locked`, `failAt`, `startedAt`, `serverTime`, counts, `checkEverySeconds`, `message`) and `anomaly` (the latest report, or null). |
+| `scenario` | SSE, with the whole state, on every change and once a second while it runs. A page can carry `clock` on from `serverTime` at `speed`. |
+| `anomaly:result` | SSE, a whole report, from the loop and from every press. |
+
 ## Console
 
 The console writes to the clinic's database by hand. Each change goes to the
