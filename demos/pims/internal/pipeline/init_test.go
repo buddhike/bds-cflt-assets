@@ -81,7 +81,8 @@ func (s *loadSink) WriteVisits(ctx context.Context, rows []history.Visit) error 
 	}
 	return s.write(ctx, "v", ids)
 }
-func (s *loadSink) Earliest(context.Context) (time.Time, error) { return s.earliest, nil }
+func (s *loadSink) ReserveIDs(context.Context, int64, int64, int64) error { return nil }
+func (s *loadSink) Earliest(context.Context) (time.Time, error)           { return s.earliest, nil }
 
 func (s *loadSink) written() (distinct, rows int) {
 	s.mu.Lock()

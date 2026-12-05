@@ -727,6 +727,7 @@ type memorySink struct {
 	failAfter int
 	writes    int
 	practices int
+	reserved  [3]int64
 	cancel    func()
 	cancelAt  int
 }
@@ -788,6 +789,13 @@ func (s *memorySink) WriteVisits(_ context.Context, rows []Visit) error {
 	return s.tick()
 }
 
+func (s *memorySink) ReserveIDs(_ context.Context, p, a, v int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reserved = [3]int64{p, a, v}
+	return nil
+}
+
 func (s *memorySink) Earliest(context.Context) (time.Time, error) { return s.earliest, nil }
 
 func (s *memorySink) equal(o *memorySink) bool {
@@ -831,6 +839,9 @@ func TestRunWritesEverythingTheCountSaid(t *testing.T) {
 	}
 	if got := int64(len(sink.patients) + len(sink.appts) + len(sink.visits)); got != pl.Total || last.Rows != pl.Total || last.Total != pl.Total {
 		t.Errorf("wrote %d rows, counted %d, last progress %d of %d", got, pl.Total, last.Rows, last.Total)
+	}
+	if want := [3]int64{PatientIDBase + 5000 + 1, AppointmentIDBase + pl.Appointments + 1, VisitIDBase + pl.Visits + 1}; sink.reserved != want {
+		t.Errorf("ids reserved %v, want %v: the next id after the history's", sink.reserved, want)
 	}
 	if !slices.Equal(phases, []string{PhasePlanning, PhaseLoading}) || last.Month != last.Months || sink.practices != 1 {
 		t.Errorf("phases %v, month %d of %d, practices ensured %d", phases, last.Month, last.Months, sink.practices)

@@ -98,6 +98,11 @@ func Run(ctx context.Context, o Options) (Plan, error) {
 	if err := o.Sink.EnsurePractices(ctx); err != nil {
 		return pl, err
 	}
+	// After the practices and before any row: from here on a row written by someone else cannot take
+	// an id the history will use. A resumed load does it again, which changes nothing.
+	if err := o.Sink.ReserveIDs(ctx, PatientIDBase+pl.Patients+1, AppointmentIDBase+pl.Appointments+1, VisitIDBase+pl.Visits+1); err != nil {
+		return pl, err
+	}
 	g, err := New(o.Config)
 	if err != nil {
 		return pl, err

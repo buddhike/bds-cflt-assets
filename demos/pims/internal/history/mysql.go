@@ -55,6 +55,22 @@ func (s *MySQL) insert(ctx context.Context, table string, columns []string, n in
 	return nil
 }
 
+// ReserveIDs implements Sink with ALTER TABLE ... AUTO_INCREMENT, which MySQL ignores when the
+// counter is already higher. It writes no row. The statements are DDL, so Debezium records them in the
+// schema history topic and no row topic sees them.
+func (s *MySQL) ReserveIDs(ctx context.Context, patients, appointments, visits int64) error {
+	for _, t := range []struct {
+		table string
+		next  int64
+	}{{"patients", patients}, {"appointments", appointments}, {"visits", visits}} {
+		// The number is a count the generator made, not input, and DDL takes no placeholders.
+		if _, err := s.db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s AUTO_INCREMENT = %d", t.table, t.next)); err != nil {
+			return fmt.Errorf("reserve the ids of %s: %w", t.table, err)
+		}
+	}
+	return nil
+}
+
 // WritePatients implements Sink.
 func (s *MySQL) WritePatients(ctx context.Context, rows []Patient) error {
 	cols := []string{"id", "practice_id", "mrn", "first_name", "last_name", "date_of_birth", "sex", "phone", "email", "address_line", "city", "state", "postcode"}

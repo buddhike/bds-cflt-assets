@@ -77,6 +77,10 @@ type Sink interface {
 	WritePatients(ctx context.Context, rows []Patient) error
 	WriteAppointments(ctx context.Context, rows []Appointment) error
 	WriteVisits(ctx context.Context, rows []Visit) error
+	// ReserveIDs makes the next generated id of each table (the console's and the simulator's) come after the
+	// last id the history uses, so a row someone writes while it loads never takes the id of a row it
+	// has still to write: INSERT IGNORE would drop that row without a word. It never lowers a counter.
+	ReserveIDs(ctx context.Context, patients, appointments, visits int64) error
 	// Earliest is the earliest business time already in the appointments and visits: zero when
 	// they are empty. The history must end before it, so it never meets a row of the seed.
 	Earliest(ctx context.Context) (time.Time, error)

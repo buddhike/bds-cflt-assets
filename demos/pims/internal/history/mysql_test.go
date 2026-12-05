@@ -38,11 +38,19 @@ func TestMySQLSinkWritesTheWholeHistoryOnceAndOnlyOnce(t *testing.T) {
 	if err := schema.Install(ctx, db, "dbz", log); err != nil {
 		t.Fatal(err)
 	}
+	// A decade ago, where no other test has rows.
+	cfg := Config{Seed: 17, SimStart: time.Date(2012, 1, 1, 0, 0, 0, 0, time.UTC), Years: 1, TotalPatients: 1500, InitialPatients: 400}
+	want, err := Count(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Other tests share this database, and once these rows exist their auto-increment ids follow
+	// them. So the test owns the ids its own load writes, which are consecutive from the base, and
+	// touches no others.
+	owns := map[string]int64{"patients": want.Patients, "appointments": want.Appointments, "visits": want.Visits}
 	clean := func() {
-		for _, q := range []string{
-			`DELETE FROM visits WHERE id > ?`, `DELETE FROM appointments WHERE id > ?`, `DELETE FROM patients WHERE id > ?`,
-		} {
-			if _, err := db.ExecContext(ctx, q, PatientIDBase); err != nil {
+		for _, table := range []string{"visits", "appointments", "patients"} {
+			if _, err := db.ExecContext(ctx, `DELETE FROM `+table+` WHERE id > ? AND id <= ?`, PatientIDBase, PatientIDBase+owns[table]); err != nil {
 				t.Errorf("clean up: %v", err)
 			}
 		}
@@ -50,18 +58,31 @@ func TestMySQLSinkWritesTheWholeHistoryOnceAndOnlyOnce(t *testing.T) {
 	clean()
 	t.Cleanup(clean)
 
-	// A decade ago, where no other test has rows.
-	cfg := Config{Seed: 17, SimStart: time.Date(2012, 1, 1, 0, 0, 0, 0, time.UTC), Years: 1, TotalPatients: 1500, InitialPatients: 400}
 	sink := NewMySQL(db)
 	count := func(table string) int64 {
 		var n int64
-		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+table+` WHERE id > ?`, PatientIDBase).Scan(&n); err != nil {
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+table+` WHERE id > ? AND id <= ?`, PatientIDBase, PatientIDBase+owns[table]).Scan(&n); err != nil {
 			t.Fatal(err)
 		}
 		return n
 	}
+	// Someone using the console while the history loads gets an auto-increment id. It must come after
+	// the history's, or INSERT IGNORE would drop the history's row with that id.
+	var consoleID int64
+	t.Cleanup(func() { _, _ = db.ExecContext(ctx, `DELETE FROM patients WHERE mrn = 'MCHISTTEST1'`) })
+	midLoad := func(_ context.Context, months int, _ int64) error {
+		if months != 3 || consoleID != 0 {
+			return nil
+		}
+		res, err := db.ExecContext(ctx, `INSERT INTO patients (practice_id, mrn, first_name, last_name, date_of_birth, sex) VALUES (1, 'MCHISTTEST1', 'Console', 'Patient', '1990-01-01', 'F')`)
+		if err != nil {
+			return err
+		}
+		consoleID, err = res.LastInsertId()
+		return err
+	}
 	for pass := range 2 {
-		pl, err := Run(ctx, Options{Config: cfg, Sink: sink})
+		pl, err := Run(ctx, Options{Config: cfg, Sink: sink, OnMonth: midLoad})
 		if err != nil {
 			t.Fatalf("load %d: %v", pass+1, err)
 		}
@@ -75,6 +96,9 @@ func TestMySQLSinkWritesTheWholeHistoryOnceAndOnlyOnce(t *testing.T) {
 			t.Errorf("load %d: %d visits, want %d", pass+1, got, pl.Visits)
 		}
 	}
+	if consoleID <= PatientIDBase+want.Patients {
+		t.Errorf("a patient written during the load got id %d, inside the history's ids (up to %d)", consoleID, PatientIDBase+want.Patients)
+	}
 	var n int64
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM practices`).Scan(&n); err != nil || n < 8 {
 		t.Errorf("%d practices (%v), want the roster", n, err)
@@ -84,7 +108,7 @@ func TestMySQLSinkWritesTheWholeHistoryOnceAndOnlyOnce(t *testing.T) {
 		t.Fatalf("earliest = %s, %v", earliest, err)
 	}
 	var check sql.NullInt64
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM appointments a JOIN patients p ON p.id = a.patient_id WHERE a.id > ? AND p.practice_id <> a.practice_id`, PatientIDBase).Scan(&check); err != nil || check.Int64 != 0 {
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM appointments a JOIN patients p ON p.id = a.patient_id WHERE a.id > ? AND a.id <= ? AND p.practice_id <> a.practice_id`, PatientIDBase, PatientIDBase+owns["appointments"]).Scan(&check); err != nil || check.Int64 != 0 {
 		t.Errorf("%d appointments at another practice than their patient's (%v)", check.Int64, err)
 	}
 }

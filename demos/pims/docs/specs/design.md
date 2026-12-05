@@ -465,6 +465,13 @@ The generator keeps the simulator's domain rules, and tests check each:
   carries on after the highest.
 * Rows are `INSERT IGNORE` on their id, 1,000 to a statement, a month at a time: patients, then
   appointments, then visits. A month written twice adds nothing.
+* The console stays usable during the load, and its rows take auto-increment ids. Before the first
+  row, and again on a resume, the loader runs `ALTER TABLE ... AUTO_INCREMENT` on `patients`,
+  `appointments` and `visits`, so the next generated id comes after the last one the history uses. Without
+  it a console booking could take the id of a row still to be written, and `INSERT IGNORE` would drop
+  that row without a word. The statement writes no row and never lowers a counter. It is DDL, so Debezium
+  records it in the schema history topic. It needs the `ALTER` privilege, which the `pims` user has on its
+  own database. Verified on MariaDB, not on MySQL 8.4 with Debezium.
 
 ### The claim, and resuming
 
