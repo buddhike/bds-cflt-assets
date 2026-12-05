@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math"
 	"math/rand/v2"
+	"runtime/debug"
 	"slices"
 	"sync"
 	"time"
@@ -69,6 +70,10 @@ type ScenarioConfig struct {
 	// OnEnd is called once, from the run's goroutine, when it ends: finished is true when the day
 	// ran out, and err is why it stopped if it failed. A stop calls it with neither.
 	OnEnd func(finished bool, err error)
+	// OnPanic is called with a panic's value and stack when the run panics, before OnEnd: the run ends as
+	// a failure (ErrScenarioPanicked) and the activity log says only that. The value can hold anything
+	// the store handed it, so it is the caller's to put in a log that is not shown to everyone.
+	OnPanic func(value any, stack []byte)
 }
 
 // ScenarioStats is where a scenario is, for the UI.
@@ -283,6 +288,9 @@ type ScenarioRun struct {
 	endClock time.Time
 }
 
+// ErrScenarioPanicked is what a run that panicked ends with. Its text is fixed on purpose.
+var ErrScenarioPanicked = errors.New("the scenario hit an internal error")
+
 // ErrScenarioStopped is returned by StartScenario when a stop cancelled it.
 var ErrScenarioStopped = errors.New("the scenario was stopped while it started")
 
@@ -472,6 +480,20 @@ func (r *ScenarioRun) run(ctx context.Context) {
 			r.cfg.OnEnd(finished, runErr)
 		}
 		close(r.done)
+	}()
+	// A panic (a bug, or a store that misbehaves) must not take the process down nor leave the claim at
+	// running: it ends the run as a failure, which the deferred function above then reports. It is
+	// declared after that one so it runs first.
+	defer func() {
+		v := recover()
+		if v == nil {
+			return
+		}
+		finished, runErr = false, ErrScenarioPanicked
+		r.log.Error("The scenario failed", "reason", "internal error")
+		if r.cfg.OnPanic != nil {
+			r.cfg.OnPanic(v, debug.Stack())
+		}
 	}()
 	tick := time.NewTicker(r.cfg.Tick)
 	defer tick.Stop()

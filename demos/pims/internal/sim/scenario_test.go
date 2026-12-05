@@ -3,7 +3,9 @@ package sim
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -397,4 +399,67 @@ func TestScenarioStopDuringBookingGivesUp(t *testing.T) {
 	if !errors.Is(err, ErrScenarioStopped) {
 		t.Fatalf("a cancelled start: %v, want ErrScenarioStopped", err)
 	}
+}
+
+// panickyStore panics on the same-day reminder, as a bug in a store would.
+type panickyStore struct{ *scnStore }
+
+func (panickyStore) ResendReminder(context.Context, int64, time.Time, time.Time) error {
+	panic("store exploded: patient Jane Quotedname")
+}
+
+// A panic in the run ends it as a failure with the fixed error, hands the cause to OnPanic only, and
+// still calls OnEnd, which is what writes the claim.
+func TestAPanicInTheRunEndsItAsAFailure(t *testing.T) {
+	store := panickyStore{newScnStore(400)}
+	var ended, panicked atomic.Value
+	var logs strings.Builder
+	w := &wallClock{t: time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)}
+	done := make(chan struct{})
+	r, err := StartScenario(context.Background(), store, slog.New(slog.NewTextHandler(&lockedWriter{w: &logs}, nil)), ScenarioConfig{
+		Day: scnDay, Seed: 7, Now: w.now, Tick: time.Millisecond, Speed: MaxScenarioSpeed,
+		OnPanic: func(v any, stack []byte) { panicked.Store(fmt.Sprint(v) + string(stack)) },
+		OnEnd:   func(f bool, err error) { ended.Store(err); close(done) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(r.Stop)
+	w.add(time.Hour) // past the batch
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a panic in the run was not handled: OnEnd never came")
+	}
+	if err, _ := ended.Load().(error); !errors.Is(err, ErrScenarioPanicked) {
+		t.Errorf("ended with %v, want ErrScenarioPanicked", err)
+	}
+	if s, _ := panicked.Load().(string); !strings.Contains(s, "Quotedname") || !strings.Contains(s, "goroutine") {
+		t.Errorf("OnPanic got %q: want the value and the stack", s)
+	}
+	<-r.Done()
+	if r.Stats().Running {
+		t.Error("the run still says it is running")
+	}
+	if strings.Contains(logsString(&logs), "Quotedname") {
+		t.Error("the panic's value reached the run's own log")
+	}
+}
+
+type lockedWriter struct {
+	w *strings.Builder
+}
+
+var logMu sync.Mutex
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	logMu.Lock()
+	defer logMu.Unlock()
+	return l.w.Write(p)
+}
+
+func logsString(b *strings.Builder) string {
+	logMu.Lock()
+	defer logMu.Unlock()
+	return b.String()
 }

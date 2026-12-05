@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
@@ -322,6 +323,10 @@ func (p *Pipeline) StartScenario(ctx context.Context, fail bool, speed float64) 
 	run, err := sim.StartScenario(bctx, ss, p.log, sim.ScenarioConfig{
 		Day: day, Fail: fail, Speed: speed, Seed: p.initSeed(), Now: p.wall,
 		OnEnd: func(finished bool, err error) { p.scenarioEnded(sr, scnStore, finished, err) },
+		OnPanic: func(v any, stack []byte) {
+			// The value can hold anything the database handed it: the process log only.
+			p.private().Error("The scenario panicked", "panic", fmt.Sprint(v), "stack", string(stack))
+		},
 	})
 	bcancel()
 	if err != nil {
@@ -516,6 +521,20 @@ func (p *Pipeline) SetScenarioFail(ctx context.Context, fail bool) (ScenarioStat
 // check, and checks again, until the scenario ends. Browsers never poll the query.
 func (p *Pipeline) anomalyLoop(ctx context.Context, sr *scnRun) {
 	defer close(sr.loopDone)
+	// A panic in a check ends the scenario as a failure, as one in the run does: the loop is part of it,
+	// and a scenario with no check is not worth playing. The cause and stack are for the process log.
+	defer func() {
+		v := recover()
+		if v == nil {
+			return
+		}
+		p.private().Error("The scenario's check loop panicked", "panic", fmt.Sprint(v), "stack", string(debug.Stack()))
+		p.log.Error("The scenario's check failed", "reason", "internal error")
+		if store, ok := p.scenarioStore(); ok {
+			p.scenarioEnded(sr, store, false, sim.ErrScenarioPanicked)
+		}
+		go sr.run.Stop() // the run is still playing: end it, and it finds the end already handled
+	}()
 	every := AnomalyEvery
 	t := time.NewTimer(every)
 	defer t.Stop()
@@ -556,7 +575,8 @@ func (p *Pipeline) CheckAnomaly(ctx context.Context) (anomaly.Report, error) {
 	return p.runCheck(cctx, sr)
 }
 
-// runCheck runs one check, or joins the one in flight, and keeps and announces the result.
+// runCheck runs one check, or joins the one in flight, and keeps and announces the result. The flight
+// is given up by a deferred function, so a check that panics cannot leave later ones waiting on it.
 func (p *Pipeline) runCheck(ctx context.Context, sr *scnRun) (anomaly.Report, error) {
 	p.mu.Lock()
 	if f := sr.flight; f != nil {
@@ -572,20 +592,27 @@ func (p *Pipeline) runCheck(ctx context.Context, sr *scnRun) (anomaly.Report, er
 	sr.flight = f
 	p.mu.Unlock()
 
+	completed := false
+	defer func() {
+		p.mu.Lock()
+		if !completed { // a panic is on its way: whoever joined gets the fixed failure
+			f.rep, f.err = anomaly.Report{}, ErrCheckFailed
+		}
+		sr.flight = nil
+		var out *anomaly.Report
+		if completed && (f.err == nil || errors.Is(f.err, ErrCheckFailed)) {
+			r := f.rep
+			sr.report, sr.reportAt = &r, p.wall()
+			out = &r
+		}
+		p.mu.Unlock()
+		close(f.done)
+		if out != nil && ctx.Err() == nil {
+			p.emitScenario(EventAnomalyResult, out)
+		}
+	}()
 	f.rep, f.err = p.doCheck(ctx, sr)
-	p.mu.Lock()
-	sr.flight = nil
-	var out *anomaly.Report
-	if f.err == nil || errors.Is(f.err, ErrCheckFailed) {
-		r := f.rep
-		sr.report, sr.reportAt = &r, p.wall()
-		out = &r
-	}
-	p.mu.Unlock()
-	close(f.done)
-	if out != nil && ctx.Err() == nil {
-		p.emitScenario(EventAnomalyResult, out)
-	}
+	completed = true
 	return f.rep, f.err
 }
 

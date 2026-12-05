@@ -29,6 +29,7 @@ type scnFake struct {
 	answered int
 	resent   int
 	fail     atomic.Bool
+	explode  atomic.Bool // the same-day reminder panics
 }
 
 func (s *scnFake) Load(context.Context, time.Time) (sim.Snapshot, error) {
@@ -73,6 +74,9 @@ func (s *scnFake) ConfirmAppointment(context.Context, int64, time.Time, time.Tim
 }
 
 func (s *scnFake) ResendReminder(context.Context, int64, time.Time, time.Time) error {
+	if s.explode.Load() {
+		panic("store exploded: patient Jane Quotedname")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.resent++
@@ -858,5 +862,127 @@ func TestStopSimulationWaitsOnOneBudget(t *testing.T) {
 	}
 	if took < 350*time.Millisecond {
 		t.Fatalf("the stop took %v: it gave up before its budget", took)
+	}
+}
+
+// waitEnded waits for the scenario to end and returns its state.
+func (r *scnRig) waitEnded(t *testing.T) ScenarioState {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if st := r.p.ScenarioState(); st.Status != ScenarioPlaying {
+			return st
+		}
+	}
+	t.Fatal("the scenario never ended")
+	return ScenarioState{}
+}
+
+func noQuote(t *testing.T, where, text string) {
+	t.Helper()
+	if strings.Contains(text, "Quotedname") {
+		t.Fatalf("a panic's value reached %s: %s", where, text)
+	}
+}
+
+// A panic in the run ends the scenario as a failure with the fixed sentence and writes the claim; the
+// cause and stack are in the process log only.
+func TestAPanicInTheRunFailsTheScenarioAndWritesTheClaim(t *testing.T) {
+	r := newScnRig(t, nil)
+	r.store.explode.Store(true)
+	if _, err := r.p.StartScenario(context.Background(), false, sim.MaxScenarioSpeed); err != nil {
+		t.Fatal(err)
+	}
+	r.wall.add(2 * time.Hour)
+	st := r.waitEnded(t)
+	if st.Status != ScenarioFailed || st.Message != ScenarioFailedMessage || !st.Available {
+		t.Fatalf("state = %+v", st)
+	}
+	if rec, _ := r.state.ScenarioRecord(context.Background()); rec.Status != simstate.ScenarioStopped || rec.Day != "2026-12-08" {
+		t.Fatalf("the claim = %+v, want stopped with its day", rec)
+	}
+	if !strings.Contains(r.priv.String(), "Quotedname") || !strings.Contains(r.priv.String(), "goroutine") {
+		t.Error("the cause and the stack are not in the process log")
+	}
+	noQuote(t, "the log panel", r.logs.String())
+	// Another press is accepted (the claim is not left running).
+	r.store.explode.Store(false)
+	if _, err := r.p.StartScenario(context.Background(), false, 0); err != nil {
+		t.Fatalf("a start after the panic: %v", err)
+	}
+}
+
+// A panic in a check ends the scenario the same way, and a check that panicked leaves no flight behind.
+func TestAPanicInACheckFailsTheScenarioAndFreesTheFlight(t *testing.T) {
+	r := newScnRig(t, nil)
+	AnomalyEvery = 5 * time.Millisecond
+	r.result.Store(func() (query.Result, error) { panic("duckdb exploded: patient Jane Quotedname") })
+	if _, err := r.p.StartScenario(context.Background(), false, 6); err != nil {
+		t.Fatal(err)
+	}
+	r.p.mu.Lock()
+	sr := r.p.scn
+	r.p.mu.Unlock()
+	r.wall.add(5 * time.Minute)
+	st := r.waitEnded(t)
+	if st.Status != ScenarioFailed || st.Message != ScenarioFailedMessage {
+		t.Fatalf("state = %+v", st)
+	}
+	select {
+	case <-sr.run.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the run kept playing after its check loop died")
+	}
+	p := r.p
+	p.mu.Lock()
+	flight := sr.flight
+	p.mu.Unlock()
+	if flight != nil {
+		t.Fatal("the dead check's flight is still installed: later checks would wait on it for ever")
+	}
+	if rec, _ := r.state.ScenarioRecord(context.Background()); rec.Status != simstate.ScenarioStopped {
+		t.Fatalf("the claim = %+v", rec)
+	}
+	if !strings.Contains(r.priv.String(), "Quotedname") {
+		t.Error("the cause is not in the process log")
+	}
+	noQuote(t, "the log panel", r.logs.String())
+}
+
+// runCheck itself gives its flight back when the check panics, and whoever joined it gets the fixed failure.
+func TestACheckThatPanicsReleasesItsFlight(t *testing.T) {
+	r := newScnRig(t, nil)
+	if _, err := r.p.StartScenario(context.Background(), false, 6); err != nil {
+		t.Fatal(err)
+	}
+	r.p.mu.Lock()
+	sr := r.p.scn
+	r.p.mu.Unlock()
+	r.wall.add(5 * time.Minute)
+	entered, release := make(chan struct{}), make(chan struct{})
+	r.result.Store(func() (query.Result, error) { close(entered); <-release; panic("boom") })
+	panicked := make(chan any, 1)
+	go func() {
+		defer func() { panicked <- recover() }()
+		_, _ = r.p.runCheck(context.Background(), sr)
+	}()
+	<-entered
+	joined := make(chan error, 1)
+	go func() { _, err := r.p.runCheck(context.Background(), sr); joined <- err }()
+	time.Sleep(30 * time.Millisecond)
+	close(release)
+	if v := <-panicked; v == nil {
+		t.Fatal("the panic was swallowed")
+	}
+	select {
+	case err := <-joined:
+		if !errors.Is(err, ErrCheckFailed) {
+			t.Fatalf("a joiner of the check that panicked got %v, want ErrCheckFailed", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a joiner is still waiting on the dead check")
+	}
+	r.result.Store(func() (query.Result, error) { return flaggedResult(), nil })
+	if rep, err := r.p.runCheck(context.Background(), sr); err != nil || rep.Status != "ok" {
+		t.Fatalf("the next check: %+v, %v", rep, err)
 	}
 }
