@@ -1557,6 +1557,7 @@ func TestALoopPanicAfterTheEndStillMarksItFailed(t *testing.T) {
 	sr := r.p.scn
 	r.p.mu.Unlock()
 	sr.run.Stop() // ends as stopped
+	<-sr.loopDone // the original loop has ended: nothing else reads what is changed below
 	if st := r.p.ScenarioState(); st.Status != ScenarioStopped {
 		t.Fatalf("state = %+v", st)
 	}
