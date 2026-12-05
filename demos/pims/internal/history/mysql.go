@@ -144,7 +144,12 @@ func (s *MySQL) CountRows(ctx context.Context, patients, appointments, visits in
 		n     int64
 		into  *int64
 	}{{"patients", PatientIDBase, patients, &c.Patients}, {"appointments", AppointmentIDBase, appointments, &c.Appointments}, {"visits", VisitIDBase, visits, &c.Visits}} {
-		if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+t.table+" WHERE id > ? AND id <= ?", t.base, t.base+t.n).Scan(t.into); err != nil {
+		// Each count has the limit a batch has: the caller's context may have none, and a table behind a
+		// lock would hold the end of the load, and with it a stop's wait, for as long as MySQL lets it.
+		sctx, cancel := context.WithTimeout(ctx, StatementTimeout)
+		err := s.db.QueryRowContext(sctx, "SELECT COUNT(*) FROM "+t.table+" WHERE id > ? AND id <= ?", t.base, t.base+t.n).Scan(t.into)
+		cancel()
+		if err != nil {
 			return c, fmt.Errorf("count the rows of %s: %w", t.table, err)
 		}
 	}
